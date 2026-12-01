@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,11 @@ EMBEDDING_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
     "speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 )
-DEFAULT_MODELS_DIR = Path(__file__).resolve().parent.parent / "models" / "diarization"
+DEFAULT_MODELS_DIR = (
+    Path(os.environ["KHMER_DUBBING_MODELS_DIR"])
+    if os.environ.get("KHMER_DUBBING_MODELS_DIR")
+    else Path(__file__).resolve().parent.parent / "models" / "diarization"
+)
 
 
 def _download_file(url: str, dest: Path) -> Path:

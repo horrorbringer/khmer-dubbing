@@ -29,7 +29,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
+    "resources": {
+      "../../pipeline/*.py": "pipeline/",
+      "../../requirements.txt": "requirements.txt"
+    },
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"

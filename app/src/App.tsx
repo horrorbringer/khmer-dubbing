@@ -24,6 +24,14 @@ interface PipelineResult {
   segments: Segment[] | null;
 }
 
+interface EnvStatus {
+  pythonOk: boolean;
+  pythonPath: string;
+  ffmpegOk: boolean;
+  pipelineOk: boolean;
+  projectRoot: string;
+}
+
 const STAGES = [
   { step: 1, id: "m1", name: "Transcribe" },
   { step: 2, id: "m2", name: "Translate" },
@@ -62,6 +70,7 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState("");
   const [finishedVideo, setFinishedVideo] = useState("");
+  const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -78,6 +87,10 @@ export default function App() {
   }, [logs]);
 
   useEffect(() => {
+    void invoke<EnvStatus>("check_environment")
+      .then((status) => setEnvStatus(status))
+      .catch(() => {});
+
     const unlistenStage = listen<StageEvent>("pipeline-stage", (event) => {
       setCurrentStep(event.payload.step);
       setStatusLabel(event.payload.label);
@@ -295,6 +308,17 @@ export default function App() {
           {statusLabel}
         </span>
       </header>
+
+      {envStatus &&
+        (!envStatus.pythonOk || !envStatus.ffmpegOk || !envStatus.pipelineOk) && (
+          <div className="error-box">
+            <strong>Missing runtime dependencies:</strong>{" "}
+            {!envStatus.pipelineOk && "pipeline/run_all.py not found. "}
+            {!envStatus.pythonOk &&
+              `Python packages missing for '${envStatus.pythonPath}' (install requirements.txt or set KHMER_DUBBING_PYTHON). `}
+            {!envStatus.ffmpegOk && "FFmpeg not found on PATH."}
+          </div>
+        )}
 
       <section className="card">
         <div className="section-head">

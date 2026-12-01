@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,7 +39,17 @@ struct StagePayload {
     label: String,
 }
 
-fn find_project_root() -> Result<PathBuf, String> {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvStatus {
+    pub python_ok: bool,
+    pub python_path: String,
+    pub ffmpeg_ok: bool,
+    pub pipeline_ok: bool,
+    pub project_root: String,
+}
+
+fn find_project_root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
     if let Ok(override_root) = std::env::var("KHMER_DUBBING_ROOT") {
         let candidate = PathBuf::from(override_root);
         if candidate.join("pipeline").join("run_all.py").is_file() {
@@ -68,10 +78,23 @@ fn find_project_root() -> Result<PathBuf, String> {
         }
     }
 
+    if let Some(handle) = app {
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            if res_dir.join("pipeline").join("run_all.py").is_file() {
+                return Ok(res_dir);
+            }
+        }
+    }
+
     Err("Could not locate project root containing pipeline/run_all.py".to_string())
 }
 
 fn find_python_executable(project_root: &Path) -> String {
+    if let Ok(override_py) = std::env::var("KHMER_DUBBING_PYTHON") {
+        if !override_py.trim().is_empty() {
+            return override_py;
+        }
+    }
     let win_venv = project_root.join(".venv").join("Scripts").join("python.exe");
     if win_venv.is_file() {
         return win_venv.to_string_lossy().into_owned();
@@ -143,18 +166,25 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
 }
 
 fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineResult, String> {
-    let root = find_project_root()?;
+    let root = find_project_root(Some(&app))?;
     let python = find_python_executable(&root);
     let mode = options.mode.clone().unwrap_or_else(|| "full".to_string());
     let args = build_pipeline_args(&options);
 
-    let mut child = Command::new(&python)
-        .args(&args)
+    let mut cmd = Command::new(&python);
+    cmd.args(&args)
         .current_dir(&root)
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Ok(data_dir) = app.path().app_local_data_dir() {
+        cmd.env("KHMER_DUBBING_MODELS_DIR", data_dir.join("models").join("diarization"));
+    }
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start Python ({python}): {e}"))?;
 
@@ -246,6 +276,39 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
 }
 
 #[tauri::command]
+fn check_environment(app: AppHandle) -> EnvStatus {
+    let root = find_project_root(Some(&app));
+    let (pipeline_ok, project_root_str, python_path) = match root {
+        Ok(dir) => {
+            let py = find_python_executable(&dir);
+            (true, dir.to_string_lossy().into_owned(), py)
+        }
+        Err(_) => (false, String::new(), "python".to_string()),
+    };
+
+    let python_ok = Command::new(&python_path)
+        .arg("-c")
+        .arg("import faster_whisper, edge_tts")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let ffmpeg_ok = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    EnvStatus {
+        python_ok,
+        python_path,
+        ffmpeg_ok,
+        pipeline_ok,
+        project_root: project_root_str,
+    }
+}
+
+#[tauri::command]
 async fn run_dubbing_pipeline(
     app: AppHandle,
     options: DubbingOptions,
@@ -301,6 +364,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            check_environment,
             run_dubbing_pipeline,
             save_translated_segments,
             load_translated_json,
