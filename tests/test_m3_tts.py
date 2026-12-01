@@ -1,0 +1,126 @@
+"""Tests for Milestone 3 (translated_km.json -> Khmer speech WAVs)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from pipeline import audio, m3_tts, tts
+
+
+def test_convert_to_wav_and_duration(tmp_path: Path) -> None:
+    raw_wav = tmp_path / "raw.wav"
+    out_wav = tmp_path / "converted.wav"
+    samples = np.zeros(16000, dtype=np.int16)
+    audio.write_pcm16_mono_wav(samples, raw_wav, sample_rate=16000)
+
+    audio.convert_to_wav(raw_wav, out_wav, sample_rate=24000, tempo=1.25)
+    assert out_wav.is_file()
+    dur = audio.get_wav_duration(out_wav)
+    assert 0.75 <= dur <= 0.85
+
+
+def test_assemble_timeline_wav_respects_offsets(tmp_path: Path) -> None:
+    seg0 = tmp_path / "seg0.wav"
+    seg1 = tmp_path / "seg1.wav"
+    audio.write_pcm16_mono_wav(
+        np.full(12000, 1000, dtype=np.int16), seg0, sample_rate=24000
+    )
+    audio.write_pcm16_mono_wav(
+        np.full(12000, 2000, dtype=np.int16), seg1, sample_rate=24000
+    )
+
+    out_wav = tmp_path / "dubbed.wav"
+    audio.assemble_timeline_wav(
+        [(0.0, seg0), (1.0, seg1)],
+        out_wav,
+        total_duration=2.0,
+        sample_rate=24000,
+    )
+    assert out_wav.is_file()
+    assert pytest.approx(audio.get_wav_duration(out_wav), abs=0.01) == 2.0
+
+
+def test_get_tts_synthesizer_rejects_unknown_backend() -> None:
+    with pytest.raises(ValueError, match="Unsupported TTS backend"):
+        tts.get_tts_synthesizer("unknown")
+
+
+def test_synthesize_segments_applies_speed_fit_and_skips_empty(tmp_path: Path) -> None:
+    def fake_synth(
+        _text: str, out_wav: Path, sample_rate: int = 24000, **_kwargs: object
+    ) -> Path:
+        samples = np.full(sample_rate * 2, 500, dtype=np.int16)
+        return audio.write_pcm16_mono_wav(samples, out_wav, sample_rate=sample_rate)
+
+    segments = [
+        {"start": 0.0, "end": 1.6, "km_text": "សួស្តី"},
+        {"start": 2.0, "end": 3.0, "km_text": "   "},
+    ]
+    out_wav = tmp_path / "dubbed.wav"
+    seg_dir = tmp_path / "segs"
+
+    report = tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=out_wav,
+        segments_dir=seg_dir,
+        total_duration=3.0,
+        backend="edge",
+        max_speed=1.35,
+        synthesizer_fn=fake_synth,
+    )
+    assert report["segment_count"] == 1
+    assert report["segments"][0]["tempo"] == pytest.approx(1.25, abs=0.02)
+    assert out_wav.is_file()
+    assert (seg_dir / "seg_0000.wav").is_file()
+
+
+def test_m3_cli_all_handles_partial_backend_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    translated_json = tmp_path / "translated_km.json"
+    translated_json.write_text(
+        json.dumps(
+            {
+                "duration": 2.0,
+                "segments": [{"start": 0.0, "end": 2.0, "km_text": "សួស្តី"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_synthesize_segments(
+        segments: list[dict[str, object]],
+        output_wav_path: Path,
+        segments_dir: Path,
+        backend: str,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        if backend == "gtts":
+            raise RuntimeError("HTTP 429 rate limited")
+        output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_pcm16_mono_wav(
+            np.zeros(24000, dtype=np.int16), output_wav_path, sample_rate=24000
+        )
+        return {
+            "backend": backend,
+            "output_wav": str(output_wav_path),
+            "segments_dir": str(segments_dir),
+            "segment_count": len(segments),
+            "duration": 1.0,
+            "elapsed_sec": 0.1,
+            "segments": [],
+        }
+
+    monkeypatch.setattr(m3_tts, "synthesize_segments", fake_synthesize_segments)
+
+    code = m3_tts.main([str(translated_json), "--backend", "all"])
+    assert code == 0
+
+    captured = capsys.readouterr()
+    assert "[edge] OK:" in captured.out
+    assert "[mms] OK:" in captured.out
+    assert "[gtts] FAILED: HTTP 429 rate limited" in captured.err

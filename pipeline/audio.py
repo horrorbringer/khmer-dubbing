@@ -1,10 +1,32 @@
-"""Audio extraction helpers backed by FFmpeg."""
+"""Audio extraction, conversion, and timeline assembly helpers backed by FFmpeg."""
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+import wave
 from pathlib import Path
+
+import numpy as np
+
+
+def _require_ffmpeg() -> None:
+    """Ensure ffmpeg is available on PATH."""
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError(
+            "FFmpeg executable not found on PATH. Install FFmpeg and retry."
+        )
+
+
+def _run_ffmpeg(cmd: list[str], action_label: str) -> None:
+    """Execute an FFmpeg command and raise a readable error on failure."""
+    _require_ffmpeg()
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        stderr_tail = "\n".join(result.stderr.strip().splitlines()[-10:])
+        raise RuntimeError(
+            f"FFmpeg failed {action_label} (exit code {result.returncode}):\n{stderr_tail}"
+        )
 
 
 def build_extract_audio_cmd(
@@ -37,21 +59,10 @@ def extract_audio(
     """Extract mono PCM WAV audio from a video file using FFmpeg."""
     if not video_path.is_file():
         raise FileNotFoundError(f"Input video not found: {video_path}")
-    if shutil.which("ffmpeg") is None:
-        raise RuntimeError(
-            "FFmpeg executable not found on PATH. Install FFmpeg and retry."
-        )
 
     output_wav_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = build_extract_audio_cmd(video_path, output_wav_path, sample_rate=sample_rate)
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-
-    if result.returncode != 0:
-        stderr_tail = "\n".join(result.stderr.strip().splitlines()[-10:])
-        raise RuntimeError(
-            f"FFmpeg failed extracting audio from '{video_path.name}' "
-            f"(exit code {result.returncode}):\n{stderr_tail}"
-        )
+    _run_ffmpeg(cmd, f"extracting audio from '{video_path.name}'")
 
     if not output_wav_path.is_file() or output_wav_path.stat().st_size == 0:
         raise RuntimeError(
@@ -59,3 +70,116 @@ def extract_audio(
         )
 
     return output_wav_path
+
+
+def _build_atempo_filter(tempo: float) -> str:
+    """Build a valid FFmpeg atempo filter chain (each stage in [0.5, 2.0])."""
+    if tempo <= 0:
+        raise ValueError(f"Tempo must be positive, got {tempo}.")
+    factors: list[float] = []
+    remaining = float(tempo)
+    while remaining > 2.0:
+        factors.append(2.0)
+        remaining /= 2.0
+    while remaining < 0.5:
+        factors.append(0.5)
+        remaining /= 0.5
+    factors.append(remaining)
+    return ",".join(f"atempo={factor:.4f}" for factor in factors)
+
+
+def convert_to_wav(
+    input_audio_path: Path,
+    output_wav_path: Path,
+    sample_rate: int = 24000,
+    tempo: float = 1.0,
+) -> Path:
+    """Convert any audio file into standardized mono 16-bit PCM WAV."""
+    if not input_audio_path.is_file():
+        raise FileNotFoundError(f"Input audio file not found: {input_audio_path}")
+
+    output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_audio_path),
+        "-vn",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+    ]
+    if abs(tempo - 1.0) > 1e-3:
+        cmd.extend(["-filter:a", _build_atempo_filter(tempo)])
+    cmd.append(str(output_wav_path))
+
+    _run_ffmpeg(cmd, f"converting '{input_audio_path.name}' to WAV")
+    return output_wav_path
+
+
+def get_wav_duration(wav_path: Path) -> float:
+    """Return the duration in seconds of a WAV file."""
+    with wave.open(str(wav_path), "rb") as wf:
+        frames = wf.getnframes()
+        rate = wf.getframerate()
+    return frames / float(rate) if rate > 0 else 0.0
+
+
+def write_pcm16_mono_wav(
+    samples: np.ndarray,
+    output_wav_path: Path,
+    sample_rate: int,
+) -> Path:
+    """Write a mono int16 or float32 NumPy waveform to a 16-bit PCM WAV file."""
+    output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    if np.issubdtype(samples.dtype, np.floating):
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+    else:
+        pcm = samples.astype(np.int16, copy=False)
+
+    with wave.open(str(output_wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+    return output_wav_path
+
+
+def assemble_timeline_wav(
+    segment_entries: list[tuple[float, Path]],
+    output_wav_path: Path,
+    total_duration: float = 0.0,
+    sample_rate: int = 24000,
+) -> Path:
+    """Place standardized mono PCM WAV segments onto a single silent timeline."""
+    placed: list[tuple[int, np.ndarray]] = []
+    cursor_sample = 0
+    max_end_sample = max(0, int(round(total_duration * sample_rate)))
+
+    for start_sec, seg_path in segment_entries:
+        with wave.open(str(seg_path), "rb") as wf:
+            if (
+                wf.getnchannels() != 1
+                or wf.getsampwidth() != 2
+                or wf.getframerate() != sample_rate
+            ):
+                raise ValueError(
+                    f"Segment '{seg_path.name}' must be {sample_rate} Hz mono 16-bit PCM."
+                )
+            raw = wf.readframes(wf.getnframes())
+        arr = np.frombuffer(raw, dtype=np.int16)
+        start_sample = max(cursor_sample, max(0, int(round(start_sec * sample_rate))))
+        end_sample = start_sample + len(arr)
+        placed.append((start_sample, arr))
+        cursor_sample = end_sample
+        if end_sample > max_end_sample:
+            max_end_sample = end_sample
+
+    timeline = np.zeros(max_end_sample, dtype=np.int16)
+    for start_sample, arr in placed:
+        timeline[start_sample : start_sample + len(arr)] = arr
+
+    return write_pcm16_mono_wav(timeline, output_wav_path, sample_rate=sample_rate)
