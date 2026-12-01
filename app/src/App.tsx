@@ -41,6 +41,8 @@ export default function App() {
   const [outputPath, setOutputPath] = useState("");
   const [asrModel, setAsrModel] = useState("base");
   const [sourceLang, setSourceLang] = useState("auto");
+  const [diarize, setDiarize] = useState(false);
+  const [numSpeakers, setNumSpeakers] = useState("");
   const [translateBackend, setTranslateBackend] = useState("mymemory");
   const [ttsBackend, setTtsBackend] = useState("edge");
   const [ttsVoice, setTtsVoice] = useState("km-KH-SreymomNeural");
@@ -201,6 +203,9 @@ export default function App() {
           translatedJsonPath: jsonPath,
           asrModel,
           sourceLang: sourceLang === "auto" ? null : sourceLang,
+          diarize,
+          numSpeakers:
+            diarize && numSpeakers ? Number.parseInt(numSpeakers, 10) : null,
           translateBackend,
           ttsBackend,
           voice: ttsVoice,
@@ -361,6 +366,28 @@ export default function App() {
             <option value="vi">Vietnamese (vi)</option>
             <option value="fr">French (fr)</option>
           </select>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={diarize}
+              onChange={(e) => setDiarize(e.target.checked)}
+              disabled={running}
+            />
+            Auto-detect speakers (diarize)
+          </label>
+          {diarize && (
+            <select
+              value={numSpeakers}
+              onChange={(e) => setNumSpeakers(e.target.value)}
+              disabled={running}
+              style={{ marginTop: 6 }}
+            >
+              <option value="">Speakers: Auto</option>
+              <option value="2">2 speakers</option>
+              <option value="3">3 speakers</option>
+              <option value="4">4 speakers</option>
+            </select>
+          )}
         </div>
 
         <div>

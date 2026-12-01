@@ -47,6 +47,8 @@ def _run_prepare(
     asr_model: str,
     source_lang: str | None,
     translate_backend: str,
+    diarize: bool,
+    num_speakers: int | None,
     progress_json: bool,
 ) -> Path:
     transcript_json = staging_dir / "transcript.json"
@@ -57,13 +59,17 @@ def _run_prepare(
         step=1,
         total=4,
         id="m1",
-        label="Extracting audio & transcribing speech...",
+        label="Extracting audio, transcribing & diarizing..."
+        if diarize
+        else "Extracting audio & transcribing speech...",
     )
     run_m1(
         video_path=resolved_video,
         output_path=transcript_json,
         model_size=asr_model,
         language=source_lang,
+        diarize=diarize,
+        num_speakers=num_speakers,
     )
 
     _emit_event(
@@ -149,6 +155,8 @@ def run_pipeline(
     mode: str = "full",
     asr_model: str = "base",
     source_lang: str | None = None,
+    diarize: bool = False,
+    num_speakers: int | None = None,
     translate_backend: str = "mymemory",
     tts_backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
@@ -186,6 +194,8 @@ def run_pipeline(
                 asr_model=asr_model,
                 source_lang=source_lang,
                 translate_backend=translate_backend,
+                diarize=diarize,
+                num_speakers=num_speakers,
                 progress_json=progress_json,
             )
             payload = json.loads(target_translated.read_text(encoding="utf-8"))
@@ -231,6 +241,8 @@ def run_pipeline(
             asr_model=asr_model,
             source_lang=source_lang,
             translate_backend=translate_backend,
+            diarize=diarize,
+            num_speakers=num_speakers,
             progress_json=progress_json,
         )
         return _run_render(
@@ -291,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--asr-model", default="base", help="Whisper model size. Default: base.")
     parser.add_argument("--source-lang", default=None, help="Optional source language code.")
+    parser.add_argument("--diarize", action="store_true", help="Enable local speaker diarization.")
+    parser.add_argument("--num-speakers", type=int, default=None, help="Optional speaker count for diarization.")
     parser.add_argument(
         "--translate-backend",
         default="mymemory",
@@ -339,6 +353,8 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             asr_model=args.asr_model,
             source_lang=args.source_lang,
+            diarize=args.diarize,
+            num_speakers=args.num_speakers,
             translate_backend=args.translate_backend,
             tts_backend=args.tts_backend,
             voice=args.voice,

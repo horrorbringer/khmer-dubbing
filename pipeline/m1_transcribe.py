@@ -9,7 +9,24 @@ import tempfile
 from pathlib import Path
 
 from pipeline.audio import extract_audio
+from pipeline.diarize import assign_speakers, diarize_audio
 from pipeline.transcribe import transcribe_audio
+
+
+def _transcribe_and_optionally_diarize(
+    wav_path: Path,
+    model_size: str,
+    language: str | None,
+    diarize: bool,
+    num_speakers: int | None,
+) -> dict[str, object]:
+    """Run Whisper transcription and optionally assign speaker labels."""
+    transcript = transcribe_audio(wav_path, model_size=model_size, language=language)
+    if diarize:
+        turns = diarize_audio(wav_path, num_speakers=num_speakers)
+        transcript["segments"] = assign_speakers(transcript["segments"], turns)
+        transcript["diarized"] = True
+    return transcript
 
 
 def run_m1(
@@ -19,6 +36,8 @@ def run_m1(
     model_size: str = "base",
     language: str | None = None,
     keep_audio: bool = False,
+    diarize: bool = False,
+    num_speakers: int | None = None,
 ) -> Path:
     """Extract audio from a video file and write transcript.json."""
     resolved_video = video_path.resolve()
@@ -30,19 +49,31 @@ def run_m1(
 
     if audio_path is not None:
         wav_path = extract_audio(resolved_video, audio_path.resolve())
-        transcript = transcribe_audio(
-            wav_path, model_size=model_size, language=language
+        transcript = _transcribe_and_optionally_diarize(
+            wav_path,
+            model_size=model_size,
+            language=language,
+            diarize=diarize,
+            num_speakers=num_speakers,
         )
     elif keep_audio:
         wav_path = extract_audio(resolved_video, resolved_video.with_suffix(".wav"))
-        transcript = transcribe_audio(
-            wav_path, model_size=model_size, language=language
+        transcript = _transcribe_and_optionally_diarize(
+            wav_path,
+            model_size=model_size,
+            language=language,
+            diarize=diarize,
+            num_speakers=num_speakers,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="khmer_dub_m1_") as tmp_dir:
             wav_path = extract_audio(resolved_video, Path(tmp_dir) / "audio.wav")
-            transcript = transcribe_audio(
-                wav_path, model_size=model_size, language=language
+            transcript = _transcribe_and_optionally_diarize(
+                wav_path,
+                model_size=model_size,
+                language=language,
+                diarize=diarize,
+                num_speakers=num_speakers,
             )
 
     payload = {
@@ -92,6 +123,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep extracted WAV next to the video when --audio-out is not set.",
     )
+    parser.add_argument(
+        "--diarize",
+        action="store_true",
+        help="Detect speakers locally using sherpa-onnx and assign SPEAKER_XX labels.",
+    )
+    parser.add_argument(
+        "--num-speakers",
+        type=int,
+        default=None,
+        help="Optional exact speaker count for diarization (auto-detected if omitted).",
+    )
     return parser
 
 
@@ -107,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
             model_size=args.model,
             language=args.language,
             keep_audio=args.keep_audio,
+            diarize=args.diarize,
+            num_speakers=args.num_speakers,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

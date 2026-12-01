@@ -131,6 +131,22 @@ def get_wav_duration(wav_path: Path) -> float:
     return frames / float(rate) if rate > 0 else 0.0
 
 
+def load_pcm16_mono_wav(audio_path: Path, expected_rate: int = 16000) -> np.ndarray:
+    """Read a mono 16-bit PCM WAV file into a float32 array in [-1.0, 1.0]."""
+    with wave.open(str(audio_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        framerate = wf.getframerate()
+        if channels != 1 or sampwidth != 2 or framerate != expected_rate:
+            raise ValueError(
+                f"Expected {expected_rate} Hz mono 16-bit PCM WAV, got "
+                f"{framerate} Hz, {channels} channel(s), {sampwidth * 8}-bit."
+            )
+        raw_frames = wf.readframes(wf.getnframes())
+
+    return np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def write_pcm16_mono_wav(
     samples: np.ndarray,
     output_wav_path: Path,

@@ -13,6 +13,8 @@ pub struct DubbingOptions {
     pub translated_json_path: Option<String>,
     pub asr_model: String,
     pub source_lang: Option<String>,
+    pub diarize: bool,
+    pub num_speakers: Option<u32>,
     pub translate_backend: String,
     pub tts_backend: String,
     pub voice: String,
@@ -119,6 +121,15 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         if !lang.trim().is_empty() {
             args.push("--source-lang".to_string());
             args.push(lang.clone());
+        }
+    }
+    if options.diarize {
+        args.push("--diarize".to_string());
+        if let Some(count) = options.num_speakers {
+            if count > 0 {
+                args.push("--num-speakers".to_string());
+                args.push(count.to_string());
+            }
         }
     }
     if let Some(sv) = &options.speaker_voices {

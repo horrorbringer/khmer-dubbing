@@ -2,27 +2,12 @@
 
 from __future__ import annotations
 
-import wave
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-
-def _load_pcm16_mono_wav(audio_path: Path, expected_rate: int = 16000) -> np.ndarray:
-    """Read a 16 kHz mono 16-bit PCM WAV file into a float32 array in [-1.0, 1.0]."""
-    with wave.open(str(audio_path), "rb") as wf:
-        channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        framerate = wf.getframerate()
-        if channels != 1 or sampwidth != 2 or framerate != expected_rate:
-            raise ValueError(
-                f"Expected {expected_rate} Hz mono 16-bit PCM WAV, got "
-                f"{framerate} Hz, {channels} channel(s), {sampwidth * 8}-bit."
-            )
-        raw_frames = wf.readframes(wf.getnframes())
-
-    return np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
+from pipeline.audio import load_pcm16_mono_wav
 
 
 def _create_whisper_model(
@@ -50,7 +35,7 @@ def transcribe_audio(
 
     audio_input: np.ndarray | str
     if audio_path.suffix.lower() == ".wav":
-        audio_input = _load_pcm16_mono_wav(audio_path)
+        audio_input = load_pcm16_mono_wav(audio_path)
     else:
         audio_input = str(audio_path)
 
