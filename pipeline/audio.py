@@ -18,7 +18,7 @@ def _require_ffmpeg() -> None:
         )
 
 
-def _run_ffmpeg(cmd: list[str], action_label: str) -> None:
+def run_ffmpeg(cmd: list[str], action_label: str) -> None:
     """Execute an FFmpeg command and raise a readable error on failure."""
     _require_ffmpeg()
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -27,6 +27,9 @@ def _run_ffmpeg(cmd: list[str], action_label: str) -> None:
         raise RuntimeError(
             f"FFmpeg failed {action_label} (exit code {result.returncode}):\n{stderr_tail}"
         )
+
+
+_run_ffmpeg = run_ffmpeg
 
 
 def build_extract_audio_cmd(
