@@ -114,6 +114,7 @@ def synthesize_segments(
     total_duration: float = 0.0,
     backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
+    speaker_voices: dict[str, str] | None = None,
     mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
@@ -135,6 +136,12 @@ def synthesize_segments(
         start_sec = max(0.0, float(seg.get("start", 0.0)))
         end_sec = max(start_sec, float(seg.get("end", start_sec)))
         slot_duration = end_sec - start_sec
+        speaker = str(seg.get("speaker", "SPEAKER_00"))
+        seg_voice = str(
+            seg.get("voice")
+            or (speaker_voices or {}).get(speaker)
+            or voice
+        )
 
         seg_wav = segments_dir / f"seg_{idx:04d}.wav"
         with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
@@ -143,7 +150,7 @@ def synthesize_segments(
                 km_text,
                 raw_seg_wav,
                 sample_rate=sample_rate,
-                voice=voice,
+                voice=seg_voice,
                 mms_model=mms_model,
             )
             raw_duration = get_wav_duration(raw_seg_wav)
@@ -168,6 +175,8 @@ def synthesize_segments(
                 "index": idx,
                 "start": start_sec,
                 "end": end_sec,
+                "speaker": speaker,
+                "voice": seg_voice,
                 "raw_tts_duration": round(raw_duration, 3),
                 "final_tts_duration": round(final_seg_duration, 3),
                 "tempo": round(applied_tempo, 3),

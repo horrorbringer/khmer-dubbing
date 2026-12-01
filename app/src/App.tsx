@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -10,11 +10,30 @@ interface StageEvent {
   label: string;
 }
 
+interface Segment {
+  start: number;
+  end: number;
+  speaker: string;
+  source_text: string;
+  km_text: string;
+}
+
+interface PipelineResult {
+  outputVideo: string | null;
+  translatedJson: string | null;
+  segments: Segment[] | null;
+}
+
 const STAGES = [
   { step: 1, id: "m1", name: "Transcribe" },
   { step: 2, id: "m2", name: "Translate" },
   { step: 3, id: "m3", name: "Khmer TTS" },
   { step: 4, id: "m4", name: "Merge" },
+];
+
+const EDGE_VOICES = [
+  { id: "km-KH-SreymomNeural", label: "Sreymom (Female)" },
+  { id: "km-KH-PisethNeural", label: "Piseth (Male)" },
 ];
 
 export default function App() {
@@ -28,6 +47,13 @@ export default function App() {
   const [bgVolume, setBgVolume] = useState(0);
   const [duck, setDuck] = useState(false);
 
+  const [translatedJsonPath, setTranslatedJsonPath] = useState("");
+  const [segments, setSegments] = useState<Segment[]>([]);
+  const [customSpeakers, setCustomSpeakers] = useState<string[]>([]);
+  const [speakerVoices, setSpeakerVoices] = useState<Record<string, string>>({
+    SPEAKER_00: "km-KH-SreymomNeural",
+  });
+
   const [running, setRunning] = useState(false);
   const [currentStep, setCurrentStep] = useState(0);
   const [statusLabel, setStatusLabel] = useState("Ready");
@@ -36,6 +62,14 @@ export default function App() {
   const [finishedVideo, setFinishedVideo] = useState("");
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const speakers = useMemo(() => {
+    const set = new Set<string>(["SPEAKER_00", ...customSpeakers]);
+    for (const seg of segments) {
+      if (seg.speaker) set.add(seg.speaker);
+    }
+    return Array.from(set).sort();
+  }, [segments, customSpeakers]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -61,6 +95,19 @@ export default function App() {
     };
   }, []);
 
+  function syncSpeakerDefaults(loadedSegments: Segment[]) {
+    setSpeakerVoices((prev) => {
+      const next = { ...prev };
+      for (const seg of loadedSegments) {
+        const spk = seg.speaker || "SPEAKER_00";
+        if (!next[spk]) {
+          next[spk] = spk === "SPEAKER_01" ? "km-KH-PisethNeural" : ttsVoice;
+        }
+      }
+      return next;
+    });
+  }
+
   async function handlePickVideo() {
     const selected = await open({
       multiple: false,
@@ -85,7 +132,35 @@ export default function App() {
     }
   }
 
-  async function handleRun() {
+  async function handleLoadTranslatedJson() {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (typeof selected !== "string") return;
+
+    try {
+      const data = await invoke<{ source_video?: string; segments?: Segment[] }>(
+        "load_translated_json",
+        { path: selected },
+      );
+      const loaded = Array.isArray(data.segments) ? data.segments : [];
+      setTranslatedJsonPath(selected);
+      setSegments(loaded);
+      syncSpeakerDefaults(loaded);
+      if (data.source_video && !videoPath) {
+        setVideoPath(data.source_video);
+        setOutputPath(data.source_video.replace(/\.[^/.]+$/, "") + "_dubbed_km.mp4");
+      }
+      setCurrentStep(2);
+      setStatusLabel(`Loaded ${loaded.length} segment(s)`);
+      setErrorMsg("");
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function runPipeline(mode: "full" | "prepare" | "render") {
     if (!videoPath.trim()) {
       setErrorMsg("Please choose an input video first.");
       return;
@@ -93,34 +168,110 @@ export default function App() {
 
     setRunning(true);
     setErrorMsg("");
-    setFinishedVideo("");
-    setCurrentStep(0);
-    setStatusLabel("Starting Python pipeline...");
+    if (mode !== "render") {
+      setFinishedVideo("");
+    }
+    setCurrentStep(mode === "render" ? 2 : 0);
+    setStatusLabel(
+      mode === "prepare"
+        ? "Transcribing & translating..."
+        : mode === "render"
+          ? "Saving edits & rendering Khmer dub..."
+          : "Starting Python pipeline...",
+    );
     setLogs([]);
 
     try {
-      const resultPath = await invoke<string>("run_dubbing_pipeline", {
+      let jsonPath = translatedJsonPath.trim() || null;
+      if (mode === "render") {
+        if (!jsonPath) {
+          throw new Error("Prepare or load translated_km.json before rendering.");
+        }
+        await invoke("save_translated_segments", {
+          path: jsonPath,
+          segments,
+        });
+      }
+
+      const result = await invoke<PipelineResult>("run_dubbing_pipeline", {
         options: {
           videoPath,
           outputPath: outputPath.trim() || null,
+          mode,
+          translatedJsonPath: jsonPath,
           asrModel,
           sourceLang: sourceLang === "auto" ? null : sourceLang,
           translateBackend,
           ttsBackend,
           voice: ttsVoice,
+          speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
           bgVolume,
           duck: bgVolume > 0 && duck,
         },
       });
-      setCurrentStep(4);
-      setStatusLabel("Dubbing complete");
-      setFinishedVideo(resultPath);
+
+      if (mode === "prepare") {
+        const loaded = result.segments ?? [];
+        setTranslatedJsonPath(result.translatedJson ?? "");
+        setSegments(loaded);
+        syncSpeakerDefaults(loaded);
+        setCurrentStep(2);
+        setStatusLabel(`Ready to edit (${loaded.length} segment(s))`);
+      } else {
+        setCurrentStep(4);
+        setStatusLabel("Dubbing complete");
+        setFinishedVideo(result.outputVideo ?? "");
+      }
     } catch (err) {
       setErrorMsg(String(err));
       setStatusLabel("Failed");
     } finally {
       setRunning(false);
     }
+  }
+
+  function updateSegment(index: number, patch: Partial<Segment>) {
+    setSegments((prev) =>
+      prev.map((seg, i) => (i === index ? { ...seg, ...patch } : seg)),
+    );
+  }
+
+  function addSegmentAfter(index: number) {
+    setSegments((prev) => {
+      const current = prev[index];
+      const nextSeg: Segment = current
+        ? {
+            start: Number(current.end.toFixed(2)),
+            end: Number((current.end + 2.0).toFixed(2)),
+            speaker: current.speaker || "SPEAKER_00",
+            source_text: "",
+            km_text: "",
+          }
+        : {
+            start: 0,
+            end: 2,
+            speaker: "SPEAKER_00",
+            source_text: "",
+            km_text: "",
+          };
+      const copy = [...prev];
+      copy.splice(index + 1, 0, nextSeg);
+      return copy;
+    });
+  }
+
+  function removeSegment(index: number) {
+    setSegments((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  function handleAddSpeaker() {
+    const nextIdx = speakers.length;
+    const newId = `SPEAKER_${String(nextIdx).padStart(2, "0")}`;
+    setCustomSpeakers((prev) => [...prev, newId]);
+    setSpeakerVoices((prev) => ({
+      ...prev,
+      [newId]: nextIdx % 2 === 1 ? "km-KH-PisethNeural" : "km-KH-SreymomNeural",
+    }));
   }
 
   async function handleRevealOutput() {
@@ -133,7 +284,7 @@ export default function App() {
       <header className="header">
         <div>
           <h1>Khmer Video Dubbing</h1>
-          <p className="subtitle">Local Tauri + Python pipeline (M1–M4)</p>
+          <p className="subtitle">Local Tauri + Python pipeline (M1–M6)</p>
         </div>
         <span className={`badge ${running ? "badge-running" : "badge-idle"}`}>
           {statusLabel}
@@ -141,7 +292,12 @@ export default function App() {
       </header>
 
       <section className="card">
-        <h2>1. Files</h2>
+        <div className="section-head">
+          <h2>1. Files</h2>
+          <button type="button" onClick={handleLoadTranslatedJson} disabled={running}>
+            Load Edited JSON
+          </button>
+        </div>
         <div className="field-row">
           <label>Input Video</label>
           <div className="input-group">
@@ -234,14 +390,17 @@ export default function App() {
 
         {ttsBackend === "edge" && (
           <div>
-            <label>Edge Voice</label>
+            <label>Default Edge Voice</label>
             <select
               value={ttsVoice}
               onChange={(e) => setTtsVoice(e.target.value)}
               disabled={running}
             >
-              <option value="km-KH-SreymomNeural">Sreymom (Female)</option>
-              <option value="km-KH-PisethNeural">Piseth (Male)</option>
+              {EDGE_VOICES.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label}
+                </option>
+              ))}
             </select>
           </div>
         )}
@@ -271,16 +430,159 @@ export default function App() {
         </div>
       </section>
 
-      <section className="actions">
+      <section className="action-bar">
         <button
           type="button"
           className="primary"
-          onClick={handleRun}
+          onClick={() => void runPipeline("prepare")}
           disabled={running || !videoPath.trim()}
         >
-          {running ? "Dubbing in Progress..." : "Start Khmer Dubbing"}
+          {running ? "Working..." : "Prepare & Edit Transcript (M1–M2)"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void runPipeline("full")}
+          disabled={running || !videoPath.trim()}
+        >
+          1-Click Full Dub (M1–M4)
         </button>
       </section>
+
+      {segments.length > 0 && (
+        <section className="card">
+          <div className="section-head">
+            <div>
+              <h2>2. Transcript, Timing & Speaker Editor</h2>
+              <p className="muted path-text">{translatedJsonPath}</p>
+            </div>
+            <button
+              type="button"
+              className="primary-inline"
+              onClick={() => void runPipeline("render")}
+              disabled={running || !videoPath.trim()}
+            >
+              Render Khmer Dub (M3–M4)
+            </button>
+          </div>
+
+          {ttsBackend === "edge" && (
+            <div className="speaker-bar">
+              <div className="speaker-list">
+                {speakers.map((spk) => (
+                  <div key={spk} className="speaker-chip">
+                    <span className="speaker-tag">{spk}</span>
+                    <select
+                      value={speakerVoices[spk] || ttsVoice}
+                      onChange={(e) =>
+                        setSpeakerVoices((prev) => ({
+                          ...prev,
+                          [spk]: e.target.value,
+                        }))
+                      }
+                      disabled={running}
+                    >
+                      {EDGE_VOICES.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+              </div>
+              <button type="button" onClick={handleAddSpeaker} disabled={running}>
+                + Speaker
+              </button>
+            </div>
+          )}
+
+          <div className="editor-table">
+            {segments.map((seg, idx) => (
+              <div key={idx} className="segment-row">
+                <div className="segment-meta">
+                  <div className="time-pair">
+                    <label>
+                      Start (s)
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        value={seg.start}
+                        onChange={(e) =>
+                          updateSegment(idx, { start: Number(e.target.value) || 0 })
+                        }
+                        disabled={running}
+                      />
+                    </label>
+                    <label>
+                      End (s)
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        value={seg.end}
+                        onChange={(e) =>
+                          updateSegment(idx, { end: Number(e.target.value) || 0 })
+                        }
+                        disabled={running}
+                      />
+                    </label>
+                  </div>
+                  <label>
+                    Speaker
+                    <select
+                      value={seg.speaker || "SPEAKER_00"}
+                      onChange={(e) =>
+                        updateSegment(idx, { speaker: e.target.value })
+                      }
+                      disabled={running}
+                    >
+                      {speakers.map((spk) => (
+                        <option key={spk} value={spk}>
+                          {spk}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      onClick={() => addSegmentAfter(idx)}
+                      disabled={running}
+                      title="Insert segment below"
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeSegment(idx)}
+                      disabled={running || segments.length <= 1}
+                      title="Delete segment"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+
+                <div className="segment-texts">
+                  {seg.source_text && (
+                    <div className="source-text">{seg.source_text}</div>
+                  )}
+                  <textarea
+                    rows={2}
+                    value={seg.km_text}
+                    onChange={(e) =>
+                      updateSegment(idx, { km_text: e.target.value })
+                    }
+                    placeholder="Khmer dubbed text..."
+                    disabled={running}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="card">
         <div className="stages">
@@ -290,7 +592,9 @@ export default function App() {
                 ? "done"
                 : currentStep === s.step && running
                   ? "active"
-                  : "pending";
+                  : currentStep === s.step && !running && s.step === 2 && segments.length > 0
+                    ? "done"
+                    : "pending";
             return (
               <div key={s.id} className={`stage stage-${state}`}>
                 <span className="stage-num">{s.step}</span>

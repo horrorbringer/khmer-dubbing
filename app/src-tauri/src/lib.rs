@@ -9,13 +9,24 @@ use tauri::{AppHandle, Emitter};
 pub struct DubbingOptions {
     pub video_path: String,
     pub output_path: Option<String>,
+    pub mode: Option<String>,
+    pub translated_json_path: Option<String>,
     pub asr_model: String,
     pub source_lang: Option<String>,
     pub translate_backend: String,
     pub tts_backend: String,
     pub voice: String,
+    pub speaker_voices: Option<serde_json::Value>,
     pub bg_volume: f64,
     pub duck: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineResult {
+    pub output_video: Option<String>,
+    pub translated_json: Option<String>,
+    pub segments: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,11 +82,14 @@ fn find_python_executable(project_root: &Path) -> String {
 }
 
 fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
+    let mode = options.mode.as_deref().unwrap_or("full");
     let mut args = vec![
         "-u".to_string(),
         "-m".to_string(),
         "pipeline.run_all".to_string(),
         options.video_path.clone(),
+        "--mode".to_string(),
+        mode.to_string(),
         "--asr-model".to_string(),
         options.asr_model.clone(),
         "--translate-backend".to_string(),
@@ -95,11 +109,21 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
             args.push(out.clone());
         }
     }
+    if let Some(tpath) = &options.translated_json_path {
+        if !tpath.trim().is_empty() {
+            args.push("--translated-json".to_string());
+            args.push(tpath.clone());
+        }
+    }
     if let Some(lang) = &options.source_lang {
         if !lang.trim().is_empty() {
             args.push("--source-lang".to_string());
             args.push(lang.clone());
         }
+    }
+    if let Some(sv) = &options.speaker_voices {
+        args.push("--speaker-voices".to_string());
+        args.push(sv.to_string());
     }
     if options.duck {
         args.push("--duck".to_string());
@@ -107,9 +131,10 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     args
 }
 
-fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<String, String> {
+fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineResult, String> {
     let root = find_project_root()?;
     let python = find_python_executable(&root);
+    let mode = options.mode.clone().unwrap_or_else(|| "full".to_string());
     let args = build_pipeline_args(&options);
 
     let mut child = Command::new(&python)
@@ -135,7 +160,10 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<String, S
         lines
     });
 
-    let mut finished_path: Option<String> = None;
+    let mut output_video: Option<String> = None;
+    let mut translated_json: Option<String> = None;
+    let mut segments: Option<serde_json::Value> = None;
+
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
             match val.get("event").and_then(|v| v.as_str()) {
@@ -149,10 +177,19 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<String, S
                     let _ = app.emit("pipeline-stage", payload);
                     continue;
                 }
+                Some("prepared") => {
+                    translated_json = val
+                        .get("translated_json")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    segments = val.get("segments").cloned();
+                    continue;
+                }
                 Some("done") => {
-                    if let Some(p) = val.get("output_video").and_then(|v| v.as_str()) {
-                        finished_path = Some(p.to_string());
-                    }
+                    output_video = val
+                        .get("output_video")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     continue;
                 }
                 _ => {}
@@ -183,17 +220,52 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<String, S
         });
     }
 
-    finished_path.ok_or_else(|| "Pipeline finished without returning output video path".to_string())
+    if mode == "prepare" && translated_json.is_none() {
+        return Err("Prepare mode finished without returning translated_json path".to_string());
+    }
+    if mode != "prepare" && output_video.is_none() {
+        return Err("Pipeline finished without returning output video path".to_string());
+    }
+
+    Ok(PipelineResult {
+        output_video,
+        translated_json,
+        segments,
+    })
 }
 
 #[tauri::command]
 async fn run_dubbing_pipeline(
     app: AppHandle,
     options: DubbingOptions,
-) -> Result<String, String> {
+) -> Result<PipelineResult, String> {
     tauri::async_runtime::spawn_blocking(move || execute_pipeline(app, options))
         .await
         .map_err(|e| format!("Worker task panicked: {e}"))?
+}
+
+#[tauri::command]
+fn save_translated_segments(path: String, segments: serde_json::Value) -> Result<(), String> {
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read '{path}': {e}"))?;
+    let mut payload: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in '{path}': {e}"))?;
+    let obj = payload
+        .as_object_mut()
+        .ok_or_else(|| "Translated JSON root must be an object".to_string())?;
+    obj.insert("segments".to_string(), segments);
+
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize JSON: {e}"))?;
+    std::fs::write(&path, format!("{serialized}\n"))
+        .map_err(|e| format!("Failed to write '{path}': {e}"))
+}
+
+#[tauri::command]
+fn load_translated_json(path: String) -> Result<serde_json::Value, String> {
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read '{path}': {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in '{path}': {e}"))
 }
 
 #[tauri::command]
@@ -219,6 +291,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             run_dubbing_pipeline,
+            save_translated_segments,
+            load_translated_json,
             reveal_in_explorer
         ])
         .run(tauri::generate_context!())

@@ -22,6 +22,7 @@ def run_m3(
     segments_dir: Path | None = None,
     backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
+    speaker_voices: dict[str, str] | None = None,
     mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
 ) -> list[dict[str, Any]]:
@@ -60,6 +61,7 @@ def run_m3(
                     total_duration=total_duration,
                     backend=name,
                     voice=voice,
+                    speaker_voices=speaker_voices,
                     mms_model=mms_model,
                     max_speed=max_speed,
                 )
@@ -91,6 +93,7 @@ def run_m3(
         total_duration=total_duration,
         backend=backend,
         voice=voice,
+        speaker_voices=speaker_voices,
         mms_model=mms_model,
         max_speed=max_speed,
     )
@@ -133,6 +136,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Voice for edge backend (e.g. km-KH-SreymomNeural, km-KH-PisethNeural). Default: {DEFAULT_EDGE_VOICE}.",
     )
     parser.add_argument(
+        "--speaker-voices",
+        default=None,
+        help='Optional JSON mapping speaker IDs to voices (e.g. \'{"SPEAKER_00":"km-KH-SreymomNeural","SPEAKER_01":"km-KH-PisethNeural"}\').',
+    )
+    parser.add_argument(
         "--mms-model",
         default=DEFAULT_MMS_MODEL,
         help=f"Hugging Face repo for mms backend. Default: {DEFAULT_MMS_MODEL}.",
@@ -151,12 +159,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        speaker_voices = (
+            json.loads(args.speaker_voices) if args.speaker_voices else None
+        )
+        if speaker_voices is not None and not isinstance(speaker_voices, dict):
+            raise ValueError("--speaker-voices must be a JSON object.")
         reports = run_m3(
             translated_path=args.translated_json,
             output_wav_path=args.output,
             segments_dir=args.segments_dir,
             backend=args.backend,
             voice=args.voice,
+            speaker_voices=speaker_voices,
             mms_model=args.mms_model,
             max_speed=args.max_speed,
         )

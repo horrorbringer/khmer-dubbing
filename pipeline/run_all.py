@@ -34,26 +34,132 @@ def _emit_event(
             f"[{payload['step']}/{payload['total']}] {payload['label']}",
             flush=True,
         )
+    elif event_type == "prepared":
+        print(f"Prepared translated segments: {payload['translated_json']}", flush=True)
     elif event_type == "done":
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
+
+
+def _run_prepare(
+    resolved_video: Path,
+    staging_dir: Path,
+    translated_out: Path,
+    asr_model: str,
+    source_lang: str | None,
+    translate_backend: str,
+    progress_json: bool,
+) -> Path:
+    transcript_json = staging_dir / "transcript.json"
+
+    _emit_event(
+        progress_json,
+        "stage",
+        step=1,
+        total=4,
+        id="m1",
+        label="Extracting audio & transcribing speech...",
+    )
+    run_m1(
+        video_path=resolved_video,
+        output_path=transcript_json,
+        model_size=asr_model,
+        language=source_lang,
+    )
+
+    _emit_event(
+        progress_json,
+        "stage",
+        step=2,
+        total=4,
+        id="m2",
+        label="Translating transcript to Khmer...",
+    )
+    run_m2(
+        transcript_path=transcript_json,
+        output_path=translated_out,
+        source_lang=source_lang,
+        target_lang="km",
+        backend=translate_backend,
+    )
+    return translated_out
+
+
+def _run_render(
+    resolved_video: Path,
+    translated_json: Path,
+    resolved_output: Path,
+    staging_dir: Path,
+    tts_backend: str,
+    voice: str,
+    speaker_voices: dict[str, str] | None,
+    mms_model: str,
+    bg_volume: float,
+    duck: bool,
+    max_speed: float,
+    progress_json: bool,
+) -> Path:
+    dubbed_wav = staging_dir / "dubbed_audio.wav"
+    segments_dir = staging_dir / "tts_segments"
+
+    _emit_event(
+        progress_json,
+        "stage",
+        step=3,
+        total=4,
+        id="m3",
+        label=f"Synthesizing Khmer speech ({tts_backend})...",
+    )
+    reports = run_m3(
+        translated_path=translated_json,
+        output_wav_path=dubbed_wav,
+        segments_dir=segments_dir,
+        backend=tts_backend,
+        voice=voice,
+        speaker_voices=speaker_voices,
+        mms_model=mms_model,
+        max_speed=max_speed,
+    )
+    if not reports or reports[0].get("status") != "ok":
+        raise RuntimeError(f"TTS stage failed: {reports}")
+
+    _emit_event(
+        progress_json,
+        "stage",
+        step=4,
+        total=4,
+        id="m4",
+        label="Merging Khmer audio into video...",
+    )
+    final_video = run_m4(
+        video_path=resolved_video,
+        dubbed_audio_path=dubbed_wav,
+        output_path=resolved_output,
+        bg_volume=bg_volume,
+        duck=duck,
+    )
+    _emit_event(progress_json, "done", output_video=str(final_video))
+    return final_video
 
 
 def run_pipeline(
     video_path: Path,
     output_path: Path | None = None,
     work_dir: Path | None = None,
+    translated_json_path: Path | None = None,
+    mode: str = "full",
     asr_model: str = "base",
     source_lang: str | None = None,
     translate_backend: str = "mymemory",
     tts_backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
+    speaker_voices: dict[str, str] | None = None,
     mms_model: str = DEFAULT_MMS_MODEL,
     bg_volume: float = 0.0,
     duck: bool = False,
     max_speed: float = 1.35,
     progress_json: bool = False,
 ) -> Path:
-    """Run M1 -> M2 -> M3 -> M4 sequentially and return the final dubbed MP4 path."""
+    """Run M1-M4 (full), M1-M2 (prepare), or M3-M4 (render)."""
     resolved_video = video_path.resolve()
     if not resolved_video.is_file():
         raise FileNotFoundError(f"Input video not found: {resolved_video}")
@@ -65,51 +171,82 @@ def run_pipeline(
     )
 
     def _execute(staging_dir: Path) -> Path:
-        transcript_json = staging_dir / "transcript.json"
+        if mode == "prepare":
+            target_translated = (
+                translated_json_path.resolve()
+                if translated_json_path is not None
+                else resolved_video.with_name(
+                    f"{resolved_video.stem}_translated_km.json"
+                )
+            )
+            _run_prepare(
+                resolved_video=resolved_video,
+                staging_dir=staging_dir,
+                translated_out=target_translated,
+                asr_model=asr_model,
+                source_lang=source_lang,
+                translate_backend=translate_backend,
+                progress_json=progress_json,
+            )
+            payload = json.loads(target_translated.read_text(encoding="utf-8"))
+            _emit_event(
+                progress_json,
+                "prepared",
+                translated_json=str(target_translated),
+                segments=payload.get("segments", []),
+            )
+            return target_translated
+
+        if mode == "render":
+            if translated_json_path is None:
+                raise ValueError("--translated-json is required when --mode render.")
+            resolved_translated = translated_json_path.resolve()
+            if not resolved_translated.is_file():
+                raise FileNotFoundError(
+                    f"Translated JSON file not found: {resolved_translated}"
+                )
+            return _run_render(
+                resolved_video=resolved_video,
+                translated_json=resolved_translated,
+                resolved_output=resolved_output,
+                staging_dir=staging_dir,
+                tts_backend=tts_backend,
+                voice=voice,
+                speaker_voices=speaker_voices,
+                mms_model=mms_model,
+                bg_volume=bg_volume,
+                duck=duck,
+                max_speed=max_speed,
+                progress_json=progress_json,
+            )
+
+        if mode != "full":
+            raise ValueError(f"Unsupported mode '{mode}'. Use full, prepare, or render.")
+
         translated_json = staging_dir / "translated_km.json"
-        dubbed_wav = staging_dir / "dubbed_audio.wav"
-        segments_dir = staging_dir / "tts_segments"
-
-        _emit_event(progress_json, "stage", step=1, total=4, id="m1", label="Extracting audio & transcribing speech...")
-        run_m1(
-            video_path=resolved_video,
-            output_path=transcript_json,
-            model_size=asr_model,
-            language=source_lang,
-        )
-
-        _emit_event(progress_json, "stage", step=2, total=4, id="m2", label="Translating transcript to Khmer...")
-        run_m2(
-            transcript_path=transcript_json,
-            output_path=translated_json,
+        _run_prepare(
+            resolved_video=resolved_video,
+            staging_dir=staging_dir,
+            translated_out=translated_json,
+            asr_model=asr_model,
             source_lang=source_lang,
-            target_lang="km",
-            backend=translate_backend,
+            translate_backend=translate_backend,
+            progress_json=progress_json,
         )
-
-        _emit_event(progress_json, "stage", step=3, total=4, id="m3", label=f"Synthesizing Khmer speech ({tts_backend})...")
-        reports = run_m3(
-            translated_path=translated_json,
-            output_wav_path=dubbed_wav,
-            segments_dir=segments_dir,
-            backend=tts_backend,
+        return _run_render(
+            resolved_video=resolved_video,
+            translated_json=translated_json,
+            resolved_output=resolved_output,
+            staging_dir=staging_dir,
+            tts_backend=tts_backend,
             voice=voice,
+            speaker_voices=speaker_voices,
             mms_model=mms_model,
-            max_speed=max_speed,
-        )
-        if not reports or reports[0].get("status") != "ok":
-            raise RuntimeError(f"TTS stage failed: {reports}")
-
-        _emit_event(progress_json, "stage", step=4, total=4, id="m4", label="Merging Khmer audio into video...")
-        final_video = run_m4(
-            video_path=resolved_video,
-            dubbed_audio_path=dubbed_wav,
-            output_path=resolved_output,
             bg_volume=bg_volume,
             duck=duck,
+            max_speed=max_speed,
+            progress_json=progress_json,
         )
-        _emit_event(progress_json, "done", output_video=str(final_video))
-        return final_video
 
     if work_dir is not None:
         resolved_work = work_dir.resolve()
@@ -135,6 +272,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output dubbed MP4 path (default: <video>_dubbed_km.mp4).",
     )
     parser.add_argument(
+        "--mode",
+        default="full",
+        choices=["full", "prepare", "render"],
+        help="Pipeline mode: full (M1-M4), prepare (M1-M2), or render (M3-M4). Default: full.",
+    )
+    parser.add_argument(
+        "--translated-json",
+        type=Path,
+        default=None,
+        help="Path to translated_km.json (output for prepare, input for render).",
+    )
+    parser.add_argument(
         "--work-dir",
         type=Path,
         default=None,
@@ -154,7 +303,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(TTS_BACKENDS),
         help="Khmer TTS backend. Default: edge.",
     )
-    parser.add_argument("--voice", default=DEFAULT_EDGE_VOICE, help="Edge TTS voice.")
+    parser.add_argument("--voice", default=DEFAULT_EDGE_VOICE, help="Default Edge TTS voice.")
+    parser.add_argument(
+        "--speaker-voices",
+        default=None,
+        help="Optional JSON mapping speaker IDs to TTS voices.",
+    )
     parser.add_argument("--mms-model", default=DEFAULT_MMS_MODEL, help="MMS TTS Hugging Face repo.")
     parser.add_argument("--bg-volume", type=float, default=0.0, help="Original audio volume (0.0-2.0).")
     parser.add_argument("--duck", action="store_true", help="Duck background audio during speech.")
@@ -172,15 +326,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        speaker_voices = (
+            json.loads(args.speaker_voices) if args.speaker_voices else None
+        )
+        if speaker_voices is not None and not isinstance(speaker_voices, dict):
+            raise ValueError("--speaker-voices must be a JSON object.")
         run_pipeline(
             video_path=args.video,
             output_path=args.output,
             work_dir=args.work_dir,
+            translated_json_path=args.translated_json,
+            mode=args.mode,
             asr_model=args.asr_model,
             source_lang=args.source_lang,
             translate_backend=args.translate_backend,
             tts_backend=args.tts_backend,
             voice=args.voice,
+            speaker_voices=speaker_voices,
             mms_model=args.mms_model,
             bg_volume=args.bg_volume,
             duck=args.duck,

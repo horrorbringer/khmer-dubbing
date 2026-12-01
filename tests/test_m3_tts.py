@@ -78,6 +78,53 @@ def test_synthesize_segments_applies_speed_fit_and_skips_empty(tmp_path: Path) -
     assert (seg_dir / "seg_0000.wav").is_file()
 
 
+def test_synthesize_segments_maps_speaker_voices(tmp_path: Path) -> None:
+    seen_voices: list[str] = []
+
+    def fake_synth(
+        _text: str,
+        out_wav: Path,
+        sample_rate: int = 24000,
+        voice: str = "",
+        **_kwargs: object,
+    ) -> Path:
+        seen_voices.append(voice)
+        samples = np.full(sample_rate // 2, 300, dtype=np.int16)
+        return audio.write_pcm16_mono_wav(samples, out_wav, sample_rate=sample_rate)
+
+    segments = [
+        {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "km_text": "សួស្តី"},
+        {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01", "km_text": "បាទ"},
+        {
+            "start": 2.0,
+            "end": 3.0,
+            "speaker": "SPEAKER_00",
+            "voice": "km-KH-PisethNeural",
+            "km_text": "អរគុណ",
+        },
+    ]
+
+    report = tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dubbed.wav",
+        segments_dir=tmp_path / "segs",
+        total_duration=3.0,
+        voice="km-KH-SreymomNeural",
+        speaker_voices={"SPEAKER_01": "km-KH-PisethNeural"},
+        synthesizer_fn=fake_synth,
+    )
+    assert seen_voices == [
+        "km-KH-SreymomNeural",
+        "km-KH-PisethNeural",
+        "km-KH-PisethNeural",
+    ]
+    assert [s["speaker"] for s in report["segments"]] == [
+        "SPEAKER_00",
+        "SPEAKER_01",
+        "SPEAKER_00",
+    ]
+
+
 def test_m3_cli_all_handles_partial_backend_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

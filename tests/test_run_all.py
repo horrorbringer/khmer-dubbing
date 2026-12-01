@@ -64,3 +64,105 @@ def test_run_pipeline_missing_video(
     code = run_all.main([str(tmp_path / "nope.mp4")])
     assert code == 1
     assert "Input video not found" in capsys.readouterr().err
+
+
+def test_run_pipeline_prepare_and_render_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    video = tmp_path / "input.mp4"
+    video.write_bytes(b"video")
+    translated_json = tmp_path / "edited_km.json"
+    out_video = tmp_path / "final.mp4"
+
+    def fake_m1(video_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        output_path.write_text('{"segments":[]}', encoding="utf-8")
+        return output_path
+
+    def fake_m2(transcript_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        output_path.write_text(
+            json.dumps(
+                {
+                    "duration": 2.0,
+                    "segments": [
+                        {
+                            "start": 0.0,
+                            "end": 2.0,
+                            "speaker": "SPEAKER_00",
+                            "source_text": "Hi",
+                            "km_text": "សួស្តី",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return output_path
+
+    monkeypatch.setattr(run_all, "run_m1", fake_m1)
+    monkeypatch.setattr(run_all, "run_m2", fake_m2)
+
+    assert (
+        run_all.main(
+            [
+                str(video),
+                "--mode",
+                "prepare",
+                "--translated-json",
+                str(translated_json),
+                "--progress-json",
+            ]
+        )
+        == 0
+    )
+    prep_events = [
+        json.loads(line) for line in capsys.readouterr().out.strip().splitlines()
+    ]
+    assert prep_events[-1]["event"] == "prepared"
+    assert prep_events[-1]["segments"][0]["km_text"] == "សួស្តី"
+
+    captured_voices: dict[str, str] | None = None
+
+    def fake_m3(
+        translated_path: Path,
+        output_wav_path: Path,
+        speaker_voices: dict[str, str] | None = None,
+        **_kwargs: object,
+    ) -> list[dict[str, object]]:
+        nonlocal captured_voices
+        captured_voices = speaker_voices
+        output_wav_path.write_bytes(b"WAV")
+        return [{"status": "ok", "output_wav": str(output_wav_path)}]
+
+    def fake_m4(
+        video_path: Path, dubbed_audio_path: Path, output_path: Path, **_kwargs: object
+    ) -> Path:
+        output_path.write_bytes(b"MP4")
+        return output_path
+
+    monkeypatch.setattr(run_all, "run_m3", fake_m3)
+    monkeypatch.setattr(run_all, "run_m4", fake_m4)
+
+    assert (
+        run_all.main(
+            [
+                str(video),
+                "-o",
+                str(out_video),
+                "--mode",
+                "render",
+                "--translated-json",
+                str(translated_json),
+                "--speaker-voices",
+                '{"SPEAKER_00":"km-KH-PisethNeural"}',
+                "--progress-json",
+            ]
+        )
+        == 0
+    )
+    assert captured_voices == {"SPEAKER_00": "km-KH-PisethNeural"}
+    render_events = [
+        json.loads(line) for line in capsys.readouterr().out.strip().splitlines()
+    ]
+    assert [e["event"] for e in render_events] == ["stage", "stage", "done"]
+    assert render_events[-1]["output_video"] == str(out_video.resolve())
