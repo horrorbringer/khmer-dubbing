@@ -1,0 +1,30 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Sample media & generated pipeline outputs
+samples/*
+!samples/.gitkeep
+
+# Local model caches / downloads
+models/
+.cache/
+
+# Node / Tauri (M5+)
+node_modules/
+app/dist/
+app/src-tauri/target/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
