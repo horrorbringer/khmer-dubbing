@@ -32,7 +32,8 @@
     "targets": ["nsis"],
     "resources": {
       "../../pipeline/*.py": "pipeline/",
-      "../../requirements.txt": "requirements.txt"
+      "../../requirements.txt": "requirements.txt",
+      "runtime/": "runtime/"
     },
     "icon": [
       "icons/icon.png",

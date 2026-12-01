@@ -22,6 +22,7 @@ models/
 node_modules/
 app/dist/
 app/src-tauri/target/
+app/src-tauri/runtime/
 
 # OS / Editor
 .DS_Store

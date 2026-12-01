@@ -106,9 +106,10 @@ npm install
 npm run tauri dev
 ```
 
-Build the Windows NSIS installer:
+Build the standalone Windows NSIS installer (bundles embeddable Python 3.12, all `pipeline/` modules & packages, and FFmpeg):
 
 ```powershell
+.\.venv\Scripts\python.exe scripts\prepare_bundle.py
 cd app
 npm run tauri build
 ```

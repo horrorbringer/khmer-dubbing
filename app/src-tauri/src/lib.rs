@@ -4,6 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tauri::{AppHandle, Emitter, Manager};
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DubbingOptions {
@@ -89,12 +95,27 @@ fn find_project_root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
     Err("Could not locate project root containing pipeline/run_all.py".to_string())
 }
 
-fn find_python_executable(project_root: &Path) -> String {
+fn find_python_executable(project_root: &Path, app: Option<&AppHandle>) -> String {
     if let Ok(override_py) = std::env::var("KHMER_DUBBING_PYTHON") {
         if !override_py.trim().is_empty() {
             return override_py;
         }
     }
+
+    let root_bundled = project_root.join("runtime").join("python").join("python.exe");
+    if root_bundled.is_file() {
+        return root_bundled.to_string_lossy().into_owned();
+    }
+
+    if let Some(handle) = app {
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            let res_bundled = res_dir.join("runtime").join("python").join("python.exe");
+            if res_bundled.is_file() {
+                return res_bundled.to_string_lossy().into_owned();
+            }
+        }
+    }
+
     let win_venv = project_root.join(".venv").join("Scripts").join("python.exe");
     if win_venv.is_file() {
         return win_venv.to_string_lossy().into_owned();
@@ -104,6 +125,32 @@ fn find_python_executable(project_root: &Path) -> String {
         return unix_venv.to_string_lossy().into_owned();
     }
     "python".to_string()
+}
+
+fn find_ffmpeg_dir(project_root: &Path, app: Option<&AppHandle>) -> Option<PathBuf> {
+    let root_bin = project_root.join("runtime").join("ffmpeg").join("bin");
+    if root_bin.join("ffmpeg.exe").is_file() {
+        return Some(root_bin);
+    }
+    if let Some(handle) = app {
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            let res_bin = res_dir.join("runtime").join("ffmpeg").join("bin");
+            if res_bin.join("ffmpeg.exe").is_file() {
+                return Some(res_bin);
+            }
+        }
+    }
+    None
+}
+
+fn build_augmented_path(extra_dir: Option<&Path>) -> std::ffi::OsString {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let Some(dir) = extra_dir else {
+        return current;
+    };
+    let mut paths = vec![dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&current));
+    std::env::join_paths(paths).unwrap_or(current)
 }
 
 fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
@@ -167,7 +214,9 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
 
 fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineResult, String> {
     let root = find_project_root(Some(&app))?;
-    let python = find_python_executable(&root);
+    let python = find_python_executable(&root, Some(&app));
+    let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+    let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
     let mode = options.mode.clone().unwrap_or_else(|| "full".to_string());
     let args = build_pipeline_args(&options);
 
@@ -177,8 +226,12 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .env("PYTHONPATH", &root)
+        .env("PATH", &augmented_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         cmd.env("KHMER_DUBBING_MODELS_DIR", data_dir.join("models").join("diarization"));
@@ -278,26 +331,31 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
 #[tauri::command]
 fn check_environment(app: AppHandle) -> EnvStatus {
     let root = find_project_root(Some(&app));
-    let (pipeline_ok, project_root_str, python_path) = match root {
+    let (pipeline_ok, project_root_str, python_path, ffmpeg_dir) = match root {
         Ok(dir) => {
-            let py = find_python_executable(&dir);
-            (true, dir.to_string_lossy().into_owned(), py)
+            let py = find_python_executable(&dir, Some(&app));
+            let ff = find_ffmpeg_dir(&dir, Some(&app));
+            (true, dir.to_string_lossy().into_owned(), py, ff)
         }
-        Err(_) => (false, String::new(), "python".to_string()),
+        Err(_) => (false, String::new(), "python".to_string(), None),
     };
 
-    let python_ok = Command::new(&python_path)
+    let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+    let mut py_cmd = Command::new(&python_path);
+    py_cmd
         .arg("-c")
         .arg("import faster_whisper, edge_tts")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .env("PATH", &augmented_path);
+    #[cfg(target_os = "windows")]
+    py_cmd.creation_flags(CREATE_NO_WINDOW);
+    let python_ok = py_cmd.output().map(|o| o.status.success()).unwrap_or(false);
 
-    let ffmpeg_ok = Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let mut ff_cmd = Command::new("ffmpeg");
+    ff_cmd.arg("-version").env("PATH", &augmented_path);
+    #[cfg(target_os = "windows")]
+    ff_cmd.creation_flags(CREATE_NO_WINDOW);
+    let ffmpeg_ok = ff_cmd.output().map(|o| o.status.success()).unwrap_or(false);
 
     EnvStatus {
         python_ok,
