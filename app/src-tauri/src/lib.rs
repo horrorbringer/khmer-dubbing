@@ -42,6 +42,14 @@ pub struct PipelineResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewResult {
+    pub wav_path: String,
+    pub duration: f64,
+    pub tempo: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct StagePayload {
     step: u32,
     total: u32,
@@ -470,6 +478,97 @@ fn export_subtitles_file(
 }
 
 #[tauri::command]
+async fn preview_segment_tts(
+    app: AppHandle,
+    text: String,
+    slot_duration: f64,
+    backend: String,
+    voice: String,
+) -> Result<PreviewResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let tmp_dir = std::env::temp_dir();
+        if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with("khmer_dubbing_preview_") && name.ends_with(".wav") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let out_wav = tmp_dir.join(format!("khmer_dubbing_preview_{stamp}.wav"));
+
+        let args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.preview_tts".to_string(),
+            "--text".to_string(),
+            text,
+            "-o".to_string(),
+            out_wav.to_string_lossy().into_owned(),
+            "--slot-duration".to_string(),
+            format!("{:.3}", slot_duration.max(0.0)),
+            "--backend".to_string(),
+            backend,
+            "--voice".to_string(),
+            voice,
+            "--json".to_string(),
+        ];
+
+        let mut cmd = Command::new(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONPATH", &root)
+            .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to start Python preview ({python}): {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Preview exited with status {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid preview JSON: {e}"))?;
+
+        Ok(PreviewResult {
+            wav_path: parsed
+                .get("output_wav")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| out_wav.to_string_lossy().into_owned()),
+            duration: parsed
+                .get("final_tts_duration")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            tempo: parsed.get("tempo").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        })
+    })
+    .await
+    .map_err(|e| format!("Preview task panicked: {e}"))?
+}
+
+#[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -496,6 +595,7 @@ pub fn run() {
             save_translated_segments,
             load_translated_json,
             export_subtitles_file,
+            preview_segment_tts,
             reveal_in_explorer
         ])
         .run(tauri::generate_context!())

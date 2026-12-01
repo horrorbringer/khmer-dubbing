@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pipeline import audio, m3_tts, tts
+from pipeline import audio, m3_tts, preview_tts, tts
 
 
 def test_convert_to_wav_and_duration(tmp_path: Path) -> None:
@@ -171,3 +171,40 @@ def test_m3_cli_all_handles_partial_backend_failure(
     assert "[edge] OK:" in captured.out
     assert "[mms] OK:" in captured.out
     assert "[gtts] FAILED: HTTP 429 rate limited" in captured.err
+
+
+def test_synthesize_preview_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_wav = tmp_path / "preview.wav"
+
+    def fake_synth(
+        _text: str, wav_path: Path, sample_rate: int = 24000, **_kwargs: object
+    ) -> Path:
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate * 2, 250, dtype=np.int16),
+            wav_path,
+            sample_rate=sample_rate,
+        )
+
+    monkeypatch.setattr(tts, "get_tts_synthesizer", lambda _backend: fake_synth)
+
+    code = preview_tts.main(
+        [
+            "--text",
+            "សួស្តី ខ្មែរ",
+            "-o",
+            str(out_wav),
+            "--slot-duration",
+            "1.6",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert out_wav.is_file()
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["tempo"] == pytest.approx(1.25, abs=0.02)
+    assert 1.5 <= payload["final_tts_duration"] <= 1.7
+
+    with pytest.raises(ValueError, match="cannot be empty"):
+        tts.synthesize_preview("   ", out_wav, synthesizer_fn=fake_synth)

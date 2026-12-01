@@ -107,6 +107,82 @@ def get_tts_synthesizer(backend: str) -> Callable[..., Path]:
     return fn
 
 
+def _synthesize_fitted_segment(
+    km_text: str,
+    out_wav: Path,
+    slot_duration: float,
+    synth: Callable[..., Path],
+    voice: str,
+    mms_model: str,
+    max_speed: float,
+    sample_rate: int,
+) -> tuple[float, float, float]:
+    """Synthesize one segment and optionally speed-fit it to slot_duration."""
+    with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
+        raw_seg_wav = Path(tmp_dir) / "raw.wav"
+        synth(
+            km_text,
+            raw_seg_wav,
+            sample_rate=sample_rate,
+            voice=voice,
+            mms_model=mms_model,
+        )
+        raw_duration = get_wav_duration(raw_seg_wav)
+        applied_tempo = 1.0
+        if (
+            max_speed > 1.0
+            and slot_duration > 0.0
+            and raw_duration > slot_duration * 1.05
+        ):
+            applied_tempo = min(max_speed, raw_duration / slot_duration)
+        convert_to_wav(
+            raw_seg_wav,
+            out_wav,
+            sample_rate=sample_rate,
+            tempo=applied_tempo,
+        )
+    final_duration = get_wav_duration(out_wav)
+    return raw_duration, final_duration, applied_tempo
+
+
+def synthesize_preview(
+    text: str,
+    output_wav_path: Path,
+    slot_duration: float = 0.0,
+    backend: str = "edge",
+    voice: str = DEFAULT_EDGE_VOICE,
+    mms_model: str = DEFAULT_MMS_MODEL,
+    max_speed: float = 1.35,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    synthesizer_fn: Callable[..., Path] | None = None,
+) -> dict[str, Any]:
+    """Synthesize a single Khmer text line to a WAV file for UI/CLI preview."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("Preview text cannot be empty.")
+
+    synth = synthesizer_fn or get_tts_synthesizer(backend)
+    output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_duration, final_duration, applied_tempo = _synthesize_fitted_segment(
+        km_text=cleaned,
+        out_wav=output_wav_path,
+        slot_duration=max(0.0, float(slot_duration)),
+        synth=synth,
+        voice=voice,
+        mms_model=mms_model,
+        max_speed=max_speed,
+        sample_rate=sample_rate,
+    )
+    return {
+        "backend": backend,
+        "voice": voice,
+        "output_wav": str(output_wav_path),
+        "raw_tts_duration": round(raw_duration, 3),
+        "final_tts_duration": round(final_duration, 3),
+        "tempo": round(applied_tempo, 3),
+    }
+
+
 def synthesize_segments(
     segments: list[dict[str, Any]],
     output_wav_path: Path,
@@ -144,31 +220,16 @@ def synthesize_segments(
         )
 
         seg_wav = segments_dir / f"seg_{idx:04d}.wav"
-        with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
-            raw_seg_wav = Path(tmp_dir) / "raw.wav"
-            synth(
-                km_text,
-                raw_seg_wav,
-                sample_rate=sample_rate,
-                voice=seg_voice,
-                mms_model=mms_model,
-            )
-            raw_duration = get_wav_duration(raw_seg_wav)
-            applied_tempo = 1.0
-            if (
-                max_speed > 1.0
-                and slot_duration > 0.0
-                and raw_duration > slot_duration * 1.05
-            ):
-                applied_tempo = min(max_speed, raw_duration / slot_duration)
-            convert_to_wav(
-                raw_seg_wav,
-                seg_wav,
-                sample_rate=sample_rate,
-                tempo=applied_tempo,
-            )
-
-        final_seg_duration = get_wav_duration(seg_wav)
+        raw_duration, final_seg_duration, applied_tempo = _synthesize_fitted_segment(
+            km_text=km_text,
+            out_wav=seg_wav,
+            slot_duration=slot_duration,
+            synth=synth,
+            voice=seg_voice,
+            mms_model=mms_model,
+            max_speed=max_speed,
+            sample_rate=sample_rate,
+        )
         timeline_entries.append((start_sec, seg_wav))
         segment_reports.append(
             {

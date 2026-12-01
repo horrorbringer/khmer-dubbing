@@ -33,6 +33,12 @@ interface EnvStatus {
   projectRoot: string;
 }
 
+interface PreviewResult {
+  wavPath: string;
+  duration: number;
+  tempo: number;
+}
+
 const STAGES = [
   { step: 1, id: "m1", name: "Transcribe" },
   { step: 2, id: "m2", name: "Translate" },
@@ -76,8 +82,13 @@ export default function App() {
   const [finishedVideo, setFinishedVideo] = useState("");
   const [finishedSubtitles, setFinishedSubtitles] = useState("");
   const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
+  const [previewingIdx, setPreviewingIdx] = useState<number | null>(null);
+  const [previewMeta, setPreviewMeta] = useState<
+    Record<number, { duration: number; tempo: number }>
+  >({});
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const speakers = useMemo(() => {
     const set = new Set<string>(["SPEAKER_00", ...customSpeakers]);
@@ -300,6 +311,41 @@ export default function App() {
       ...prev,
       [newId]: nextIdx % 2 === 1 ? "km-KH-PisethNeural" : "km-KH-SreymomNeural",
     }));
+  }
+
+  async function handlePreviewSegment(index: number) {
+    const seg = segments[index];
+    if (!seg || !seg.km_text.trim()) {
+      setErrorMsg("Enter Khmer text in this row before previewing.");
+      return;
+    }
+    const segVoice = speakerVoices[seg.speaker] || ttsVoice;
+    const slotDuration = Math.max(0, Number(seg.end) - Number(seg.start));
+    setPreviewingIdx(index);
+    setErrorMsg("");
+
+    try {
+      const res = await invoke<PreviewResult>("preview_segment_tts", {
+        text: seg.km_text,
+        slotDuration,
+        backend: ttsBackend,
+        voice: segVoice,
+      });
+      setPreviewMeta((prev) => ({
+        ...prev,
+        [index]: { duration: res.duration, tempo: res.tempo },
+      }));
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+      }
+      const audio = new Audio(convertFileSrc(res.wavPath));
+      previewAudioRef.current = audio;
+      await audio.play();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setPreviewingIdx(null);
+    }
   }
 
   async function handleRevealOutput() {
@@ -686,6 +732,14 @@ export default function App() {
                   <div className="row-actions">
                     <button
                       type="button"
+                      onClick={() => void handlePreviewSegment(idx)}
+                      disabled={running || previewingIdx !== null || !seg.km_text.trim()}
+                      title="Preview Khmer TTS for this segment"
+                    >
+                      {previewingIdx === idx ? "..." : "▶"}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => addSegmentAfter(idx)}
                       disabled={running}
                       title="Insert segment below"
@@ -702,6 +756,15 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                {previewMeta[idx] && (
+                  <div className="preview-meta">
+                    TTS duration: {previewMeta[idx].duration.toFixed(2)}s
+                    {previewMeta[idx].tempo > 1
+                      ? ` (fitted at ${previewMeta[idx].tempo.toFixed(2)}x)`
+                      : ""}
+                  </div>
+                )}
 
                 <div className="segment-texts">
                   {seg.source_text && (
