@@ -36,6 +36,16 @@ def has_audio_stream(video_path: Path) -> bool:
     return bool(result.stdout.strip())
 
 
+def escape_subtitles_filter_path(subtitle_path: Path) -> str:
+    """Escape a subtitle file path for FFmpeg's libass subtitles filter."""
+    return (
+        str(subtitle_path.resolve())
+        .replace("\\", "/")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+    )
+
+
 def build_merge_cmd(
     video_path: Path,
     dubbed_audio_path: Path,
@@ -43,10 +53,14 @@ def build_merge_cmd(
     bg_volume: float = 0.0,
     duck: bool = False,
     video_has_audio: bool = True,
+    subtitle_path: Path | None = None,
+    burn_subtitles: bool = False,
 ) -> list[str]:
     """Build the FFmpeg command to mux or mix dubbed audio into the source video."""
     if not 0.0 <= bg_volume <= 2.0:
         raise ValueError(f"bg_volume must be between 0.0 and 2.0, got {bg_volume}.")
+    if burn_subtitles and subtitle_path is None:
+        raise ValueError("subtitle_path is required when burn_subtitles=True.")
 
     base = [
         "ffmpeg",
@@ -57,6 +71,23 @@ def build_merge_cmd(
         str(dubbed_audio_path),
     ]
 
+    video_args = (
+        [
+            "-vf",
+            f"subtitles='{escape_subtitles_filter_path(subtitle_path)}'",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        if burn_subtitles and subtitle_path is not None
+        else ["-c:v", "copy"]
+    )
+
     if bg_volume == 0.0 or not video_has_audio:
         return [
             *base,
@@ -64,8 +95,7 @@ def build_merge_cmd(
             "0:v:0",
             "-map",
             "1:a:0",
-            "-c:v",
-            "copy",
+            *video_args,
             "-c:a",
             "aac",
             "-b:a",
@@ -97,8 +127,7 @@ def build_merge_cmd(
         "0:v:0",
         "-map",
         "[aout]",
-        "-c:v",
-        "copy",
+        *video_args,
         "-c:a",
         "aac",
         "-b:a",
@@ -115,12 +144,19 @@ def merge_dubbed_audio(
     output_video_path: Path,
     bg_volume: float = 0.0,
     duck: bool = False,
+    subtitle_path: Path | None = None,
+    burn_subtitles: bool = False,
 ) -> Path:
     """Mux or mix dubbed Khmer audio into a video file and return output path."""
     if not video_path.is_file():
         raise FileNotFoundError(f"Input video not found: {video_path}")
     if not dubbed_audio_path.is_file():
         raise FileNotFoundError(f"Dubbed audio file not found: {dubbed_audio_path}")
+    if burn_subtitles:
+        if subtitle_path is None:
+            raise ValueError("subtitle_path is required when burn_subtitles=True.")
+        if not subtitle_path.is_file():
+            raise FileNotFoundError(f"Subtitle file not found: {subtitle_path}")
 
     video_has_audio = has_audio_stream(video_path) if bg_volume > 0.0 else False
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
@@ -131,6 +167,8 @@ def merge_dubbed_audio(
         bg_volume=bg_volume,
         duck=duck,
         video_has_audio=video_has_audio,
+        subtitle_path=subtitle_path,
+        burn_subtitles=burn_subtitles,
     )
     run_ffmpeg(cmd, f"merging '{dubbed_audio_path.name}' into '{video_path.name}'")
 

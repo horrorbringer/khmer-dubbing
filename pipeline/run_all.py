@@ -12,6 +12,7 @@ from pipeline.m1_transcribe import run_m1
 from pipeline.m2_translate import run_m2
 from pipeline.m3_tts import run_m3
 from pipeline.m4_merge import run_m4
+from pipeline.subtitles import export_subtitles
 from pipeline.translate import BACKENDS as TRANSLATE_BACKENDS
 from pipeline.tts import (
     DEFAULT_EDGE_VOICE,
@@ -102,6 +103,9 @@ def _run_render(
     bg_volume: float,
     duck: bool,
     max_speed: float,
+    export_subtitles_fmt: str,
+    dual_subtitles: bool,
+    burn_subtitles: bool,
     progress_json: bool,
 ) -> Path:
     dubbed_wav = staging_dir / "dubbed_audio.wav"
@@ -128,13 +132,33 @@ def _run_render(
     if not reports or reports[0].get("status") != "ok":
         raise RuntimeError(f"TTS stage failed: {reports}")
 
+    exported_sub_path: Path | None = None
+    if export_subtitles_fmt in {"srt", "vtt"}:
+        exported_sub_path = export_subtitles(
+            translated_json_path=translated_json,
+            output_path=resolved_output.with_suffix(f".{export_subtitles_fmt}"),
+            fmt=export_subtitles_fmt,
+            dual=dual_subtitles,
+        )
+
+    burn_sub_path = exported_sub_path
+    if burn_subtitles and burn_sub_path is None:
+        burn_sub_path = export_subtitles(
+            translated_json_path=translated_json,
+            output_path=staging_dir / "burn.srt",
+            fmt="srt",
+            dual=dual_subtitles,
+        )
+
     _emit_event(
         progress_json,
         "stage",
         step=4,
         total=4,
         id="m4",
-        label="Merging Khmer audio into video...",
+        label="Merging Khmer audio & burning subtitles..."
+        if burn_subtitles
+        else "Merging Khmer audio into video...",
     )
     final_video = run_m4(
         video_path=resolved_video,
@@ -142,8 +166,15 @@ def _run_render(
         output_path=resolved_output,
         bg_volume=bg_volume,
         duck=duck,
+        subtitle_path=burn_sub_path,
+        burn_subtitles=burn_subtitles,
     )
-    _emit_event(progress_json, "done", output_video=str(final_video))
+    _emit_event(
+        progress_json,
+        "done",
+        output_video=str(final_video),
+        subtitles_path=str(exported_sub_path) if exported_sub_path else None,
+    )
     return final_video
 
 
@@ -165,6 +196,9 @@ def run_pipeline(
     bg_volume: float = 0.0,
     duck: bool = False,
     max_speed: float = 1.35,
+    export_subtitles_fmt: str = "none",
+    dual_subtitles: bool = False,
+    burn_subtitles: bool = False,
     progress_json: bool = False,
 ) -> Path:
     """Run M1-M4 (full), M1-M2 (prepare), or M3-M4 (render)."""
@@ -227,6 +261,9 @@ def run_pipeline(
                 bg_volume=bg_volume,
                 duck=duck,
                 max_speed=max_speed,
+                export_subtitles_fmt=export_subtitles_fmt,
+                dual_subtitles=dual_subtitles,
+                burn_subtitles=burn_subtitles,
                 progress_json=progress_json,
             )
 
@@ -257,6 +294,9 @@ def run_pipeline(
             bg_volume=bg_volume,
             duck=duck,
             max_speed=max_speed,
+            export_subtitles_fmt=export_subtitles_fmt,
+            dual_subtitles=dual_subtitles,
+            burn_subtitles=burn_subtitles,
             progress_json=progress_json,
         )
 
@@ -328,6 +368,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duck", action="store_true", help="Duck background audio during speech.")
     parser.add_argument("--max-speed", type=float, default=1.35, help="Max TTS speedup factor.")
     parser.add_argument(
+        "--export-subtitles",
+        default="none",
+        choices=["none", "srt", "vtt"],
+        help="Optional subtitle format to export next to the output video.",
+    )
+    parser.add_argument(
+        "--dual-subtitles",
+        action="store_true",
+        help="Include both Khmer and source language text in subtitles.",
+    )
+    parser.add_argument(
+        "--burn-subtitles",
+        action="store_true",
+        help="Burn subtitles into the dubbed video frames.",
+    )
+    parser.add_argument(
         "--progress-json",
         action="store_true",
         help="Emit JSON lines for UI progress streaming.",
@@ -363,6 +419,9 @@ def main(argv: list[str] | None = None) -> int:
             bg_volume=args.bg_volume,
             duck=args.duck,
             max_speed=args.max_speed,
+            export_subtitles_fmt=args.export_subtitles,
+            dual_subtitles=args.dual_subtitles,
+            burn_subtitles=args.burn_subtitles,
             progress_json=args.progress_json,
         )
     except Exception as exc:

@@ -15,6 +15,8 @@ def run_m4(
     output_path: Path | None = None,
     bg_volume: float = 0.0,
     duck: bool = False,
+    subtitle_path: Path | None = None,
+    burn_subtitles: bool = False,
 ) -> Path:
     """Merge dubbed audio into a video and write the output MP4."""
     resolved_video = video_path.resolve()
@@ -30,6 +32,8 @@ def run_m4(
         output_video_path=resolved_output,
         bg_volume=bg_volume,
         duck=duck,
+        subtitle_path=subtitle_path.resolve() if subtitle_path is not None else None,
+        burn_subtitles=burn_subtitles,
     )
 
 
@@ -63,6 +67,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Duck original background audio when dubbed speech is active (requires --bg-volume > 0).",
     )
+    parser.add_argument(
+        "--subtitles",
+        type=Path,
+        default=None,
+        help="Optional .srt or .vtt subtitle file to burn into the output video.",
+    )
+    parser.add_argument(
+        "--burn-subtitles",
+        action="store_true",
+        help="Burn --subtitles into video frames (re-encodes video with libx264).",
+    )
     return parser
 
 
@@ -77,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             bg_volume=args.bg_volume,
             duck=args.duck,
+            subtitle_path=args.subtitles,
+            burn_subtitles=args.burn_subtitles,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

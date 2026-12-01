@@ -114,3 +114,35 @@ def test_m4_cli_real_ffmpeg_replace_and_duck(
     stdout = capsys.readouterr().out
     assert "Wrote dubbed video [replace]" in stdout
     assert "Wrote dubbed video [duck+mix(bg=0.15)]" in stdout
+
+
+def test_m4_cli_real_ffmpeg_burn_khmer_subtitles(tmp_path: Path) -> None:
+    video = tmp_path / "clip.mp4"
+    dub_wav = tmp_path / "dub.wav"
+    sub_srt = tmp_path / "khmer.srt"
+    out_burned = tmp_path / "out_burned.mp4"
+
+    _make_sample_video(video, duration_sec=1.5)
+    audio.write_pcm16_mono_wav(
+        np.full(24000, 1000, dtype=np.int16), dub_wav, sample_rate=24000
+    )
+    sub_srt.write_text(
+        "1\n00:00:00,000 --> 00:00:01,500\nសួស្តី\n",
+        encoding="utf-8",
+    )
+
+    assert (
+        m4_merge.main(
+            [
+                str(video),
+                str(dub_wav),
+                "-o",
+                str(out_burned),
+                "--subtitles",
+                str(sub_srt),
+                "--burn-subtitles",
+            ]
+        )
+        == 0
+    )
+    assert out_burned.is_file() and out_burned.stat().st_size > 0

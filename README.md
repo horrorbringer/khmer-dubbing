@@ -95,6 +95,11 @@ python -m pipeline.run_all samples\two_speakers.mp4 `
   ```powershell
   python -m pipeline.m4_merge samples\clip.mp4 samples\dubbed_audio.wav -o samples\dubbed_video.mp4
   ```
+- **Subtitles (`translated_km.json -> .srt / .vtt` + optional burn-in):**
+  ```powershell
+  python -m pipeline.subtitles samples\translated_km.json --format srt --dual
+  python -m pipeline.run_all samples\clip.mp4 --export-subtitles srt --dual-subtitles --burn-subtitles
+  ```
 
 ## Desktop App (Tauri + React)
 

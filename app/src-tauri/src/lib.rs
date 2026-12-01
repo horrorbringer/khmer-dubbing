@@ -27,6 +27,9 @@ pub struct DubbingOptions {
     pub speaker_voices: Option<serde_json::Value>,
     pub bg_volume: f64,
     pub duck: bool,
+    pub subtitle_format: Option<String>,
+    pub dual_subtitles: bool,
+    pub burn_subtitles: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,6 +37,7 @@ pub struct DubbingOptions {
 pub struct PipelineResult {
     pub output_video: Option<String>,
     pub translated_json: Option<String>,
+    pub subtitles_path: Option<String>,
     pub segments: Option<serde_json::Value>,
 }
 
@@ -209,6 +213,18 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     if options.duck {
         args.push("--duck".to_string());
     }
+    if let Some(sub_fmt) = &options.subtitle_format {
+        if sub_fmt == "srt" || sub_fmt == "vtt" {
+            args.push("--export-subtitles".to_string());
+            args.push(sub_fmt.clone());
+        }
+    }
+    if options.dual_subtitles {
+        args.push("--dual-subtitles".to_string());
+    }
+    if options.burn_subtitles {
+        args.push("--burn-subtitles".to_string());
+    }
     args
 }
 
@@ -256,6 +272,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
 
     let mut output_video: Option<String> = None;
     let mut translated_json: Option<String> = None;
+    let mut subtitles_path: Option<String> = None;
     let mut segments: Option<serde_json::Value> = None;
 
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -282,6 +299,10 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
                 Some("done") => {
                     output_video = val
                         .get("output_video")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    subtitles_path = val
+                        .get("subtitles_path")
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
                     continue;
@@ -324,6 +345,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
     Ok(PipelineResult {
         output_video,
         translated_json,
+        subtitles_path,
         segments,
     })
 }
@@ -401,6 +423,53 @@ fn load_translated_json(path: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+fn export_subtitles_file(
+    app: AppHandle,
+    translated_json_path: String,
+    output_path: String,
+    format: String,
+    dual: bool,
+) -> Result<String, String> {
+    let root = find_project_root(Some(&app))?;
+    let python = find_python_executable(&root, Some(&app));
+    let mut args = vec![
+        "-u".to_string(),
+        "-m".to_string(),
+        "pipeline.subtitles".to_string(),
+        translated_json_path,
+        "-o".to_string(),
+        output_path.clone(),
+        "--format".to_string(),
+        format,
+    ];
+    if dual {
+        args.push("--dual".to_string());
+    }
+
+    let mut cmd = Command::new(&python);
+    cmd.args(&args)
+        .current_dir(&root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run subtitle export ({python}): {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("Subtitle export exited with status {}", out.status)
+        } else {
+            err
+        });
+    }
+    Ok(output_path)
+}
+
+#[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -426,6 +495,7 @@ pub fn run() {
             run_dubbing_pipeline,
             save_translated_segments,
             load_translated_json,
+            export_subtitles_file,
             reveal_in_explorer
         ])
         .run(tauri::generate_context!())

@@ -21,6 +21,7 @@ interface Segment {
 interface PipelineResult {
   outputVideo: string | null;
   translatedJson: string | null;
+  subtitlesPath: string | null;
   segments: Segment[] | null;
 }
 
@@ -56,6 +57,9 @@ export default function App() {
   const [ttsVoice, setTtsVoice] = useState("km-KH-SreymomNeural");
   const [bgVolume, setBgVolume] = useState(0);
   const [duck, setDuck] = useState(false);
+  const [subtitleFormat, setSubtitleFormat] = useState("none");
+  const [dualSubtitles, setDualSubtitles] = useState(false);
+  const [burnSubtitles, setBurnSubtitles] = useState(false);
 
   const [translatedJsonPath, setTranslatedJsonPath] = useState("");
   const [segments, setSegments] = useState<Segment[]>([]);
@@ -70,6 +74,7 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState("");
   const [finishedVideo, setFinishedVideo] = useState("");
+  const [finishedSubtitles, setFinishedSubtitles] = useState("");
   const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
@@ -186,6 +191,7 @@ export default function App() {
     if (mode !== "render") {
       setFinishedVideo("");
     }
+    setFinishedSubtitles("");
     setCurrentStep(mode === "render" ? 2 : 0);
     setStatusLabel(
       mode === "prepare"
@@ -225,6 +231,9 @@ export default function App() {
           speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
           bgVolume,
           duck: bgVolume > 0 && duck,
+          subtitleFormat: subtitleFormat === "none" ? null : subtitleFormat,
+          dualSubtitles,
+          burnSubtitles,
         },
       });
 
@@ -239,6 +248,7 @@ export default function App() {
         setCurrentStep(4);
         setStatusLabel("Dubbing complete");
         setFinishedVideo(result.outputVideo ?? "");
+        setFinishedSubtitles(result.subtitlesPath ?? "");
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -295,6 +305,37 @@ export default function App() {
   async function handleRevealOutput() {
     if (!finishedVideo) return;
     await invoke("reveal_in_explorer", { path: finishedVideo });
+  }
+
+  async function handleExportSubtitlesNow(fmt: "srt" | "vtt") {
+    if (!translatedJsonPath) {
+      setErrorMsg("Prepare or load translated_km.json first.");
+      return;
+    }
+    const baseName = (outputPath || videoPath || "subtitles").replace(/\.[^/.]+$/, "");
+    const chosen = await save({
+      defaultPath: `${baseName}.${fmt}`,
+      filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
+    });
+    if (typeof chosen !== "string") return;
+
+    try {
+      await invoke("save_translated_segments", {
+        path: translatedJsonPath,
+        segments,
+      });
+      const out = await invoke<string>("export_subtitles_file", {
+        translatedJsonPath,
+        outputPath: chosen,
+        format: fmt,
+        dual: dualSubtitles,
+      });
+      setFinishedSubtitles(out);
+      setStatusLabel(`Exported ${fmt.toUpperCase()} subtitles`);
+      setErrorMsg("");
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   }
 
   return (
@@ -479,6 +520,37 @@ export default function App() {
             </label>
           )}
         </div>
+
+        <div>
+          <label>Subtitles (M4)</label>
+          <select
+            value={subtitleFormat}
+            onChange={(e) => setSubtitleFormat(e.target.value)}
+            disabled={running}
+          >
+            <option value="none">No subtitle file</option>
+            <option value="srt">Export .srt</option>
+            <option value="vtt">Export .vtt</option>
+          </select>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={dualSubtitles}
+              onChange={(e) => setDualSubtitles(e.target.checked)}
+              disabled={running}
+            />
+            Dual subtitles (Khmer + source)
+          </label>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={burnSubtitles}
+              onChange={(e) => setBurnSubtitles(e.target.checked)}
+              disabled={running}
+            />
+            Burn subtitles into video
+          </label>
+        </div>
       </section>
 
       <section className="action-bar">
@@ -506,14 +578,30 @@ export default function App() {
               <h2>2. Transcript, Timing & Speaker Editor</h2>
               <p className="muted path-text">{translatedJsonPath}</p>
             </div>
-            <button
-              type="button"
-              className="primary-inline"
-              onClick={() => void runPipeline("render")}
-              disabled={running || !videoPath.trim()}
-            >
-              Render Khmer Dub (M3–M4)
-            </button>
+            <div className="row-actions">
+              <button
+                type="button"
+                onClick={() => void handleExportSubtitlesNow("srt")}
+                disabled={running}
+              >
+                Export .srt
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportSubtitlesNow("vtt")}
+                disabled={running}
+              >
+                Export .vtt
+              </button>
+              <button
+                type="button"
+                className="primary-inline"
+                onClick={() => void runPipeline("render")}
+                disabled={running || !videoPath.trim()}
+              >
+                Render Khmer Dub (M3–M4)
+              </button>
+            </div>
           </div>
 
           {ttsBackend === "edge" && (
@@ -676,11 +764,20 @@ export default function App() {
             </button>
           </div>
           <p className="muted path-text">{finishedVideo}</p>
+          {finishedSubtitles && (
+            <p className="muted path-text">Subtitles: {finishedSubtitles}</p>
+          )}
           <video
             className="video-player"
             src={convertFileSrc(finishedVideo)}
             controls
           />
+        </section>
+      )}
+      {!finishedVideo && finishedSubtitles && (
+        <section className="card">
+          <h2>Exported Subtitles</h2>
+          <p className="muted path-text">{finishedSubtitles}</p>
         </section>
       )}
     </main>

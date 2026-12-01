@@ -135,8 +135,15 @@ def test_run_pipeline_prepare_and_render_modes(
         return [{"status": "ok", "output_wav": str(output_wav_path)}]
 
     def fake_m4(
-        video_path: Path, dubbed_audio_path: Path, output_path: Path, **_kwargs: object
+        video_path: Path,
+        dubbed_audio_path: Path,
+        output_path: Path,
+        subtitle_path: Path | None = None,
+        burn_subtitles: bool = False,
+        **_kwargs: object,
     ) -> Path:
+        assert subtitle_path is not None and subtitle_path.is_file()
+        assert burn_subtitles is True
         output_path.write_bytes(b"MP4")
         return output_path
 
@@ -155,14 +162,22 @@ def test_run_pipeline_prepare_and_render_modes(
                 str(translated_json),
                 "--speaker-voices",
                 '{"SPEAKER_00":"km-KH-PisethNeural"}',
+                "--export-subtitles",
+                "srt",
+                "--dual-subtitles",
+                "--burn-subtitles",
                 "--progress-json",
             ]
         )
         == 0
     )
     assert captured_voices == {"SPEAKER_00": "km-KH-PisethNeural"}
+    expected_srt = out_video.with_suffix(".srt")
+    assert expected_srt.is_file()
+    assert "សួស្តី\nHi" in expected_srt.read_text(encoding="utf-8")
     render_events = [
         json.loads(line) for line in capsys.readouterr().out.strip().splitlines()
     ]
     assert [e["event"] for e in render_events] == ["stage", "stage", "done"]
     assert render_events[-1]["output_video"] == str(out_video.resolve())
+    assert render_events[-1]["subtitles_path"] == str(expected_srt.resolve())
