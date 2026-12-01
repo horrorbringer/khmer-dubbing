@@ -51,6 +51,45 @@ export interface WaveformResult {
   peaks: number[];
 }
 
+export interface LlmConfig {
+  provider: "gemini" | "openai" | "ollama";
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  tone: "conversational" | "casual" | "formal" | "concise";
+}
+
+export const LLM_PROVIDER_DEFAULTS: Record<
+  LlmConfig["provider"],
+  { label: string; baseUrl: string; model: string; needsKey: boolean }
+> = {
+  gemini: {
+    label: "Google Gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    model: "gemini-2.5-flash",
+    needsKey: true,
+  },
+  openai: {
+    label: "OpenAI / Compatible API",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    needsKey: true,
+  },
+  ollama: {
+    label: "Ollama (Local)",
+    baseUrl: "http://localhost:11434/v1",
+    model: "gemma3:4b",
+    needsKey: false,
+  },
+};
+
+export const LLM_TONE_OPTIONS = [
+  { value: "conversational", label: "Conversational (Natural Khmer)" },
+  { value: "casual", label: "Casual / Vlog" },
+  { value: "formal", label: "Formal / Documentary" },
+  { value: "concise", label: "Concise (Tight Dub Timing)" },
+] as const;
+
 export interface PreviewMeta {
   duration: number;
   tempo: number;

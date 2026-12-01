@@ -67,6 +67,7 @@ import type {
   EnvStatus,
   FolderVideoItem,
   GlossaryEntry,
+  LlmConfig,
   PipelineResult,
   PreviewMeta,
   PreviewResult,
@@ -77,6 +78,8 @@ import type {
 } from "./types";
 import {
   EDGE_VOICES,
+  LLM_PROVIDER_DEFAULTS,
+  LLM_TONE_OPTIONS,
   SOURCE_LANGUAGES,
   STAGES,
   buildDubOutputPath,
@@ -149,6 +152,33 @@ export default function App() {
       return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
+    }
+  });
+  const [llmConfig, setLlmConfig] = useState<LlmConfig>(() => {
+    const fallback: LlmConfig = {
+      provider: "gemini",
+      baseUrl: LLM_PROVIDER_DEFAULTS.gemini.baseUrl,
+      model: LLM_PROVIDER_DEFAULTS.gemini.model,
+      apiKey: "",
+      tone: "conversational",
+    };
+    try {
+      const raw = localStorage.getItem("khmer-dub-llm-config");
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw) as Partial<LlmConfig>;
+      const provider =
+        parsed.provider && parsed.provider in LLM_PROVIDER_DEFAULTS
+          ? parsed.provider
+          : "gemini";
+      return {
+        provider,
+        baseUrl: parsed.baseUrl || LLM_PROVIDER_DEFAULTS[provider].baseUrl,
+        model: parsed.model || LLM_PROVIDER_DEFAULTS[provider].model,
+        apiKey: parsed.apiKey || "",
+        tone: parsed.tone || "conversational",
+      };
+    } catch {
+      return fallback;
     }
   });
   const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
@@ -274,6 +304,28 @@ export default function App() {
       // ignore storage errors
     }
   }, [glossaryEntries]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("khmer-dub-llm-config", JSON.stringify(llmConfig));
+    } catch {
+      // ignore storage errors
+    }
+  }, [llmConfig]);
+
+  const resolvedLlmPayload = useMemo(
+    () =>
+      translateBackend === "llm"
+        ? {
+            provider: llmConfig.provider,
+            base_url: llmConfig.baseUrl.trim(),
+            model: llmConfig.model.trim(),
+            api_key: llmConfig.apiKey.trim(),
+            tone: llmConfig.tone,
+          }
+        : null,
+    [translateBackend, llmConfig],
+  );
 
   useEffect(() => {
     if (showLogsDrawer) {
@@ -468,6 +520,7 @@ export default function App() {
             diarize && numSpeakers ? Number.parseInt(numSpeakers, 10) : null,
           translateBackend,
           glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
+          llmConfig: resolvedLlmPayload,
           ttsBackend,
           voice: ttsVoice,
           speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
@@ -770,6 +823,7 @@ export default function App() {
         backend: translateBackend,
         sourceLang: sourceLang === "auto" ? null : sourceLang,
         glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
+        llmConfig: resolvedLlmPayload,
         indices: indices ?? null,
       });
 
@@ -1065,6 +1119,7 @@ export default function App() {
               diarize && numSpeakers ? Number.parseInt(numSpeakers, 10) : null,
             translateBackend,
             glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
+            llmConfig: resolvedLlmPayload,
             ttsBackend,
             voice: ttsVoice,
             speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
@@ -1597,10 +1652,34 @@ export default function App() {
                     style={{ width: 162 }}
                     options={[
                       { value: "google", label: "Google Translate (Online)" },
+                      { value: "llm", label: "LLM Context (AI)" },
                       { value: "mymemory", label: "MyMemory (Online)" },
                       { value: "nllb", label: "NLLB-200 (Offline)" },
                     ]}
                   />
+                  {translateBackend === "llm" && (
+                    <Tooltip
+                      title={`Configure ${LLM_PROVIDER_DEFAULTS[llmConfig.provider].label} (${llmConfig.model})`}
+                    >
+                      <Button
+                        size="small"
+                        icon={<SettingOutlined />}
+                        type={
+                          LLM_PROVIDER_DEFAULTS[llmConfig.provider].needsKey &&
+                          !llmConfig.apiKey.trim()
+                            ? "primary"
+                            : "default"
+                        }
+                        ghost={
+                          LLM_PROVIDER_DEFAULTS[llmConfig.provider].needsKey &&
+                          !llmConfig.apiKey.trim()
+                        }
+                        onClick={() => setShowSettingsModal(true)}
+                      >
+                        LLM
+                      </Button>
+                    </Tooltip>
+                  )}
                 </Space>
 
                 <Space size={4}>
@@ -2451,6 +2530,88 @@ export default function App() {
                 </Descriptions.Item>
               </Descriptions>
             )}
+
+            <div
+              style={{
+                borderTop: "1px solid var(--border)",
+                paddingTop: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <Typography.Text strong style={{ fontSize: 13 }}>
+                AI LLM Translation (Context-Aware Khmer)
+              </Typography.Text>
+              <Space wrap size={8} style={{ width: "100%" }}>
+                <Select
+                  value={llmConfig.provider}
+                  disabled={running}
+                  style={{ width: 185 }}
+                  onChange={(nextProvider) => {
+                    const defaults = LLM_PROVIDER_DEFAULTS[nextProvider];
+                    setLlmConfig((prev) => ({
+                      ...prev,
+                      provider: nextProvider,
+                      baseUrl: defaults.baseUrl,
+                      model: defaults.model,
+                    }));
+                  }}
+                  options={Object.entries(LLM_PROVIDER_DEFAULTS).map(
+                    ([value, info]) => ({
+                      value,
+                      label: info.label,
+                    }),
+                  )}
+                />
+                <Select
+                  value={llmConfig.tone}
+                  disabled={running}
+                  style={{ width: 220 }}
+                  onChange={(tone) =>
+                    setLlmConfig((prev) => ({ ...prev, tone }))
+                  }
+                  options={[...LLM_TONE_OPTIONS]}
+                />
+              </Space>
+
+              <Input
+                size="small"
+                addonBefore="Model"
+                value={llmConfig.model}
+                disabled={running}
+                onChange={(e) =>
+                  setLlmConfig((prev) => ({ ...prev, model: e.target.value }))
+                }
+                placeholder={LLM_PROVIDER_DEFAULTS[llmConfig.provider].model}
+              />
+
+              <Input
+                size="small"
+                addonBefore="Endpoint"
+                value={llmConfig.baseUrl}
+                disabled={running}
+                onChange={(e) =>
+                  setLlmConfig((prev) => ({ ...prev, baseUrl: e.target.value }))
+                }
+                placeholder={LLM_PROVIDER_DEFAULTS[llmConfig.provider].baseUrl}
+              />
+
+              <Input.Password
+                size="small"
+                addonBefore="API Key"
+                value={llmConfig.apiKey}
+                disabled={running}
+                onChange={(e) =>
+                  setLlmConfig((prev) => ({ ...prev, apiKey: e.target.value }))
+                }
+                placeholder={
+                  llmConfig.provider === "ollama"
+                    ? "Optional for local Ollama"
+                    : "Stored locally on this machine"
+                }
+              />
+            </div>
           </Space>
         </Modal>
 

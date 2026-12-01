@@ -304,3 +304,106 @@ def test_retranslate_cli_writes_selected_indices(
     assert saved["source_language"] == "en"
     assert saved["segments"][0]["km_text"] == "សួស្តី សៀវមីង"
     assert saved["segments"][1]["km_text"] == "KEEP_1"
+
+
+def test_llm_backend_context_batches_glossary_and_selective_retranslate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    captured_requests: list[dict[str, object]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    def fake_post(url: str, headers=None, json=None, timeout=None):  # noqa: A002
+        captured_requests.append({"url": url, "headers": headers, "json": json})
+        user_content = json["messages"][1]["content"] if "messages" in json else json["contents"][0]["parts"][0]["text"]
+        import json as _json
+
+        parsed_user = _json.loads(user_content)
+        lines = parsed_user["lines"]
+        translations = [f"KM({item['speaker']}): {item['text']}" for item in lines]
+        if "candidates" in str(url) or ":generateContent" in url:
+            return FakeResponse(
+                200,
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": _json.dumps({"translations": translations})}
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        return FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": _json.dumps({"translations": translations})
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    # Full translate via Gemini REST with glossary + tone
+    segs = [
+        {"start": 0.0, "end": 1.5, "speaker": "SPEAKER_00", "text": "Hi Xiao Ming"},
+        {"start": 1.5, "end": 3.0, "speaker": "SPEAKER_01", "text": "Welcome home"},
+    ]
+    translated = translate.translate_segments(
+        segs,
+        source_lang="en",
+        target_lang="km",
+        backend="llm",
+        glossary={"Xiao Ming": "សៀវមីង"},
+        llm_config={
+            "provider": "gemini",
+            "api_key": "test-gemini-key",
+            "model": "gemini-2.5-flash",
+            "tone": "concise",
+        },
+    )
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["headers"]["x-goog-api-key"] == "test-gemini-key"
+    assert ":generateContent" in str(captured_requests[0]["url"])
+    assert translated[0]["km_text"] == "KM(SPEAKER_00): Hi សៀវមីង"
+    assert translated[1]["km_text"] == "KM(SPEAKER_01): Welcome home"
+
+    # Selective re-translate of index 1 via Ollama includes previous_context from index 0
+    monkeypatch.setenv(
+        "KHMER_DUB_LLM_CONFIG",
+        json.dumps({"provider": "ollama", "model": "gemma3:4b"}),
+    )
+    updated = translate.retranslate_segments(
+        translated,
+        source_lang="en",
+        target_lang="km",
+        backend="llm",
+        indices=[1],
+    )
+    assert len(captured_requests) == 2
+    ollama_req = captured_requests[1]
+    assert str(ollama_req["url"]).endswith("/chat/completions")
+    ollama_user = json.loads(ollama_req["json"]["messages"][1]["content"])
+    assert len(ollama_user["previous_context"]) == 1
+    assert ollama_user["previous_context"][0]["source_text"] == "Hi Xiao Ming"
+    assert updated[0]["km_text"] == "KM(SPEAKER_00): Hi សៀវមីង"
+    assert updated[1]["km_text"] == "KM(SPEAKER_01): Welcome home"
+
+    with pytest.raises(ValueError, match="requires an API key"):
+        translate._resolve_llm_config({"provider": "gemini", "api_key": ""})

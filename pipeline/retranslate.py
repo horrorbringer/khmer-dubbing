@@ -35,6 +35,7 @@ def retranslate_file(
     glossary: dict[str, str] | None = None,
     indices: list[int] | None = None,
     write: bool = True,
+    llm_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Re-translate all or selected segments in a translated JSON file."""
     payload = json.loads(translated_json.read_text(encoding="utf-8"))
@@ -54,6 +55,7 @@ def retranslate_file(
         backend=backend,
         glossary=glossary,
         indices=indices,
+        llm_config=llm_config,
     )
 
     payload["segments"] = updated_segments
@@ -89,8 +91,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--backend",
         default="mymemory",
-        choices=["mymemory", "google", "nllb"],
+        choices=["mymemory", "google", "nllb", "llm"],
         help="Translation backend (default: mymemory).",
+    )
+    parser.add_argument(
+        "--llm-config",
+        default=None,
+        help="Optional JSON config for the 'llm' backend.",
     )
     parser.add_argument(
         "--source-lang",
@@ -136,6 +143,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--glossary must be a JSON object")
         glossary = {str(k): str(v) for k, v in parsed_glossary.items()}
 
+    llm_config: dict[str, Any] | None = None
+    if args.llm_config:
+        parsed_llm = json.loads(args.llm_config)
+        if not isinstance(parsed_llm, dict):
+            raise ValueError("--llm-config must be a JSON object")
+        llm_config = parsed_llm
+
     indices = parse_indices(args.indices)
     result = retranslate_file(
         translated_json=Path(args.translated_json),
@@ -145,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         glossary=glossary,
         indices=indices,
         write=not args.no_write,
+        llm_config=llm_config,
     )
 
     if args.json:

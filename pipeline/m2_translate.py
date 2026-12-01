@@ -17,6 +17,7 @@ def run_m2(
     target_lang: str = "km",
     backend: str = "mymemory",
     glossary: dict[str, str] | None = None,
+    llm_config: dict[str, object] | None = None,
 ) -> Path:
     """Read an M1 transcript JSON file and write translated Khmer segments."""
     resolved_input = transcript_path.resolve()
@@ -36,6 +37,7 @@ def run_m2(
         target_lang=target_lang,
         backend=backend,
         glossary=glossary,
+        llm_config=llm_config,
     )
 
     resolved_output.parent.mkdir(parents=True, exist_ok=True)
@@ -85,6 +87,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help='Optional JSON object mapping source terms to fixed Khmer terms (e.g. \'{"Xiao Ming":"សៀវមីង"}\').',
     )
+    parser.add_argument(
+        "--llm-config",
+        default=None,
+        help="Optional JSON config for the 'llm' backend (provider, base_url, model, api_key, tone).",
+    )
     return parser
 
 
@@ -96,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
         glossary = json.loads(args.glossary) if args.glossary else None
         if glossary is not None and not isinstance(glossary, dict):
             raise ValueError("--glossary must be a JSON object.")
+        llm_config = json.loads(args.llm_config) if args.llm_config else None
+        if llm_config is not None and not isinstance(llm_config, dict):
+            raise ValueError("--llm-config must be a JSON object.")
         out_path = run_m2(
             transcript_path=args.transcript,
             output_path=args.output,
@@ -103,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             target_lang=args.target_lang,
             backend=args.backend,
             glossary=glossary,
+            llm_config=llm_config,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

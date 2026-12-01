@@ -54,6 +54,7 @@ def _run_prepare(
     num_speakers: int | None,
     glossary: dict[str, str] | None,
     progress_json: bool,
+    llm_config: dict[str, object] | None = None,
 ) -> Path:
     transcript_json = staging_dir / "transcript.json"
 
@@ -91,6 +92,7 @@ def _run_prepare(
         target_lang="km",
         backend=translate_backend,
         glossary=glossary,
+        llm_config=llm_config,
     )
     return translated_out
 
@@ -222,6 +224,7 @@ def run_pipeline(
     num_speakers: int | None = None,
     translate_backend: str = "mymemory",
     glossary: dict[str, str] | None = None,
+    llm_config: dict[str, object] | None = None,
     tts_backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
     speaker_voices: dict[str, str] | None = None,
@@ -271,6 +274,7 @@ def run_pipeline(
                 num_speakers=num_speakers,
                 glossary=glossary,
                 progress_json=progress_json,
+                llm_config=llm_config,
             )
             payload = json.loads(target_translated.read_text(encoding="utf-8"))
             _emit_event(
@@ -328,6 +332,7 @@ def run_pipeline(
             num_speakers=num_speakers,
             glossary=glossary,
             progress_json=progress_json,
+            llm_config=llm_config,
         )
         return _run_render(
             resolved_video=resolved_video,
@@ -408,6 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--glossary",
         default=None,
         help="Optional JSON mapping source terms to fixed Khmer terms.",
+    )
+    parser.add_argument(
+        "--llm-config",
+        default=None,
+        help="Optional JSON config for the 'llm' translation backend.",
     )
     parser.add_argument(
         "--tts-backend",
@@ -496,6 +506,9 @@ def main(argv: list[str] | None = None) -> int:
         glossary = json.loads(args.glossary) if args.glossary else None
         if glossary is not None and not isinstance(glossary, dict):
             raise ValueError("--glossary must be a JSON object.")
+        llm_config = json.loads(args.llm_config) if args.llm_config else None
+        if llm_config is not None and not isinstance(llm_config, dict):
+            raise ValueError("--llm-config must be a JSON object.")
         run_pipeline(
             video_path=args.video,
             output_path=args.output,
@@ -508,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             num_speakers=args.num_speakers,
             translate_backend=args.translate_backend,
             glossary=glossary,
+            llm_config=llm_config,
             tts_backend=args.tts_backend,
             voice=args.voice,
             speaker_voices=speaker_voices,

@@ -36,6 +36,8 @@ pub struct DubbingOptions {
     pub translate_backend: String,
     #[serde(default)]
     pub glossary: Option<serde_json::Value>,
+    #[serde(default)]
+    pub llm_config: Option<serde_json::Value>,
     pub tts_backend: String,
     pub voice: String,
     pub speaker_voices: Option<serde_json::Value>,
@@ -328,6 +330,11 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
 
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         cmd.env("KHMER_DUBBING_MODELS_DIR", data_dir.join("models").join("diarization"));
+    }
+    if let Some(llm_cfg) = &options.llm_config {
+        let serialized = serde_json::to_string(llm_cfg)
+            .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
+        cmd.env("KHMER_DUB_LLM_CONFIG", serialized);
     }
 
     let mut child = cmd
@@ -654,6 +661,7 @@ async fn retranslate_segments(
     backend: String,
     source_lang: Option<String>,
     glossary: Option<serde_json::Value>,
+    llm_config: Option<serde_json::Value>,
     indices: Option<Vec<usize>>,
 ) -> Result<RetranslateResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -706,6 +714,11 @@ async fn retranslate_segments(
             .env("PYTHONUTF8", "1")
             .env("PYTHONPATH", &root)
             .env("PATH", &augmented_path);
+        if let Some(llm_cfg) = llm_config {
+            let serialized = serde_json::to_string(&llm_cfg)
+                .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
+            cmd.env("KHMER_DUB_LLM_CONFIG", serialized);
+        }
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
