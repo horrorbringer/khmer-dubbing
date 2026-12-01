@@ -1,0 +1,125 @@
+"""Milestone 1 CLI: video -> audio -> transcript.json."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from pipeline.audio import extract_audio
+from pipeline.transcribe import transcribe_audio
+
+
+def run_m1(
+    video_path: Path,
+    output_path: Path | None = None,
+    audio_path: Path | None = None,
+    model_size: str = "base",
+    language: str | None = None,
+    keep_audio: bool = False,
+) -> Path:
+    """Extract audio from a video file and write transcript.json."""
+    resolved_video = video_path.resolve()
+    resolved_output = (
+        output_path.resolve()
+        if output_path is not None
+        else resolved_video.with_name("transcript.json")
+    )
+
+    if audio_path is not None:
+        wav_path = extract_audio(resolved_video, audio_path.resolve())
+        transcript = transcribe_audio(
+            wav_path, model_size=model_size, language=language
+        )
+    elif keep_audio:
+        wav_path = extract_audio(resolved_video, resolved_video.with_suffix(".wav"))
+        transcript = transcribe_audio(
+            wav_path, model_size=model_size, language=language
+        )
+    else:
+        with tempfile.TemporaryDirectory(prefix="khmer_dub_m1_") as tmp_dir:
+            wav_path = extract_audio(resolved_video, Path(tmp_dir) / "audio.wav")
+            transcript = transcribe_audio(
+                wav_path, model_size=model_size, language=language
+            )
+
+    payload = {
+        "source_video": str(resolved_video),
+        **transcript,
+    }
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    resolved_output.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return resolved_output
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for the Milestone 1 CLI."""
+    parser = argparse.ArgumentParser(
+        prog="python -m pipeline.m1_transcribe",
+        description="Extract audio from a video and transcribe it to transcript.json.",
+    )
+    parser.add_argument("video", type=Path, help="Path to the input video file.")
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Path for output JSON (default: transcript.json next to the video).",
+    )
+    parser.add_argument(
+        "--audio-out",
+        type=Path,
+        default=None,
+        help="Optional path to save the extracted 16 kHz mono WAV file.",
+    )
+    parser.add_argument(
+        "--model",
+        default="base",
+        help="faster-whisper model size (e.g. tiny, base, small). Default: base.",
+    )
+    parser.add_argument(
+        "--language",
+        default=None,
+        help="Optional ISO language code (e.g. en, km). Auto-detected if omitted.",
+    )
+    parser.add_argument(
+        "--keep-audio",
+        action="store_true",
+        help="Keep extracted WAV next to the video when --audio-out is not set.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for Milestone 1."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        out_path = run_m1(
+            video_path=args.video,
+            output_path=args.output,
+            audio_path=args.audio_out,
+            model_size=args.model,
+            language=args.language,
+            keep_audio=args.keep_audio,
+        )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    data = json.loads(out_path.read_text(encoding="utf-8"))
+    print(
+        f"Wrote {len(data['segments'])} segment(s) "
+        f"[language={data.get('language')}, duration={data.get('duration')}s] "
+        f"to {out_path}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
