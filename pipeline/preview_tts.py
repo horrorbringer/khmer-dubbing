@@ -38,6 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--voice", default=DEFAULT_EDGE_VOICE, help="Edge TTS voice.")
     parser.add_argument("--mms-model", default=DEFAULT_MMS_MODEL, help="MMS TTS Hugging Face repo.")
     parser.add_argument("--max-speed", type=float, default=1.35, help="Max speed factor.")
+    parser.add_argument("--rate", type=int, default=0, help="Speaking rate delta percentage (e.g. -20 to +40).")
+    parser.add_argument("--pitch", type=int, default=0, help="Edge TTS pitch delta in Hz (e.g. -20 to +20).")
     parser.add_argument("--json", action="store_true", help="Print result as JSON.")
     return parser
 
@@ -55,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
             voice=args.voice,
             mms_model=args.mms_model,
             max_speed=args.max_speed,
+            rate_pct=args.rate,
+            pitch_hz=args.pitch,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline import m2_translate, translate
+from pipeline import m2_translate, retranslate, translate
 
 
 def test_create_translator_rejects_unknown_backend() -> None:
@@ -193,3 +193,114 @@ def test_translate_segments_applies_glossary_and_m2_cli(
     assert code == 0
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     assert payload["segments"][0]["km_text"] == "សួស្តី សៀវមីង"
+
+
+def test_retranslate_segments_partial_and_glossary() -> None:
+    def fake_translate(text: str) -> str:
+        return f"KM:{text}"
+
+    segments = [
+        {
+            "start": 0.0,
+            "end": 1.5,
+            "speaker": "SPEAKER_00",
+            "source_text": "Hello Xiao Ming",
+            "km_text": "OLD_0",
+        },
+        {
+            "start": 1.5,
+            "end": 3.0,
+            "speaker": "SPEAKER_01",
+            "source_text": "Good morning",
+            "km_text": "KEEP_1",
+        },
+    ]
+
+    partial = translate.retranslate_segments(
+        segments,
+        translator_fn=fake_translate,
+        glossary={"Xiao Ming": "សៀវមីង"},
+        indices=[0],
+    )
+    assert partial[0]["km_text"] == "KM:Hello សៀវមីង"
+    assert partial[1]["km_text"] == "KEEP_1"
+
+    all_updated = translate.retranslate_segments(
+        [{"start": 0.0, "end": 1.0, "text": "Hi there", "km_text": "OLD"}],
+        translator_fn=fake_translate,
+    )
+    assert all_updated[0]["source_text"] == "Hi there"
+    assert all_updated[0]["km_text"] == "KM:Hi there"
+
+
+def test_retranslate_cli_writes_selected_indices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fake_translate(text: str) -> str:
+        return text.replace("Hello", "សួស្តី")
+
+    translated_path = tmp_path / "translated_km.json"
+    translated_path.write_text(
+        json.dumps(
+            {
+                "source_language": "auto",
+                "target_language": "km",
+                "translation_backend": "mymemory",
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 1.5,
+                        "speaker": "SPEAKER_00",
+                        "source_text": "Hello Xiao Ming",
+                        "km_text": "OLD_0",
+                    },
+                    {
+                        "start": 1.5,
+                        "end": 3.0,
+                        "speaker": "SPEAKER_00",
+                        "source_text": "Goodbye",
+                        "km_text": "KEEP_1",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    seen_calls: list[dict[str, object]] = []
+
+    def fake_create_translator(**kwargs: object):
+        seen_calls.append(kwargs)
+        return fake_translate
+
+    monkeypatch.setattr(translate, "create_translator", fake_create_translator)
+
+    code = retranslate.main(
+        [
+            "--translated-json",
+            str(translated_path),
+            "--backend",
+            "google",
+            "--glossary",
+            '{"Xiao Ming":"សៀវមីង"}',
+            "--indices",
+            "0",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert seen_calls == [
+        {"backend": "google", "source_lang": "en", "target_lang": "km"}
+    ]
+
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["retranslated_indices"] == [0]
+    assert cli_out["segments"][0]["km_text"] == "សួស្តី សៀវមីង"
+    assert cli_out["segments"][1]["km_text"] == "KEEP_1"
+
+    saved = json.loads(translated_path.read_text(encoding="utf-8"))
+    assert saved["translation_backend"] == "google"
+    assert saved["source_language"] == "en"
+    assert saved["segments"][0]["km_text"] == "សួស្តី សៀវមីង"
+    assert saved["segments"][1]["km_text"] == "KEEP_1"

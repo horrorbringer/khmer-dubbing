@@ -19,11 +19,13 @@ import {
   ScissorOutlined,
   SearchOutlined,
   SettingOutlined,
+  SlidersOutlined,
   SoundOutlined,
   SunOutlined,
   SyncOutlined,
   TeamOutlined,
   ThunderboltOutlined,
+  TranslationOutlined,
   UndoOutlined,
   VideoCameraAddOutlined,
   WarningOutlined,
@@ -38,6 +40,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Popover,
   Progress,
   Segmented,
   Select,
@@ -67,8 +70,10 @@ import type {
   PipelineResult,
   PreviewMeta,
   PreviewResult,
+  RetranslateResult,
   Segment,
   StageEvent,
+  WaveformResult,
 } from "./types";
 import {
   EDGE_VOICES,
@@ -123,6 +128,8 @@ export default function App() {
   const [previewingIdx, setPreviewingIdx] = useState<number | null>(null);
   const [previewAllRunning, setPreviewAllRunning] = useState(false);
   const [previewMeta, setPreviewMeta] = useState<Record<number, PreviewMeta>>({});
+  const [retranslating, setRetranslating] = useState(false);
+  const [retranslatingIdx, setRetranslatingIdx] = useState<number | null>(null);
 
   // Studio UI states
   const [monitorMode, setMonitorMode] = useState<"original" | "dubbed">("original");
@@ -165,6 +172,8 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
+  const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [waveformDuration, setWaveformDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
 
@@ -228,6 +237,35 @@ export default function App() {
       // ignore storage errors
     }
   }, [theme]);
+
+  useEffect(() => {
+    const trimmed = videoPath.trim();
+    if (!trimmed) {
+      setWaveformPeaks([]);
+      setWaveformDuration(0);
+      return;
+    }
+
+    let cancelled = false;
+    void invoke<WaveformResult>("extract_waveform", {
+      mediaPath: trimmed,
+      bins: 360,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setWaveformPeaks(Array.isArray(res.peaks) ? res.peaks : []);
+        setWaveformDuration(Number(res.duration) || 0);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setWaveformPeaks([]);
+        setWaveformDuration(0);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [videoPath]);
 
   useEffect(() => {
     try {
@@ -638,6 +676,8 @@ export default function App() {
           slotDuration,
           backend: ttsBackend,
           voice: segVoice,
+          rate: Math.round(seg.rate ?? 0),
+          pitch: Math.round(seg.pitch ?? 0),
         });
         setPreviewMeta((prev) => ({
           ...prev,
@@ -684,6 +724,8 @@ export default function App() {
         slotDuration,
         backend: ttsBackend,
         voice: segVoice,
+        rate: Math.round(seg.rate ?? 0),
+        pitch: Math.round(seg.pitch ?? 0),
       });
       setPreviewMeta((prev) => ({
         ...prev,
@@ -705,6 +747,61 @@ export default function App() {
   async function handleRevealPath(path: string) {
     if (!path) return;
     await invoke("reveal_in_explorer", { path });
+  }
+
+  async function handleRetranslate(indices?: number[]) {
+    if (running || retranslating || !translatedJsonPath || segments.length === 0) {
+      return;
+    }
+
+    const singleIdx = indices && indices.length === 1 ? indices[0] : null;
+    setRetranslating(true);
+    setRetranslatingIdx(singleIdx);
+    setErrorMsg("");
+
+    try {
+      await invoke("save_translated_segments", {
+        path: translatedJsonPath,
+        segments,
+      });
+
+      const res = await invoke<RetranslateResult>("retranslate_segments", {
+        translatedJson: translatedJsonPath,
+        backend: translateBackend,
+        sourceLang: sourceLang === "auto" ? null : sourceLang,
+        glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
+        indices: indices ?? null,
+      });
+
+      pushUndoSnapshot(segments);
+      setSegments(res.segments);
+      if (indices && indices.length > 0) {
+        setPreviewMeta((prev) => {
+          const next = { ...prev };
+          for (const idx of indices) {
+            delete next[idx];
+          }
+          return next;
+        });
+      } else {
+        setPreviewMeta({});
+      }
+
+      const scope =
+        singleIdx !== null
+          ? `line #${singleIdx + 1}`
+          : `all ${res.segments.length} lines`;
+      setStatusLabel(`Re-translated ${scope} (${res.backend})`);
+      setLogs((prev) => [
+        ...prev,
+        `[re-translate] Updated ${scope} via ${res.backend}`,
+      ]);
+    } catch (err) {
+      setErrorMsg(`Re-translate failed: ${String(err)}`);
+    } finally {
+      setRetranslating(false);
+      setRetranslatingIdx(null);
+    }
   }
 
   async function handleExportSubtitlesNow(fmt: "srt" | "vtt") {
@@ -1605,10 +1702,29 @@ export default function App() {
                   type={Object.keys(glossaryMap).length > 0 ? "primary" : "default"}
                   ghost={Object.keys(glossaryMap).length > 0}
                   onClick={() => setShowGlossaryModal(true)}
-                  disabled={running}
+                  disabled={running || retranslating}
                 >
                   Glossary ({Object.keys(glossaryMap).length})
                 </Button>
+
+                <Tooltip
+                  title={`Re-translate all lines via ${translateBackend}${Object.keys(glossaryMap).length > 0 ? ` + ${Object.keys(glossaryMap).length} glossary term(s)` : ""} without re-running Whisper ASR`}
+                >
+                  <Button
+                    size="small"
+                    icon={<TranslationOutlined />}
+                    loading={retranslating && retranslatingIdx === null}
+                    onClick={() => void handleRetranslate()}
+                    disabled={
+                      running ||
+                      retranslating ||
+                      segments.length === 0 ||
+                      !translatedJsonPath
+                    }
+                  >
+                    Re-translate All
+                  </Button>
+                </Tooltip>
               </Space>
 
               <Space wrap size={6}>
@@ -1616,7 +1732,7 @@ export default function App() {
                   size="small"
                   icon={<UndoOutlined />}
                   onClick={handleUndo}
-                  disabled={running || undoStack.length === 0}
+                  disabled={running || retranslating || undoStack.length === 0}
                   title="Undo last segment edit (Ctrl+Z)"
                 >
                   Undo
@@ -1943,32 +2059,134 @@ export default function App() {
                         </div>
 
                         <div className="col-voice">
-                          {ttsBackend === "edge" ? (
-                            <Select
-                              size="small"
-                              value={
-                                speakerVoices[seg.speaker || "SPEAKER_00"] ||
-                                ttsVoice
+                          <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                            {ttsBackend === "edge" ? (
+                              <Select
+                                size="small"
+                                value={
+                                  speakerVoices[seg.speaker || "SPEAKER_00"] ||
+                                  ttsVoice
+                                }
+                                onChange={(val) => {
+                                  const spk = seg.speaker || "SPEAKER_00";
+                                  setSpeakerVoices((prev) => ({
+                                    ...prev,
+                                    [spk]: val,
+                                  }));
+                                }}
+                                disabled={running}
+                                style={{ width: "100%" }}
+                                options={EDGE_VOICES.map((v) => ({
+                                  value: v.id,
+                                  label: v.label,
+                                }))}
+                              />
+                            ) : (
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                {ttsBackend === "gtts" ? "gTTS Khmer" : "MMS Offline"}
+                              </Typography.Text>
+                            )}
+
+                            <Popover
+                              trigger="click"
+                              placement="left"
+                              title="Line Speech Tuning"
+                              content={
+                                <div
+                                  style={{ width: 210 }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div style={{ marginBottom: 10 }}>
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        justifyContent: "space-between",
+                                        fontSize: 12,
+                                      }}
+                                    >
+                                      <span>Speed delta</span>
+                                      <span>
+                                        {(seg.rate ?? 0) >= 0 ? "+" : ""}
+                                        {Math.round(seg.rate ?? 0)}%
+                                      </span>
+                                    </div>
+                                    <Slider
+                                      min={-30}
+                                      max={40}
+                                      step={5}
+                                      value={Math.round(seg.rate ?? 0)}
+                                      onChange={(val) =>
+                                        updateSegment(idx, { rate: val }, false)
+                                      }
+                                    />
+                                  </div>
+                                  {ttsBackend === "edge" && (
+                                    <div style={{ marginBottom: 10 }}>
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          justifyContent: "space-between",
+                                          fontSize: 12,
+                                        }}
+                                      >
+                                        <span>Pitch delta</span>
+                                        <span>
+                                          {(seg.pitch ?? 0) >= 0 ? "+" : ""}
+                                          {Math.round(seg.pitch ?? 0)}Hz
+                                        </span>
+                                      </div>
+                                      <Slider
+                                        min={-20}
+                                        max={20}
+                                        step={2}
+                                        value={Math.round(seg.pitch ?? 0)}
+                                        onChange={(val) =>
+                                          updateSegment(idx, { pitch: val }, false)
+                                        }
+                                      />
+                                    </div>
+                                  )}
+                                  <Button
+                                    size="small"
+                                    block
+                                    disabled={
+                                      Math.round(seg.rate ?? 0) === 0 &&
+                                      Math.round(seg.pitch ?? 0) === 0
+                                    }
+                                    onClick={() =>
+                                      updateSegment(idx, { rate: 0, pitch: 0 })
+                                    }
+                                  >
+                                    Reset to 0
+                                  </Button>
+                                </div>
                               }
-                              onChange={(val) => {
-                                const spk = seg.speaker || "SPEAKER_00";
-                                setSpeakerVoices((prev) => ({
-                                  ...prev,
-                                  [spk]: val,
-                                }));
-                              }}
-                              disabled={running}
-                              style={{ width: "100%" }}
-                              options={EDGE_VOICES.map((v) => ({
-                                value: v.id,
-                                label: v.label,
-                              }))}
-                            />
-                          ) : (
-                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                              {ttsBackend === "gtts" ? "gTTS Khmer" : "MMS Offline"}
-                            </Typography.Text>
-                          )}
+                            >
+                              <Button
+                                size="small"
+                                block
+                                icon={<SlidersOutlined />}
+                                type={
+                                  Math.round(seg.rate ?? 0) !== 0 ||
+                                  Math.round(seg.pitch ?? 0) !== 0
+                                    ? "primary"
+                                    : "default"
+                                }
+                                ghost={
+                                  Math.round(seg.rate ?? 0) !== 0 ||
+                                  Math.round(seg.pitch ?? 0) !== 0
+                                }
+                                disabled={running}
+                                onClick={(e) => e.stopPropagation()}
+                                style={{ fontSize: 11 }}
+                              >
+                                {Math.round(seg.rate ?? 0) === 0 &&
+                                Math.round(seg.pitch ?? 0) === 0
+                                  ? "Rate / Pitch"
+                                  : `${(seg.rate ?? 0) >= 0 ? "+" : ""}${Math.round(seg.rate ?? 0)}% / ${(seg.pitch ?? 0) >= 0 ? "+" : ""}${Math.round(seg.pitch ?? 0)}Hz`}
+                              </Button>
+                            </Popover>
+                          </Space>
                         </div>
 
                         <div className="col-audio">
@@ -1980,10 +2198,27 @@ export default function App() {
                                 ghost
                                 icon={<CaretRightOutlined />}
                                 loading={previewingIdx === idx}
-                                disabled={running || !seg.km_text.trim()}
+                                disabled={running || retranslating || !seg.km_text.trim()}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   void handlePreviewSegment(idx);
+                                }}
+                              />
+                            </Tooltip>
+                            <Tooltip title={`Re-translate line (${translateBackend})`}>
+                              <Button
+                                size="small"
+                                icon={<TranslationOutlined />}
+                                loading={retranslating && retranslatingIdx === idx}
+                                disabled={
+                                  running ||
+                                  retranslating ||
+                                  !translatedJsonPath ||
+                                  !seg.source_text.trim()
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleRetranslate([idx]);
                                 }}
                               />
                             </Tooltip>
@@ -1991,7 +2226,7 @@ export default function App() {
                               <Button
                                 size="small"
                                 icon={<PlusOutlined />}
-                                disabled={running}
+                                disabled={running || retranslating}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   addSegmentAfter(idx);
@@ -2003,7 +2238,7 @@ export default function App() {
                                 size="small"
                                 danger
                                 icon={<DeleteOutlined />}
-                                disabled={running || segments.length <= 1}
+                                disabled={running || retranslating || segments.length <= 1}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   removeSegment(idx);
@@ -2036,6 +2271,8 @@ export default function App() {
                 activeIndex={activeIndex}
                 currentTime={currentTime}
                 videoDuration={videoDuration}
+                waveformPeaks={waveformPeaks}
+                waveformDuration={waveformDuration}
                 running={running}
                 hasVideo={Boolean(videoPath.trim())}
                 ttsBackend={ttsBackend}

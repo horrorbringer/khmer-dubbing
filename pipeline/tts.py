@@ -14,6 +14,7 @@ from pipeline.audio import (
     assemble_timeline_wav,
     convert_to_wav,
     get_wav_duration,
+    trim_wav_silence,
     write_pcm16_mono_wav,
 )
 
@@ -22,10 +23,27 @@ DEFAULT_MMS_MODEL = "facebook/mms-tts-khm"
 DEFAULT_SAMPLE_RATE = 24000
 
 
-async def _edge_save_async(text: str, voice: str, out_mp3: Path) -> None:
+def _format_edge_delta(value: int | float, unit: str) -> str:
+    """Format signed Edge TTS prosody delta string (e.g. '+15%', '-5Hz')."""
+    rounded = int(round(float(value or 0)))
+    return f"{rounded:+d}{unit}"
+
+
+async def _edge_save_async(
+    text: str,
+    voice: str,
+    out_mp3: Path,
+    rate_pct: int = 0,
+    pitch_hz: int = 0,
+) -> None:
     import edge_tts
 
-    communicate = edge_tts.Communicate(text, voice)
+    communicate = edge_tts.Communicate(
+        text,
+        voice,
+        rate=_format_edge_delta(rate_pct, "%"),
+        pitch=_format_edge_delta(pitch_hz, "Hz"),
+    )
     await communicate.save(str(out_mp3))
 
 
@@ -34,11 +52,21 @@ def _synthesize_edge(
     out_wav: Path,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     voice: str = DEFAULT_EDGE_VOICE,
+    rate_pct: int = 0,
+    pitch_hz: int = 0,
     **_kwargs: Any,
 ) -> Path:
     with tempfile.TemporaryDirectory(prefix="khmer_edge_") as tmp_dir:
         mp3_path = Path(tmp_dir) / "seg.mp3"
-        asyncio.run(_edge_save_async(text, voice, mp3_path))
+        asyncio.run(
+            _edge_save_async(
+                text,
+                voice,
+                mp3_path,
+                rate_pct=rate_pct,
+                pitch_hz=pitch_hz,
+            )
+        )
         return convert_to_wav(mp3_path, out_wav, sample_rate=sample_rate)
 
 
@@ -142,8 +170,11 @@ def _synthesize_fitted_segment(
     max_speed: float,
     sample_rate: int,
     max_slot_duration: float | None = None,
+    backend: str = "edge",
+    rate_pct: int = 0,
+    pitch_hz: int = 0,
 ) -> tuple[float, float, float, float]:
-    """Synthesize one segment and optionally speed-fit it to slot_duration."""
+    """Synthesize one segment, trim silence, and optionally speed-fit to slot_duration."""
     with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
         raw_seg_wav = Path(tmp_dir) / "raw.wav"
         synth(
@@ -152,7 +183,10 @@ def _synthesize_fitted_segment(
             sample_rate=sample_rate,
             voice=voice,
             mms_model=mms_model,
+            rate_pct=rate_pct,
+            pitch_hz=pitch_hz,
         )
+        trim_wav_silence(raw_seg_wav)
         raw_duration = get_wav_duration(raw_seg_wav)
         max_slot = max(slot_duration, max_slot_duration or slot_duration)
         effective_slot = slot_duration
@@ -163,13 +197,19 @@ def _synthesize_fitted_segment(
             comfortable_slot = raw_duration / 1.08
             effective_slot = min(max_slot, max(slot_duration, comfortable_slot))
 
-        applied_tempo = 1.0
+        base_tempo = 1.0
+        if backend != "edge" and rate_pct != 0:
+            base_tempo = max(0.65, min(1.6, 1.0 + (rate_pct / 100.0)))
+
+        applied_tempo = base_tempo
+        expected_duration = raw_duration / base_tempo if base_tempo > 0 else raw_duration
         if (
             max_speed > 1.0
             and effective_slot > 0.0
-            and raw_duration > effective_slot * 1.05
+            and expected_duration > effective_slot * 1.05
         ):
-            applied_tempo = min(max_speed, raw_duration / effective_slot)
+            fit_tempo = raw_duration / effective_slot
+            applied_tempo = min(max(max_speed, base_tempo), max(base_tempo, fit_tempo))
         convert_to_wav(
             raw_seg_wav,
             out_wav,
@@ -188,6 +228,8 @@ def synthesize_preview(
     voice: str = DEFAULT_EDGE_VOICE,
     mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
+    rate_pct: int = 0,
+    pitch_hz: int = 0,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     synthesizer_fn: Callable[..., Path] | None = None,
 ) -> dict[str, Any]:
@@ -207,6 +249,9 @@ def synthesize_preview(
         mms_model=mms_model,
         max_speed=max_speed,
         sample_rate=sample_rate,
+        backend=backend,
+        rate_pct=int(round(rate_pct)),
+        pitch_hz=int(round(pitch_hz)),
     )
     return {
         "backend": backend,
@@ -262,6 +307,8 @@ def synthesize_segments(
             or voice
         )
 
+        seg_rate = int(round(float(seg.get("rate", 0) or 0)))
+        seg_pitch = int(round(float(seg.get("pitch", 0) or 0)))
         seg_wav = segments_dir / f"seg_{idx:04d}.wav"
         raw_duration, final_seg_duration, applied_tempo, effective_slot = (
             _synthesize_fitted_segment(
@@ -274,6 +321,9 @@ def synthesize_segments(
                 max_speed=max_speed,
                 sample_rate=sample_rate,
                 max_slot_duration=max_slot,
+                backend=backend,
+                rate_pct=seg_rate,
+                pitch_hz=seg_pitch,
             )
         )
         overflow_sec = max(0.0, round(final_seg_duration - max_slot, 3)) if max_slot > 0 else 0.0

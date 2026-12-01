@@ -74,6 +74,25 @@ pub struct PreviewResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetranslateResult {
+    pub translated_json: String,
+    pub backend: String,
+    pub source_language: String,
+    pub target_language: String,
+    pub segments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveformResult {
+    pub media: String,
+    pub duration: f64,
+    pub bins: usize,
+    pub peaks: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct StagePayload {
     step: u32,
     total: u32,
@@ -534,6 +553,8 @@ async fn preview_segment_tts(
     slot_duration: f64,
     backend: String,
     voice: String,
+    rate: Option<i32>,
+    pitch: Option<i32>,
 ) -> Result<PreviewResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = find_project_root(Some(&app))?;
@@ -558,7 +579,7 @@ async fn preview_segment_tts(
             .unwrap_or(0);
         let out_wav = tmp_dir.join(format!("khmer_dubbing_preview_{stamp}.wav"));
 
-        let args = vec![
+        let mut args = vec![
             "-u".to_string(),
             "-m".to_string(),
             "pipeline.preview_tts".to_string(),
@@ -574,6 +595,14 @@ async fn preview_segment_tts(
             voice,
             "--json".to_string(),
         ];
+        if let Some(r) = rate.filter(|v| *v != 0) {
+            args.push("--rate".to_string());
+            args.push(r.to_string());
+        }
+        if let Some(p) = pitch.filter(|v| *v != 0) {
+            args.push("--pitch".to_string());
+            args.push(p.to_string());
+        }
 
         let mut cmd = Command::new(&python);
         cmd.args(&args)
@@ -616,6 +645,192 @@ async fn preview_segment_tts(
     })
     .await
     .map_err(|e| format!("Preview task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn retranslate_segments(
+    app: AppHandle,
+    translated_json: String,
+    backend: String,
+    source_lang: Option<String>,
+    glossary: Option<serde_json::Value>,
+    indices: Option<Vec<usize>>,
+) -> Result<RetranslateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let mut args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.retranslate".to_string(),
+            "--translated-json".to_string(),
+            translated_json.clone(),
+            "--backend".to_string(),
+            backend.clone(),
+            "--json".to_string(),
+        ];
+
+        if let Some(lang) = source_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto")
+        {
+            args.push("--source-lang".to_string());
+            args.push(lang.to_string());
+        }
+
+        if let Some(glossary_val) = glossary {
+            let glossary_json = serde_json::to_string(&glossary_val)
+                .map_err(|e| format!("Failed to serialize glossary JSON: {e}"))?;
+            args.push("--glossary".to_string());
+            args.push(glossary_json);
+        }
+
+        if let Some(idxs) = indices.filter(|v| !v.is_empty()) {
+            let joined = idxs
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            args.push("--indices".to_string());
+            args.push(joined);
+        }
+
+        let mut cmd = Command::new(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONPATH", &root)
+            .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run re-translate ({python}): {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Re-translate exited with status {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid re-translate JSON: {e}"))?;
+
+        Ok(RetranslateResult {
+            translated_json: parsed
+                .get("translated_json")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or(translated_json),
+            backend: parsed
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or(backend),
+            source_language: parsed
+                .get("source_language")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "en".to_string()),
+            target_language: parsed
+                .get("target_language")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "km".to_string()),
+            segments: parsed
+                .get("segments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+        })
+    })
+    .await
+    .map_err(|e| format!("Re-translate task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn extract_waveform(
+    app: AppHandle,
+    media_path: String,
+    bins: Option<usize>,
+) -> Result<WaveformResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+        let resolved_bins = bins.unwrap_or(360).clamp(40, 1200);
+
+        let args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.waveform".to_string(),
+            media_path.clone(),
+            "--bins".to_string(),
+            resolved_bins.to_string(),
+            "--json".to_string(),
+        ];
+
+        let mut cmd = Command::new(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONPATH", &root)
+            .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to extract waveform ({python}): {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Waveform extraction exited with status {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid waveform JSON: {e}"))?;
+
+        let peaks = parsed
+            .get("peaks")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|n| n.as_f64()).collect())
+            .unwrap_or_default();
+
+        Ok(WaveformResult {
+            media: parsed
+                .get("media")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or(media_path),
+            duration: parsed
+                .get("duration")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            bins: parsed
+                .get("bins")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(resolved_bins),
+            peaks,
+        })
+    })
+    .await
+    .map_err(|e| format!("Waveform task panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -693,6 +908,8 @@ pub fn run() {
             load_translated_json,
             export_subtitles_file,
             preview_segment_tts,
+            retranslate_segments,
+            extract_waveform,
             list_folder_videos,
             reveal_in_explorer
         ])

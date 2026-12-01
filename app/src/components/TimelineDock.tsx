@@ -37,6 +37,8 @@ interface TimelineDockProps {
   activeIndex: number | null;
   currentTime: number;
   videoDuration: number;
+  waveformPeaks?: number[];
+  waveformDuration?: number;
   running: boolean;
   hasVideo: boolean;
   ttsBackend: string;
@@ -90,6 +92,8 @@ export function TimelineDock({
   activeIndex,
   currentTime,
   videoDuration,
+  waveformPeaks = [],
+  waveformDuration = 0,
   running,
   hasVideo,
   ttsBackend,
@@ -133,6 +137,7 @@ export function TimelineDock({
 }: TimelineDockProps) {
   const [pxPerSec, setPxPerSec] = useState(56);
   const trackScrollRef = useRef<HTMLDivElement | null>(null);
+  const suppressClipClickRef = useRef(false);
 
   const maxSegmentEnd = useMemo(() => {
     let maxEnd = 0;
@@ -207,6 +212,51 @@ export function TimelineDock({
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function startMoveDrag(
+    e: React.PointerEvent<HTMLDivElement>,
+    idx: number,
+  ) {
+    if ((e.target as HTMLElement).closest(".tl-handle")) return;
+    e.stopPropagation();
+    if (running) return;
+    const seg = segments[idx];
+    if (!seg) return;
+
+    const startX = e.clientX;
+    const initialStart = seg.start;
+    const duration = Math.max(0.2, seg.end - seg.start);
+    let moved = false;
+    let firstMove = true;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      if (!moved && Math.abs(dx) < 4) return;
+      moved = true;
+      suppressClipClickRef.current = true;
+      const dt = dx / pxPerSec;
+      const snapped = (val: number) => Math.round(val * 10) / 10;
+      const nextStart = snapped(
+        Math.max(0, Math.min(totalDuration - duration, initialStart + dt)),
+      );
+      const nextEnd = snapped(nextStart + duration);
+      onUpdateSegmentTiming(idx, nextStart, nextEnd, firstMove);
+      firstMove = false;
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (moved) {
+        setTimeout(() => {
+          suppressClipClickRef.current = false;
+        }, 0);
+      }
     };
 
     window.addEventListener("pointermove", onMove);
@@ -619,14 +669,40 @@ export function TimelineDock({
                     <div
                       className="video-strip"
                       style={{
-                        width: `${Math.max((videoDuration || maxSegmentEnd || 10) * pxPerSec, 80)}px`,
+                        width: `${Math.max((videoDuration || waveformDuration || maxSegmentEnd || 10) * pxPerSec, 80)}px`,
                       }}
                     >
+                      {waveformPeaks.length > 0 && (
+                        <svg
+                          className="video-waveform"
+                          viewBox={`0 0 ${waveformPeaks.length * 4} 40`}
+                          preserveAspectRatio="none"
+                          aria-hidden="true"
+                        >
+                          {waveformPeaks.map((peak, i) => {
+                            const h = Math.max(2, peak * 34);
+                            const y = (40 - h) / 2;
+                            return (
+                              <rect
+                                key={i}
+                                x={i * 4 + 0.5}
+                                y={y}
+                                width={2.5}
+                                height={h}
+                                rx={1}
+                                fill="currentColor"
+                              />
+                            );
+                          })}
+                        </svg>
+                      )}
                       <span className="video-strip-label">
-                        Source Video{" "}
+                        Source Audio{" "}
                         {videoDuration > 0
                           ? `(${formatRulerTime(videoDuration)})`
-                          : ""}
+                          : waveformDuration > 0
+                            ? `(${formatRulerTime(waveformDuration)})`
+                            : ""}
                       </span>
                     </div>
                   )}
@@ -665,8 +741,10 @@ export function TimelineDock({
                                 ? palette.lightText
                                 : palette.text,
                           }}
+                          onPointerDown={(e) => startMoveDrag(e, idx)}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (suppressClipClickRef.current) return;
                             onSelectSegment(idx);
                             onSeek(seg.start);
                           }}

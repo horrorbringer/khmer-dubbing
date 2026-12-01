@@ -234,3 +234,56 @@ def test_synthesize_segments_fit_gaps_uses_trailing_silence(tmp_path: Path) -> N
     assert first["effective_slot"] > 1.6
     assert first["tempo"] <= 1.10
     assert first["overflow_sec"] == 0.0
+
+
+def test_trim_wav_silence_and_edge_fades(tmp_path: Path) -> None:
+    wav_path = tmp_path / "padded.wav"
+    sr = 24000
+    lead = np.zeros(sr // 2, dtype=np.int16)
+    voice = np.full(sr // 2, 4000, dtype=np.int16)
+    tail = np.zeros(sr // 2, dtype=np.int16)
+    audio.write_pcm16_mono_wav(np.concatenate([lead, voice, tail]), wav_path, sample_rate=sr)
+
+    audio.trim_wav_silence(wav_path, threshold_db=-48.0, pad_ms=25.0)
+    trimmed_dur = audio.get_wav_duration(wav_path)
+    assert 0.50 <= trimmed_dur <= 0.60
+
+    timeline_wav = tmp_path / "faded_timeline.wav"
+    audio.assemble_timeline_wav([(0.0, wav_path)], timeline_wav, total_duration=1.0, sample_rate=sr, fade_ms=12.0)
+    samples = audio.load_pcm16_mono_wav(timeline_wav, expected_rate=sr)
+    assert abs(samples[0]) < 0.005
+
+
+def test_synthesize_segments_and_preview_pass_rate_and_pitch(tmp_path: Path) -> None:
+    seen: list[tuple[int, int]] = []
+
+    def fake_synth(
+        _text: str,
+        out_wav: Path,
+        sample_rate: int = 24000,
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+        **_kwargs: object,
+    ) -> Path:
+        seen.append((rate_pct, pitch_hz))
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate, 600, dtype=np.int16), out_wav, sample_rate=sample_rate
+        )
+
+    assert tts._format_edge_delta(15, "%") == "+15%"
+    assert tts._format_edge_delta(-6, "Hz") == "-6Hz"
+
+    tts.synthesize_preview(
+        "សួស្តី",
+        tmp_path / "p.wav",
+        rate_pct=15,
+        pitch_hz=-4,
+        synthesizer_fn=fake_synth,
+    )
+    tts.synthesize_segments(
+        segments=[{"start": 0.0, "end": 1.2, "km_text": "សួស្តី", "rate": -10, "pitch": 6}],
+        output_wav_path=tmp_path / "dub.wav",
+        segments_dir=tmp_path / "segs",
+        synthesizer_fn=fake_synth,
+    )
+    assert seen == [(15, -4), (-10, 6)]

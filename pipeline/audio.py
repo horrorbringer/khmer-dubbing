@@ -131,6 +131,36 @@ def get_wav_duration(wav_path: Path) -> float:
     return frames / float(rate) if rate > 0 else 0.0
 
 
+def trim_wav_silence(
+    wav_path: Path,
+    threshold_db: float = -48.0,
+    pad_ms: float = 25.0,
+) -> Path:
+    """Trim leading and trailing digital silence from a mono 16-bit PCM WAV."""
+    with wave.open(str(wav_path), "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            return wav_path
+        sample_rate = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+
+    arr = np.frombuffer(raw, dtype=np.int16)
+    if arr.size == 0 or sample_rate <= 0:
+        return wav_path
+
+    amp_threshold = max(1, int(round(32767.0 * (10.0 ** (threshold_db / 20.0)))))
+    active = np.flatnonzero(np.abs(arr.astype(np.int32)) >= amp_threshold)
+    if active.size == 0:
+        return wav_path
+
+    pad_samples = max(0, int(round((pad_ms / 1000.0) * sample_rate)))
+    start = max(0, int(active[0]) - pad_samples)
+    end = min(int(arr.size), int(active[-1]) + 1 + pad_samples)
+    if start == 0 and end == arr.size:
+        return wav_path
+
+    return write_pcm16_mono_wav(arr[start:end], wav_path, sample_rate=sample_rate)
+
+
 def load_pcm16_mono_wav(audio_path: Path, expected_rate: int = 16000) -> np.ndarray:
     """Read a mono 16-bit PCM WAV file into a float32 array in [-1.0, 1.0]."""
     with wave.open(str(audio_path), "rb") as wf:
@@ -167,16 +197,33 @@ def write_pcm16_mono_wav(
     return output_wav_path
 
 
+def _apply_edge_fades(samples: np.ndarray, fade_samples: int) -> np.ndarray:
+    """Apply brief linear fade-in and fade-out ramps to prevent boundary clicks."""
+    if fade_samples <= 0 or samples.size < 4:
+        return samples
+    ramp_len = min(fade_samples, samples.size // 4)
+    if ramp_len <= 0:
+        return samples
+
+    faded = samples.astype(np.float32, copy=True)
+    ramp = np.linspace(0.0, 1.0, ramp_len, endpoint=True, dtype=np.float32)
+    faded[:ramp_len] *= ramp
+    faded[-ramp_len:] *= ramp[::-1]
+    return np.clip(np.rint(faded), -32768, 32767).astype(np.int16)
+
+
 def assemble_timeline_wav(
     segment_entries: list[tuple[float, Path]],
     output_wav_path: Path,
     total_duration: float = 0.0,
     sample_rate: int = 24000,
+    fade_ms: float = 12.0,
 ) -> Path:
     """Place standardized mono PCM WAV segments onto a single silent timeline."""
     placed: list[tuple[int, np.ndarray]] = []
     cursor_sample = 0
     max_end_sample = max(0, int(round(total_duration * sample_rate)))
+    fade_samples = max(0, int(round((fade_ms / 1000.0) * sample_rate)))
 
     for start_sec, seg_path in segment_entries:
         with wave.open(str(seg_path), "rb") as wf:
@@ -189,7 +236,7 @@ def assemble_timeline_wav(
                     f"Segment '{seg_path.name}' must be {sample_rate} Hz mono 16-bit PCM."
                 )
             raw = wf.readframes(wf.getnframes())
-        arr = np.frombuffer(raw, dtype=np.int16)
+        arr = _apply_edge_fades(np.frombuffer(raw, dtype=np.int16), fade_samples)
         start_sample = max(cursor_sample, max(0, int(round(start_sec * sample_rate))))
         end_sample = start_sample + len(arr)
         placed.append((start_sample, arr))

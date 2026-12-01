@@ -11,6 +11,8 @@ export interface Segment {
   speaker: string;
   source_text: string;
   km_text: string;
+  rate?: number;
+  pitch?: number;
 }
 
 export interface PipelineResult {
@@ -32,6 +34,21 @@ export interface PreviewResult {
   wavPath: string;
   duration: number;
   tempo: number;
+}
+
+export interface RetranslateResult {
+  translatedJson: string;
+  backend: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+  segments: Segment[];
+}
+
+export interface WaveformResult {
+  media: string;
+  duration: number;
+  bins: number;
+  peaks: number[];
 }
 
 export interface PreviewMeta {

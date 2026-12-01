@@ -243,6 +243,21 @@ def _restore_glossary(
     return out
 
 
+def _translate_line(
+    source_text: str,
+    translate_fn: Callable[[str], str],
+    glossary: dict[str, str] | None = None,
+) -> str:
+    """Translate a single line while honoring optional glossary terms."""
+    if not source_text:
+        return ""
+    if glossary:
+        prepared, replacements = _prepare_with_glossary(source_text, glossary)
+        raw_km = translate_fn(prepared)
+        return _restore_glossary(raw_km, replacements)
+    return translate_fn(source_text)
+
+
 def translate_segments(
     segments: list[dict[str, Any]],
     source_lang: str = "en",
@@ -261,14 +276,7 @@ def translate_segments(
     translated: list[dict[str, Any]] = []
     for seg in segments:
         source_text = str(seg.get("text", "")).strip()
-        if not source_text:
-            km_text = ""
-        elif glossary:
-            prepared, replacements = _prepare_with_glossary(source_text, glossary)
-            raw_km = translate(prepared)
-            km_text = _restore_glossary(raw_km, replacements)
-        else:
-            km_text = translate(source_text)
+        km_text = _translate_line(source_text, translate, glossary=glossary)
         translated.append(
             {
                 "start": seg["start"],
@@ -279,6 +287,41 @@ def translate_segments(
             }
         )
     return translated
+
+
+def retranslate_segments(
+    segments: list[dict[str, Any]],
+    source_lang: str = "en",
+    target_lang: str = "km",
+    backend: str = "mymemory",
+    translator_fn: Callable[[str], str] | None = None,
+    glossary: dict[str, str] | None = None,
+    indices: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Re-translate existing segments (all or specific indices) without re-running ASR."""
+    target_indices: set[int] | None = set(indices) if indices is not None else None
+    translate = translator_fn or create_translator(
+        backend=backend,
+        source_lang=source_lang,
+        target_lang=target_lang,
+    )
+
+    updated: list[dict[str, Any]] = []
+    for idx, seg in enumerate(segments):
+        source_text = str(seg.get("source_text") or seg.get("text") or "").strip()
+        km_text = str(seg.get("km_text", ""))
+        if target_indices is None or idx in target_indices:
+            km_text = _translate_line(source_text, translate, glossary=glossary)
+        updated.append(
+            {
+                "start": seg["start"],
+                "end": seg["end"],
+                "speaker": seg.get("speaker", "SPEAKER_00"),
+                "source_text": source_text,
+                "km_text": km_text,
+            }
+        )
+    return updated
 
 
 def translate_transcript_data(
