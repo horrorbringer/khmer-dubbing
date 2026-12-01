@@ -1,55 +1,87 @@
+import {
+  AimOutlined,
+  AudioMutedOutlined,
+  BookOutlined,
+  CaretRightOutlined,
+  CheckCircleOutlined,
+  ClearOutlined,
+  CloudUploadOutlined,
+  CodeOutlined,
+  CopyOutlined,
+  DeleteOutlined,
+  FileTextOutlined,
+  FolderAddOutlined,
+  FolderOpenOutlined,
+  MergeCellsOutlined,
+  MoonOutlined,
+  PauseOutlined,
+  PlusOutlined,
+  ScissorOutlined,
+  SearchOutlined,
+  SettingOutlined,
+  SoundOutlined,
+  SunOutlined,
+  SyncOutlined,
+  TeamOutlined,
+  ThunderboltOutlined,
+  UndoOutlined,
+  VideoCameraAddOutlined,
+  WarningOutlined,
+} from "@ant-design/icons";
+import {
+  Alert,
+  Badge,
+  Button,
+  ConfigProvider,
+  Descriptions,
+  Drawer,
+  Input,
+  InputNumber,
+  Modal,
+  Progress,
+  Segmented,
+  Select,
+  Slider,
+  Space,
+  Splitter,
+  Steps,
+  Tag,
+  Tooltip,
+  Typography,
+  theme as antdTheme,
+} from "antd";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
-
-interface StageEvent {
-  step: number;
-  total: number;
-  id: string;
-  label: string;
-}
-
-interface Segment {
-  start: number;
-  end: number;
-  speaker: string;
-  source_text: string;
-  km_text: string;
-}
-
-interface PipelineResult {
-  outputVideo: string | null;
-  translatedJson: string | null;
-  subtitlesPath: string | null;
-  segments: Segment[] | null;
-}
-
-interface EnvStatus {
-  pythonOk: boolean;
-  pythonPath: string;
-  ffmpegOk: boolean;
-  pipelineOk: boolean;
-  projectRoot: string;
-}
-
-interface PreviewResult {
-  wavPath: string;
-  duration: number;
-  tempo: number;
-}
-
-const STAGES = [
-  { step: 1, id: "m1", name: "Transcribe" },
-  { step: 2, id: "m2", name: "Translate" },
-  { step: 3, id: "m3", name: "Khmer TTS" },
-  { step: 4, id: "m4", name: "Merge" },
-];
-
-const EDGE_VOICES = [
-  { id: "km-KH-SreymomNeural", label: "Sreymom (Female)" },
-  { id: "km-KH-PisethNeural", label: "Piseth (Male)" },
-];
+import { BatchQueueDrawer } from "./components/BatchQueueDrawer";
+import { GlossaryModal } from "./components/GlossaryModal";
+import { StudioLogo } from "./components/Icons";
+import { TableEmptyAndLoading } from "./components/TableEmptyAndLoading";
+import { TimelineDock } from "./components/TimelineDock";
+import type {
+  BatchQueueItem,
+  EnvStatus,
+  FolderVideoItem,
+  GlossaryEntry,
+  PipelineResult,
+  PreviewMeta,
+  PreviewResult,
+  Segment,
+  StageEvent,
+} from "./types";
+import {
+  EDGE_VOICES,
+  SOURCE_LANGUAGES,
+  STAGES,
+  buildDubOutputPath,
+  compareEpisodeNames,
+  formatTimecode,
+  getBaseName,
+  getSegmentWarning,
+  getSpeakerPalette,
+  splitTextNearRatio,
+} from "./types";
 
 export default function App() {
   const [videoPath, setVideoPath] = useState("");
@@ -60,18 +92,24 @@ export default function App() {
   const [numSpeakers, setNumSpeakers] = useState("");
   const [translateBackend, setTranslateBackend] = useState("mymemory");
   const [ttsBackend, setTtsBackend] = useState("edge");
-  const [ttsVoice, setTtsVoice] = useState("km-KH-SreymomNeural");
+  const [ttsVoice, setTtsVoice] = useState<string>(EDGE_VOICES[0].id);
   const [bgVolume, setBgVolume] = useState(0);
   const [duck, setDuck] = useState(false);
+  const [removeVocals, setRemoveVocals] = useState(false);
+  const [dubVolume, setDubVolume] = useState(1.0);
+  const [normalizeDub, setNormalizeDub] = useState(false);
   const [subtitleFormat, setSubtitleFormat] = useState("none");
   const [dualSubtitles, setDualSubtitles] = useState(false);
   const [burnSubtitles, setBurnSubtitles] = useState(false);
+  const [subtitleFontSize, setSubtitleFontSize] = useState(20);
+  const [subtitleMarginV, setSubtitleMarginV] = useState(28);
 
   const [translatedJsonPath, setTranslatedJsonPath] = useState("");
   const [segments, setSegments] = useState<Segment[]>([]);
+  const [undoStack, setUndoStack] = useState<Segment[][]>([]);
   const [customSpeakers, setCustomSpeakers] = useState<string[]>([]);
   const [speakerVoices, setSpeakerVoices] = useState<Record<string, string>>({
-    SPEAKER_00: "km-KH-SreymomNeural",
+    SPEAKER_00: EDGE_VOICES[0].id,
   });
 
   const [running, setRunning] = useState(false);
@@ -83,12 +121,61 @@ export default function App() {
   const [finishedSubtitles, setFinishedSubtitles] = useState("");
   const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
   const [previewingIdx, setPreviewingIdx] = useState<number | null>(null);
-  const [previewMeta, setPreviewMeta] = useState<
-    Record<number, { duration: number; tempo: number }>
-  >({});
+  const [previewAllRunning, setPreviewAllRunning] = useState(false);
+  const [previewMeta, setPreviewMeta] = useState<Record<number, PreviewMeta>>({});
 
+  // Studio UI states
+  const [monitorMode, setMonitorMode] = useState<"original" | "dubbed">("original");
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [warningsOnly, setWarningsOnly] = useState(false);
+  const [showLogsDrawer, setShowLogsDrawer] = useState(false);
+  const [showBatchDrawer, setShowBatchDrawer] = useState(false);
+  const [showGlossaryModal, setShowGlossaryModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showSpeakerBar, setShowSpeakerBar] = useState(false);
+  const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem("khmer-dub-glossary");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
+  const [batchMode, setBatchMode] = useState<"full" | "prepare">("full");
+  const [batchOutputDir, setBatchOutputDir] = useState("");
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchStopRequested, setBatchStopRequested] = useState(false);
+  const [dockHeight, setDockHeight] = useState(() =>
+    Math.min(228, Math.max(196, Math.round(window.innerHeight * 0.28))),
+  );
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    try {
+      return localStorage.getItem("khmer-dub-theme") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+
+  // Video transport states
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const batchStopRef = useRef(false);
+  const previewAllStopRef = useRef(false);
+  const batchQueueRef = useRef<BatchQueueItem[]>([]);
+  batchQueueRef.current = batchQueue;
 
   const speakers = useMemo(() => {
     const set = new Set<string>(["SPEAKER_00", ...customSpeakers]);
@@ -98,9 +185,63 @@ export default function App() {
     return Array.from(set).sort();
   }, [segments, customSpeakers]);
 
+  const warningIndices = useMemo(() => {
+    const indices: number[] = [];
+    segments.forEach((seg, idx) => {
+      if (getSegmentWarning(seg, previewMeta[idx])) {
+        indices.push(idx);
+      }
+    });
+    return indices;
+  }, [segments, previewMeta]);
+
+  const filteredRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return segments
+      .map((seg, idx) => ({ seg, idx }))
+      .filter(({ seg, idx }) => {
+        if (warningsOnly && !getSegmentWarning(seg, previewMeta[idx])) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          seg.km_text.toLowerCase().includes(q) ||
+          seg.source_text.toLowerCase().includes(q) ||
+          (seg.speaker || "").toLowerCase().includes(q)
+        );
+      });
+  }, [segments, searchQuery, warningsOnly, previewMeta]);
+
+  const activePlaybackSegment = useMemo(() => {
+    return (
+      segments.find(
+        (seg) => currentTime >= seg.start && currentTime <= seg.end,
+      ) ?? null
+    );
+  }, [segments, currentTime]);
+
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [logs]);
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("khmer-dub-theme", theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("khmer-dub-glossary", JSON.stringify(glossaryEntries));
+    } catch {
+      // ignore storage errors
+    }
+  }, [glossaryEntries]);
+
+  useEffect(() => {
+    if (showLogsDrawer) {
+      logEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [logs, showLogsDrawer]);
 
   useEffect(() => {
     void invoke<EnvStatus>("check_environment")
@@ -126,13 +267,58 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        Boolean(target?.closest(".ant-select"));
+      if (isEditing) return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlayPause();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        handleUndo();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  });
+
+  useEffect(() => {
+    const handleResize = () => {
+      const maxAllowed = Math.max(192, Math.round(window.innerHeight * 0.42));
+      setDockHeight((prev) => Math.max(192, Math.min(prev, maxAllowed)));
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
+
+  function pushUndoSnapshot(snapshot: Segment[]) {
+    setUndoStack((prev) => [...prev.slice(-24), snapshot.map((s) => ({ ...s }))]);
+  }
+
+  function handleUndo() {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setSegments(last);
+      setPreviewMeta({});
+      return prev.slice(0, -1);
+    });
+  }
+
   function syncSpeakerDefaults(loadedSegments: Segment[]) {
     setSpeakerVoices((prev) => {
       const next = { ...prev };
       for (const seg of loadedSegments) {
         const spk = seg.speaker || "SPEAKER_00";
         if (!next[spk]) {
-          next[spk] = spk === "SPEAKER_01" ? "km-KH-PisethNeural" : ttsVoice;
+          next[spk] = spk === "SPEAKER_01" ? EDGE_VOICES[1].id : ttsVoice;
         }
       }
       return next;
@@ -149,7 +335,10 @@ export default function App() {
       if (!outputPath) {
         setOutputPath(selected.replace(/\.[^/.]+$/, "") + "_dubbed_km.mp4");
       }
+      setMonitorMode("original");
+      setCurrentTime(0);
       setErrorMsg("");
+      setStatusLabel(`Loaded ${getBaseName(selected)}`);
     }
   }
 
@@ -176,6 +365,8 @@ export default function App() {
         { path: selected },
       );
       const loaded = Array.isArray(data.segments) ? data.segments : [];
+      setUndoStack([]);
+      setPreviewMeta({});
       setTranslatedJsonPath(selected);
       setSegments(loaded);
       syncSpeakerDefaults(loaded);
@@ -184,7 +375,7 @@ export default function App() {
         setOutputPath(data.source_video.replace(/\.[^/.]+$/, "") + "_dubbed_km.mp4");
       }
       setCurrentStep(2);
-      setStatusLabel(`Loaded ${loaded.length} segment(s)`);
+      setStatusLabel(`Loaded ${loaded.length} line(s)`);
       setErrorMsg("");
     } catch (err) {
       setErrorMsg(String(err));
@@ -201,6 +392,7 @@ export default function App() {
     setErrorMsg("");
     if (mode !== "render") {
       setFinishedVideo("");
+      setMonitorMode("original");
     }
     setFinishedSubtitles("");
     setCurrentStep(mode === "render" ? 2 : 0);
@@ -214,7 +406,7 @@ export default function App() {
     setLogs([]);
 
     try {
-      let jsonPath = translatedJsonPath.trim() || null;
+      const jsonPath = translatedJsonPath.trim() || null;
       if (mode === "render") {
         if (!jsonPath) {
           throw new Error("Prepare or load translated_km.json before rendering.");
@@ -237,45 +429,92 @@ export default function App() {
           numSpeakers:
             diarize && numSpeakers ? Number.parseInt(numSpeakers, 10) : null,
           translateBackend,
+          glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
           ttsBackend,
           voice: ttsVoice,
           speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
           bgVolume,
           duck: bgVolume > 0 && duck,
+          removeVocals: bgVolume > 0 && removeVocals,
+          dubVolume,
+          normalizeDub,
           subtitleFormat: subtitleFormat === "none" ? null : subtitleFormat,
           dualSubtitles,
           burnSubtitles,
+          subtitleFontSize,
+          subtitleMarginV,
         },
       });
 
       if (mode === "prepare") {
         const loaded = result.segments ?? [];
+        setUndoStack([]);
+        setPreviewMeta({});
         setTranslatedJsonPath(result.translatedJson ?? "");
         setSegments(loaded);
         syncSpeakerDefaults(loaded);
         setCurrentStep(2);
-        setStatusLabel(`Ready to edit (${loaded.length} segment(s))`);
+        setStatusLabel(`Ready to edit (${loaded.length} lines)`);
       } else {
         setCurrentStep(4);
         setStatusLabel("Dubbing complete");
-        setFinishedVideo(result.outputVideo ?? "");
+        const outVid = result.outputVideo ?? "";
+        setFinishedVideo(outVid);
         setFinishedSubtitles(result.subtitlesPath ?? "");
+        if (outVid) {
+          setMonitorMode("dubbed");
+        }
       }
     } catch (err) {
       setErrorMsg(String(err));
       setStatusLabel("Failed");
+      setShowLogsDrawer(true);
     } finally {
       setRunning(false);
     }
   }
 
-  function updateSegment(index: number, patch: Partial<Segment>) {
+  function updateSegment(
+    index: number,
+    patch: Partial<Segment>,
+    recordHistory = true,
+  ) {
+    if (recordHistory) {
+      pushUndoSnapshot(segments);
+    }
     setSegments((prev) =>
       prev.map((seg, i) => (i === index ? { ...seg, ...patch } : seg)),
     );
+    setPreviewMeta((prev) => {
+      if (!(index in prev)) return prev;
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
+  }
+
+  function updateSegmentTiming(
+    index: number,
+    start: number,
+    end: number,
+    recordHistory = false,
+  ) {
+    if (recordHistory) {
+      pushUndoSnapshot(segments);
+    }
+    setSegments((prev) =>
+      prev.map((seg, i) => (i === index ? { ...seg, start, end } : seg)),
+    );
+    setPreviewMeta((prev) => {
+      if (!(index in prev)) return prev;
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
   }
 
   function addSegmentAfter(index: number) {
+    pushUndoSnapshot(segments);
     setSegments((prev) => {
       const current = prev[index];
       const nextSeg: Segment = current
@@ -297,10 +536,125 @@ export default function App() {
       copy.splice(index + 1, 0, nextSeg);
       return copy;
     });
+    setActiveIndex(index + 1);
   }
 
   function removeSegment(index: number) {
+    if (segments.length <= 1) return;
+    pushUndoSnapshot(segments);
     setSegments((prev) => prev.filter((_, i) => i !== index));
+    setPreviewMeta({});
+    if (activeIndex === index) setActiveIndex(null);
+  }
+
+  function splitSegment(index: number) {
+    const seg = segments[index];
+    if (!seg) return;
+    const dur = seg.end - seg.start;
+    if (dur < 0.4) {
+      setErrorMsg("Segment must be at least 0.4s long to split.");
+      return;
+    }
+
+    pushUndoSnapshot(segments);
+    const playheadInside =
+      currentTime >= seg.start + 0.2 && currentTime <= seg.end - 0.2;
+    const splitAt = Number(
+      (playheadInside ? currentTime : (seg.start + seg.end) / 2).toFixed(2),
+    );
+    const ratio = Math.max(0.15, Math.min(0.85, (splitAt - seg.start) / dur));
+
+    const [srcA, srcB] = splitTextNearRatio(seg.source_text, ratio);
+    const [kmA, kmB] = splitTextNearRatio(seg.km_text, ratio);
+
+    const first: Segment = {
+      ...seg,
+      end: splitAt,
+      source_text: srcA,
+      km_text: kmA,
+    };
+    const second: Segment = {
+      ...seg,
+      start: splitAt,
+      source_text: srcB,
+      km_text: kmB,
+    };
+
+    setSegments((prev) => {
+      const copy = [...prev];
+      copy.splice(index, 1, first, second);
+      return copy;
+    });
+    setPreviewMeta({});
+    setActiveIndex(index);
+  }
+
+  function mergeSegmentWithNext(index: number) {
+    const cur = segments[index];
+    const nxt = segments[index + 1];
+    if (!cur || !nxt) return;
+
+    pushUndoSnapshot(segments);
+    const merged: Segment = {
+      start: cur.start,
+      end: Math.max(cur.end, nxt.end),
+      speaker: cur.speaker || nxt.speaker || "SPEAKER_00",
+      source_text: [cur.source_text.trim(), nxt.source_text.trim()]
+        .filter(Boolean)
+        .join(" "),
+      km_text: [cur.km_text.trim(), nxt.km_text.trim()]
+        .filter(Boolean)
+        .join(" "),
+    };
+
+    setSegments((prev) => {
+      const copy = [...prev];
+      copy.splice(index, 2, merged);
+      return copy;
+    });
+    setPreviewMeta({});
+    setActiveIndex(index);
+  }
+
+  async function handlePreviewAllSegments() {
+    if (running || previewAllRunning || segments.length === 0) return;
+
+    previewAllStopRef.current = false;
+    setPreviewAllRunning(true);
+    setErrorMsg("");
+
+    for (let i = 0; i < segments.length; i += 1) {
+      if (previewAllStopRef.current) break;
+      const seg = segments[i];
+      if (!seg || !seg.km_text.trim() || previewMeta[i]) continue;
+
+      const segVoice = speakerVoices[seg.speaker] || ttsVoice;
+      const slotDuration = Math.max(0, Number(seg.end) - Number(seg.start));
+      setPreviewingIdx(i);
+
+      try {
+        const res = await invoke<PreviewResult>("preview_segment_tts", {
+          text: seg.km_text,
+          slotDuration,
+          backend: ttsBackend,
+          voice: segVoice,
+        });
+        setPreviewMeta((prev) => ({
+          ...prev,
+          [i]: { duration: res.duration, tempo: res.tempo },
+        }));
+      } catch (err) {
+        setErrorMsg(`Preview failed on line #${i + 1}: ${String(err)}`);
+        break;
+      }
+    }
+
+    setPreviewingIdx(null);
+    setPreviewAllRunning(false);
+  }
+
+  function handleStopPreviewAll() {
+    previewAllStopRef.current = true;
   }
 
   function handleAddSpeaker() {
@@ -309,7 +663,7 @@ export default function App() {
     setCustomSpeakers((prev) => [...prev, newId]);
     setSpeakerVoices((prev) => ({
       ...prev,
-      [newId]: nextIdx % 2 === 1 ? "km-KH-PisethNeural" : "km-KH-SreymomNeural",
+      [newId]: nextIdx % 2 === 1 ? EDGE_VOICES[1].id : EDGE_VOICES[0].id,
     }));
   }
 
@@ -348,9 +702,9 @@ export default function App() {
     }
   }
 
-  async function handleRevealOutput() {
-    if (!finishedVideo) return;
-    await invoke("reveal_in_explorer", { path: finishedVideo });
+  async function handleRevealPath(path: string) {
+    if (!path) return;
+    await invoke("reveal_in_explorer", { path });
   }
 
   async function handleExportSubtitlesNow(fmt: "srt" | "vtt") {
@@ -384,465 +738,1542 @@ export default function App() {
     }
   }
 
+  function seekVideo(time: number) {
+    const clamped = Math.max(0, time);
+    setCurrentTime(clamped);
+    if (videoRef.current) {
+      videoRef.current.currentTime = clamped;
+    }
+  }
+
+  function togglePlayPause() {
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (vid.paused) {
+      void vid.play();
+      setIsPlaying(true);
+    } else {
+      vid.pause();
+      setIsPlaying(false);
+    }
+  }
+
+  function selectAndScrollRow(idx: number) {
+    setActiveIndex(idx);
+    rowRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function handleJumpNextWarning() {
+    if (warningIndices.length === 0) return;
+    const next =
+      warningIndices.find((idx) => activeIndex === null || idx > activeIndex) ??
+      warningIndices[0];
+    selectAndScrollRow(next);
+    if (segments[next]) {
+      seekVideo(segments[next].start);
+    }
+  }
+
+  function enqueueVideoFiles(
+    entries: { path: string; name: string; sizeBytes?: number }[],
+    outDir = batchOutputDir,
+  ) {
+    if (entries.length === 0) return;
+    const sorted = [...entries].sort((a, b) => compareEpisodeNames(a.name, b.name));
+    setBatchQueue((prev) => {
+      const existingPaths = new Set(prev.map((item) => item.videoPath));
+      const added: BatchQueueItem[] = [];
+      for (const entry of sorted) {
+        if (existingPaths.has(entry.path)) continue;
+        existingPaths.add(entry.path);
+        added.push({
+          id: `${entry.path}::${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          videoPath: entry.path,
+          outputPath: buildDubOutputPath(entry.path, outDir),
+          name: entry.name,
+          sizeBytes: entry.sizeBytes,
+          status: "pending",
+        });
+      }
+      return [...prev, ...added].sort((a, b) => compareEpisodeNames(a.name, b.name));
+    });
+  }
+
+  async function handleImportFolder() {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+    });
+    if (typeof selected !== "string") return;
+
+    try {
+      const items = await invoke<FolderVideoItem[]>("list_folder_videos", {
+        folderPath: selected,
+      });
+      if (items.length === 0) {
+        setErrorMsg(`No video files (.mp4, .mov, .mkv, .avi, .webm) found in '${selected}'.`);
+        return;
+      }
+      enqueueVideoFiles(items);
+      if (!videoPath && items[0]) {
+        const sortedFirst = [...items].sort((a, b) => compareEpisodeNames(a.name, b.name))[0];
+        setVideoPath(sortedFirst.path);
+        setOutputPath(buildDubOutputPath(sortedFirst.path, batchOutputDir));
+        setMonitorMode("original");
+      }
+      setShowBatchDrawer(true);
+      setErrorMsg("");
+      setStatusLabel(`Queued ${items.length} video(s) from folder`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleAddBatchVideos() {
+    const selected = await open({
+      multiple: true,
+      filters: [{ name: "Video", extensions: ["mp4", "mov", "mkv", "avi", "webm"] }],
+    });
+    const list = Array.isArray(selected)
+      ? selected
+      : typeof selected === "string"
+        ? [selected]
+        : [];
+    if (list.length === 0) return;
+
+    enqueueVideoFiles(
+      list.map((p) => ({
+        path: p,
+        name: getBaseName(p),
+      })),
+    );
+    if (!videoPath && list[0]) {
+      setVideoPath(list[0]);
+      setOutputPath(buildDubOutputPath(list[0], batchOutputDir));
+      setMonitorMode("original");
+    }
+    setShowBatchDrawer(true);
+  }
+
+  async function handlePickBatchOutputDir() {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+    });
+    if (typeof selected !== "string") return;
+    setBatchOutputDir(selected);
+    setBatchQueue((prev) =>
+      prev.map((item) =>
+        item.status === "pending"
+          ? { ...item, outputPath: buildDubOutputPath(item.videoPath, selected) }
+          : item,
+      ),
+    );
+  }
+
+  function handleClearBatchOutputDir() {
+    setBatchOutputDir("");
+    setBatchQueue((prev) =>
+      prev.map((item) =>
+        item.status === "pending"
+          ? { ...item, outputPath: buildDubOutputPath(item.videoPath, "") }
+          : item,
+      ),
+    );
+  }
+
+  async function handleLoadEpisode(item: BatchQueueItem) {
+    setVideoPath(item.videoPath);
+    setOutputPath(item.outputPath);
+    setCurrentTime(0);
+    setErrorMsg("");
+
+    if (item.translatedJson) {
+      try {
+        const data = await invoke<{ segments?: Segment[] }>("load_translated_json", {
+          path: item.translatedJson,
+        });
+        const loaded = Array.isArray(data.segments) ? data.segments : [];
+        setUndoStack([]);
+        setPreviewMeta({});
+        setTranslatedJsonPath(item.translatedJson);
+        setSegments(loaded);
+        syncSpeakerDefaults(loaded);
+      } catch {
+        // ignore if json file is unavailable
+      }
+    }
+
+    if (item.status === "done" && batchMode === "full") {
+      setFinishedVideo(item.outputPath);
+      setFinishedSubtitles(item.subtitlesPath ?? "");
+      setMonitorMode("dubbed");
+      setCurrentStep(4);
+      setStatusLabel(`Loaded dubbed ${item.name}`);
+    } else {
+      setFinishedVideo("");
+      setMonitorMode("original");
+      setStatusLabel(`Loaded ${item.name}`);
+    }
+  }
+
+  async function handleStartBatch() {
+    if (running || batchRunning) return;
+    const pendingItems = batchQueueRef.current.filter((i) => i.status === "pending");
+    if (pendingItems.length === 0) return;
+
+    batchStopRef.current = false;
+    setBatchStopRequested(false);
+    setBatchRunning(true);
+    setRunning(true);
+    setErrorMsg("");
+
+    let doneCount = 0;
+    let failCount = 0;
+
+    for (let idx = 0; idx < pendingItems.length; idx += 1) {
+      if (batchStopRef.current) break;
+
+      const item = pendingItems[idx];
+      setBatchQueue((prev) =>
+        prev.map((entry) =>
+          entry.id === item.id
+            ? { ...entry, status: "running", error: undefined }
+            : entry,
+        ),
+      );
+      setVideoPath(item.videoPath);
+      setOutputPath(item.outputPath);
+      setFinishedVideo("");
+      setFinishedSubtitles("");
+      setMonitorMode("original");
+      setCurrentStep(0);
+      setStatusLabel(`Batch ${idx + 1}/${pendingItems.length}: ${item.name}`);
+      setLogs((prev) => [
+        ...prev,
+        `=== Batch [${idx + 1}/${pendingItems.length}] ${item.name} ===`,
+      ]);
+
+      try {
+        const result = await invoke<PipelineResult>("run_dubbing_pipeline", {
+          options: {
+            videoPath: item.videoPath,
+            outputPath: item.outputPath,
+            mode: batchMode,
+            translatedJsonPath: null,
+            asrModel,
+            sourceLang: sourceLang === "auto" ? null : sourceLang,
+            diarize,
+            numSpeakers:
+              diarize && numSpeakers ? Number.parseInt(numSpeakers, 10) : null,
+            translateBackend,
+            glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
+            ttsBackend,
+            voice: ttsVoice,
+            speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
+            bgVolume,
+            duck: bgVolume > 0 && duck,
+            removeVocals: bgVolume > 0 && removeVocals,
+            dubVolume,
+            normalizeDub,
+            subtitleFormat: subtitleFormat === "none" ? null : subtitleFormat,
+            dualSubtitles,
+            burnSubtitles,
+            subtitleFontSize,
+            subtitleMarginV,
+          },
+        });
+
+        doneCount += 1;
+        const resolvedOut = result.outputVideo ?? item.outputPath;
+        setBatchQueue((prev) =>
+          prev.map((entry) =>
+            entry.id === item.id
+              ? {
+                  ...entry,
+                  status: "done",
+                  outputPath: resolvedOut,
+                  translatedJson: result.translatedJson ?? entry.translatedJson,
+                  subtitlesPath: result.subtitlesPath ?? entry.subtitlesPath,
+                }
+              : entry,
+          ),
+        );
+
+        if (batchMode === "prepare" && result.segments) {
+          setUndoStack([]);
+          setPreviewMeta({});
+          setTranslatedJsonPath(result.translatedJson ?? "");
+          setSegments(result.segments);
+          syncSpeakerDefaults(result.segments);
+          setCurrentStep(2);
+        } else if (result.outputVideo) {
+          setFinishedVideo(result.outputVideo);
+          setFinishedSubtitles(result.subtitlesPath ?? "");
+          setMonitorMode("dubbed");
+          setCurrentStep(4);
+        }
+      } catch (err) {
+        failCount += 1;
+        const message = String(err);
+        setBatchQueue((prev) =>
+          prev.map((entry) =>
+            entry.id === item.id
+              ? { ...entry, status: "error", error: message }
+              : entry,
+          ),
+        );
+        setLogs((prev) => [...prev, `[ERROR] ${item.name}: ${message}`]);
+      }
+    }
+
+    setBatchRunning(false);
+    setRunning(false);
+    setBatchStopRequested(false);
+    setStatusLabel(
+      batchStopRef.current
+        ? `Batch stopped (${doneCount} done, ${failCount} failed)`
+        : `Batch complete (${doneCount} done${failCount > 0 ? `, ${failCount} failed` : ""})`,
+    );
+  }
+
+  function handleStopBatch() {
+    batchStopRef.current = true;
+    setBatchStopRequested(true);
+  }
+
+  const glossaryMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const item of glossaryEntries) {
+      const src = item.source.trim();
+      const dst = item.target.trim();
+      if (src && dst) {
+        map[src] = dst;
+      }
+    }
+    return map;
+  }, [glossaryEntries]);
+
+  function applyGlossaryToCurrentSegments() {
+    const pairs = Object.entries(glossaryMap).sort(
+      (a, b) => b[0].length - a[0].length,
+    );
+    if (pairs.length === 0 || segments.length === 0) return;
+
+    pushUndoSnapshot(segments);
+    let updatedCount = 0;
+    setSegments((prev) =>
+      prev.map((seg) => {
+        let nextKm = seg.km_text;
+        for (const [srcTerm, dstTerm] of pairs) {
+          if (/^[A-Za-z0-9_ ]+$/.test(srcTerm)) {
+            const escaped = srcTerm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`(?<!\\w)${escaped}(?!\\w)`, "gi");
+            nextKm = nextKm.replace(re, dstTerm);
+          } else {
+            nextKm = nextKm.split(srcTerm).join(dstTerm);
+          }
+        }
+        if (nextKm !== seg.km_text) {
+          updatedCount += 1;
+        }
+        return { ...seg, km_text: nextKm };
+      }),
+    );
+    setPreviewMeta({});
+    setStatusLabel(`Applied glossary to ${updatedCount} line(s)`);
+  }
+
+  const activeVideoPath =
+    monitorMode === "dubbed" && finishedVideo ? finishedVideo : videoPath;
+
+  const activeEpisodeIndex = batchQueue.findIndex(
+    (item) => item.videoPath === videoPath,
+  );
+  const pendingBatchCount = batchQueue.filter(
+    (item) => item.status === "pending" || item.status === "running",
+  ).length;
+
+  const missingDeps =
+    envStatus &&
+    (!envStatus.pythonOk || !envStatus.ffmpegOk || !envStatus.pipelineOk);
+
+  const stageStepItems = STAGES.map((s) => {
+    const isDone =
+      Boolean(finishedVideo) ||
+      currentStep > s.step ||
+      (currentStep === s.step && !running && s.step === 2 && segments.length > 0);
+    const isActive = currentStep === s.step && running;
+    return {
+      title: s.step === 3 ? "TTS" : s.name,
+      status: (isDone ? "finish" : isActive ? "process" : "wait") as
+        | "finish"
+        | "process"
+        | "wait",
+    };
+  });
+
+  const activeStageIndex = Math.max(
+    0,
+    Math.min(3, finishedVideo ? 3 : currentStep > 0 ? currentStep - 1 : 0),
+  );
+
   return (
-    <main className="container">
-      <header className="header">
-        <div>
-          <h1>Khmer Video Dubbing</h1>
-          <p className="subtitle">Local Tauri + Python pipeline (M1–M6)</p>
-        </div>
-        <span className={`badge ${running ? "badge-running" : "badge-idle"}`}>
-          {statusLabel}
-        </span>
-      </header>
-
-      {envStatus &&
-        (!envStatus.pythonOk || !envStatus.ffmpegOk || !envStatus.pipelineOk) && (
-          <div className="error-box">
-            <strong>Missing runtime dependencies:</strong>{" "}
-            {!envStatus.pipelineOk && "pipeline/run_all.py not found. "}
-            {!envStatus.pythonOk &&
-              `Python packages missing for '${envStatus.pythonPath}' (install requirements.txt or set KHMER_DUBBING_PYTHON). `}
-            {!envStatus.ffmpegOk && "FFmpeg not found on PATH."}
-          </div>
-        )}
-
-      <section className="card">
-        <div className="section-head">
-          <h2>1. Files</h2>
-          <button type="button" onClick={handleLoadTranslatedJson} disabled={running}>
-            Load Edited JSON
-          </button>
-        </div>
-        <div className="field-row">
-          <label>Input Video</label>
-          <div className="input-group">
-            <input
-              type="text"
-              value={videoPath}
-              onChange={(e) => setVideoPath(e.target.value)}
-              placeholder="Select a video file (.mp4, .mov, .mkv)..."
-              disabled={running}
-            />
-            <button type="button" onClick={handlePickVideo} disabled={running}>
-              Browse
-            </button>
-          </div>
-        </div>
-
-        <div className="field-row">
-          <label>Output MP4</label>
-          <div className="input-group">
-            <input
-              type="text"
-              value={outputPath}
-              onChange={(e) => setOutputPath(e.target.value)}
-              placeholder="Default: <video>_dubbed_km.mp4"
-              disabled={running}
-            />
-            <button type="button" onClick={handlePickOutput} disabled={running}>
-              Save As
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <section className="card grid">
-        <div>
-          <label>Whisper Model (M1)</label>
-          <select
-            value={asrModel}
-            onChange={(e) => setAsrModel(e.target.value)}
-            disabled={running}
-          >
-            <option value="tiny">tiny (fastest)</option>
-            <option value="base">base (balanced)</option>
-            <option value="small">small (more accurate)</option>
-          </select>
-        </div>
-
-        <div>
-          <label>Source Language</label>
-          <select
-            value={sourceLang}
-            onChange={(e) => setSourceLang(e.target.value)}
-            disabled={running}
-          >
-            <option value="auto">Auto-detect</option>
-            <option value="en">English (en)</option>
-            <option value="zh">Chinese (zh)</option>
-            <option value="ja">Japanese (ja)</option>
-            <option value="ko">Korean (ko)</option>
-            <option value="th">Thai (th)</option>
-            <option value="vi">Vietnamese (vi)</option>
-            <option value="fr">French (fr)</option>
-          </select>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={diarize}
-              onChange={(e) => setDiarize(e.target.checked)}
-              disabled={running}
-            />
-            Auto-detect speakers (diarize)
-          </label>
-          {diarize && (
-            <select
-              value={numSpeakers}
-              onChange={(e) => setNumSpeakers(e.target.value)}
-              disabled={running}
-              style={{ marginTop: 6 }}
+    <ConfigProvider
+      theme={{
+        algorithm:
+          theme === "dark"
+            ? antdTheme.darkAlgorithm
+            : antdTheme.defaultAlgorithm,
+        token: {
+          colorPrimary: "#1677ff",
+          borderRadius: 6,
+          fontSize: 13,
+        },
+      }}
+    >
+      <div className="studio-shell">
+        {/* TOP HEADER BAR */}
+        <header className="studio-header">
+          <div className="brand-group">
+            <StudioLogo />
+            <Typography.Text strong className="brand-name">
+              KHMER DUB STUDIO
+            </Typography.Text>
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+              LOCAL
+            </Tag>
+            {activeEpisodeIndex >= 0 && (
+              <Tag
+                color="cyan"
+                style={{ marginInlineEnd: 0, cursor: "pointer" }}
+                onClick={() => setShowBatchDrawer(true)}
+              >
+                Ep {activeEpisodeIndex + 1}/{batchQueue.length}
+              </Tag>
+            )}
+            <Tag
+              color={running ? "processing" : "success"}
+              icon={running ? <SyncOutlined spin /> : <CheckCircleOutlined />}
+              style={{ marginInlineEnd: 0, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis" }}
             >
-              <option value="">Speakers: Auto</option>
-              <option value="2">2 speakers</option>
-              <option value="3">3 speakers</option>
-              <option value="4">4 speakers</option>
-            </select>
-          )}
-        </div>
-
-        <div>
-          <label>Translator (M2)</label>
-          <select
-            value={translateBackend}
-            onChange={(e) => setTranslateBackend(e.target.value)}
-            disabled={running}
-          >
-            <option value="mymemory">MyMemory (online)</option>
-            <option value="nllb">NLLB-200 int8 (offline)</option>
-          </select>
-        </div>
-
-        <div>
-          <label>Khmer TTS (M3)</label>
-          <select
-            value={ttsBackend}
-            onChange={(e) => setTtsBackend(e.target.value)}
-            disabled={running}
-          >
-            <option value="edge">Edge TTS (neural)</option>
-            <option value="gtts">gTTS (online)</option>
-            <option value="mms">MMS-TTS Khmer (offline)</option>
-          </select>
-        </div>
-
-        {ttsBackend === "edge" && (
-          <div>
-            <label>Default Edge Voice</label>
-            <select
-              value={ttsVoice}
-              onChange={(e) => setTtsVoice(e.target.value)}
-              disabled={running}
-            >
-              {EDGE_VOICES.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.label}
-                </option>
-              ))}
-            </select>
+              {statusLabel}
+            </Tag>
           </div>
-        )}
 
-        <div>
-          <label>Original Audio Volume: {Math.round(bgVolume * 100)}%</label>
-          <input
-            type="range"
-            min={0}
-            max={0.5}
-            step={0.05}
-            value={bgVolume}
-            onChange={(e) => setBgVolume(Number(e.target.value))}
-            disabled={running}
-          />
-          {bgVolume > 0 && (
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={duck}
-                onChange={(e) => setDuck(e.target.checked)}
+          <Space size={6} className="header-actions">
+            <Tooltip title={videoPath || "Choose an input video"}>
+              <Button
+                icon={<FolderOpenOutlined />}
+                onClick={handlePickVideo}
                 disabled={running}
+                style={{ maxWidth: 185 }}
+              >
+                <span className="btn-ellipsis">
+                  {videoPath ? getBaseName(videoPath) : "Open Video"}
+                </span>
+              </Button>
+            </Tooltip>
+
+            <Tooltip title="Load existing translated_km.json">
+              <Button
+                icon={<FileTextOutlined />}
+                onClick={handleLoadTranslatedJson}
+                disabled={running}
+              >
+                Load JSON
+              </Button>
+            </Tooltip>
+
+            <Tooltip title="Import a folder or queue multiple episodes">
+              <Badge count={pendingBatchCount} size="small" offset={[-2, 2]}>
+                <Button
+                  icon={<FolderAddOutlined />}
+                  type={showBatchDrawer ? "primary" : "default"}
+                  ghost={showBatchDrawer}
+                  onClick={() => setShowBatchDrawer(true)}
+                >
+                  {batchQueue.length > 0
+                    ? `Episodes (${batchQueue.length})`
+                    : "Batch Folder"}
+                </Button>
+              </Badge>
+            </Tooltip>
+
+            <Tooltip title="Toggle Python & FFmpeg pipeline logs">
+              <Button
+                icon={<CodeOutlined />}
+                type={showLogsDrawer ? "primary" : "default"}
+                ghost={showLogsDrawer}
+                onClick={() => setShowLogsDrawer((v) => !v)}
+              >
+                Logs{logs.length > 0 ? ` (${logs.length})` : ""}
+              </Button>
+            </Tooltip>
+
+            <Tooltip
+              title={
+                theme === "dark"
+                  ? "Switch to Light Mode"
+                  : "Switch to Dark Mode"
+              }
+            >
+              <Button
+                icon={theme === "dark" ? <SunOutlined /> : <MoonOutlined />}
+                onClick={() =>
+                  setTheme((t) => (t === "dark" ? "light" : "dark"))
+                }
+                aria-label="Toggle theme"
               />
-              Duck original audio while speaking
-            </label>
-          )}
-        </div>
+            </Tooltip>
 
-        <div>
-          <label>Subtitles (M4)</label>
-          <select
-            value={subtitleFormat}
-            onChange={(e) => setSubtitleFormat(e.target.value)}
-            disabled={running}
+            <Tooltip title="Project Paths & Environment">
+              <Button
+                icon={<SettingOutlined />}
+                danger={Boolean(missingDeps)}
+                onClick={() => setShowSettingsModal(true)}
+                aria-label="Settings"
+              />
+            </Tooltip>
+
+            <Tooltip
+              title={
+                segments.length > 0
+                  ? "Save edits and render dubbed MP4 (M3–M4)"
+                  : "Run full 1-Click Dubbing pipeline (M1–M4)"
+              }
+            >
+              <Button
+                type="primary"
+                icon={<CloudUploadOutlined />}
+                loading={running}
+                disabled={!videoPath.trim()}
+                onClick={() =>
+                  void runPipeline(segments.length > 0 ? "render" : "full")
+                }
+              >
+                {running
+                  ? "Working..."
+                  : segments.length > 0
+                    ? "Export Dub"
+                    : "1-Click Export"}
+              </Button>
+            </Tooltip>
+          </Space>
+        </header>
+
+        {/* ALERTS */}
+        {missingDeps && envStatus && (
+          <Alert
+            type="warning"
+            banner
+            showIcon
+            title={
+              <span>
+                <strong>Runtime check:</strong>{" "}
+                {!envStatus.pipelineOk && "pipeline/run_all.py missing. "}
+                {!envStatus.pythonOk &&
+                  `Python dependencies missing for '${envStatus.pythonPath}'. `}
+                {!envStatus.ffmpegOk && "FFmpeg not found on PATH."}
+              </span>
+            }
+            action={
+              <Button size="small" onClick={() => setShowSettingsModal(true)}>
+                Details
+              </Button>
+            }
+          />
+        )}
+
+        {errorMsg && (
+          <Alert
+            type="error"
+            banner
+            showIcon
+            title={errorMsg}
+            closable={{ onClose: () => setErrorMsg("") }}
+          />
+        )}
+
+        {/* MAIN RESIZABLE WORKSPACE */}
+        <div className="studio-workspace">
+          <Splitter
+            orientation="vertical"
+            style={{ flex: 1, minHeight: 0 }}
+            onResize={(sizes) => {
+              if (!dockCollapsed && typeof sizes[1] === "number" && sizes[1] >= 192) {
+                setDockHeight(Math.round(sizes[1]));
+              }
+            }}
           >
-            <option value="none">No subtitle file</option>
-            <option value="srt">Export .srt</option>
-            <option value="vtt">Export .vtt</option>
-          </select>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={dualSubtitles}
-              onChange={(e) => setDualSubtitles(e.target.checked)}
-              disabled={running}
-            />
-            Dual subtitles (Khmer + source)
-          </label>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={burnSubtitles}
-              onChange={(e) => setBurnSubtitles(e.target.checked)}
-              disabled={running}
-            />
-            Burn subtitles into video
-          </label>
-        </div>
-      </section>
+            <Splitter.Panel min="42%">
+              <Splitter style={{ height: "100%", width: "100%" }}>
+                <Splitter.Panel defaultSize={372} min={270} max="55%" collapsible>
+                  {/* LEFT MONITOR PANE */}
+                  <aside className="monitor-pane">
+            <div className="monitor-top">
+              <Segmented
+                size="small"
+                value={monitorMode}
+                onChange={(val) =>
+                  setMonitorMode(val as "original" | "dubbed")
+                }
+                options={[
+                  { label: "Original", value: "original" },
+                  {
+                    label: finishedVideo ? "Dubbed ✓" : "Dubbed",
+                    value: "dubbed",
+                    disabled: !finishedVideo,
+                  },
+                ]}
+              />
 
-      <section className="action-bar">
-        <button
-          type="button"
-          className="primary"
-          onClick={() => void runPipeline("prepare")}
-          disabled={running || !videoPath.trim()}
-        >
-          {running ? "Working..." : "Prepare & Edit Transcript (M1–M2)"}
-        </button>
-        <button
-          type="button"
-          onClick={() => void runPipeline("full")}
-          disabled={running || !videoPath.trim()}
-        >
-          1-Click Full Dub (M1–M4)
-        </button>
-      </section>
-
-      {segments.length > 0 && (
-        <section className="card">
-          <div className="section-head">
-            <div>
-              <h2>2. Transcript, Timing & Speaker Editor</h2>
-              <p className="muted path-text">{translatedJsonPath}</p>
+              {(finishedVideo || videoPath) && (
+                <Button
+                  size="small"
+                  type="link"
+                  onClick={() => void handleRevealPath(finishedVideo || videoPath)}
+                >
+                  Show in folder
+                </Button>
+              )}
             </div>
-            <div className="row-actions">
-              <button
-                type="button"
-                onClick={() => void handleExportSubtitlesNow("srt")}
-                disabled={running}
-              >
-                Export .srt
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleExportSubtitlesNow("vtt")}
-                disabled={running}
-              >
-                Export .vtt
-              </button>
-              <button
-                type="button"
-                className="primary-inline"
-                onClick={() => void runPipeline("render")}
-                disabled={running || !videoPath.trim()}
-              >
-                Render Khmer Dub (M3–M4)
-              </button>
+
+            <div className={`video-stage ${activeVideoPath ? "video-stage-playing" : "video-stage-empty"}`}>
+              {activeVideoPath ? (
+                <>
+                  <video
+                    ref={videoRef}
+                    key={activeVideoPath}
+                    className="stage-video"
+                    src={convertFileSrc(activeVideoPath)}
+                    muted={isMuted}
+                    onLoadedMetadata={(e) => {
+                      const dur = e.currentTarget.duration;
+                      if (Number.isFinite(dur)) setVideoDuration(dur);
+                      e.currentTarget.playbackRate = playbackRate;
+                    }}
+                    onTimeUpdate={(e) =>
+                      setCurrentTime(e.currentTarget.currentTime)
+                    }
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={() => setIsPlaying(false)}
+                    onEnded={() => setIsPlaying(false)}
+                    onClick={togglePlayPause}
+                  />
+                  {activePlaybackSegment &&
+                    (activePlaybackSegment.km_text.trim() ||
+                      activePlaybackSegment.source_text.trim()) && (
+                      <div
+                        className="stage-subtitle-overlay"
+                        style={{
+                          bottom: `${Math.max(8, Math.round(subtitleMarginV * 0.45))}px`,
+                        }}
+                      >
+                        {activePlaybackSegment.km_text.trim() && (
+                          <div
+                            className="sub-km"
+                            style={{
+                              fontSize: `${Math.max(12, Math.round(subtitleFontSize * 0.68))}px`,
+                            }}
+                          >
+                            {activePlaybackSegment.km_text}
+                          </div>
+                        )}
+                        {dualSubtitles &&
+                          activePlaybackSegment.source_text.trim() && (
+                            <div className="sub-src">
+                              {activePlaybackSegment.source_text}
+                            </div>
+                          )}
+                      </div>
+                    )}
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="empty-stage-btn"
+                  onClick={handlePickVideo}
+                  disabled={running}
+                >
+                  <VideoCameraAddOutlined className="empty-stage-icon" />
+                  <span>Click to select a video (.mp4, .mov, .mkv)</span>
+                  <small>Local-first Khmer AI dubbing studio</small>
+                </button>
+              )}
             </div>
-          </div>
 
-          {ttsBackend === "edge" && (
-            <div className="speaker-bar">
-              <div className="speaker-list">
-                {speakers.map((spk) => (
-                  <div key={spk} className="speaker-chip">
-                    <span className="speaker-tag">{spk}</span>
-                    <select
-                      value={speakerVoices[spk] || ttsVoice}
-                      onChange={(e) =>
-                        setSpeakerVoices((prev) => ({
-                          ...prev,
-                          [spk]: e.target.value,
-                        }))
-                      }
-                      disabled={running}
-                    >
-                      {EDGE_VOICES.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
-              </div>
-              <button type="button" onClick={handleAddSpeaker} disabled={running}>
-                + Speaker
-              </button>
+            <div className="transport-bar">
+              <Button
+                size="small"
+                type="text"
+                icon={isPlaying ? <PauseOutlined /> : <CaretRightOutlined />}
+                onClick={togglePlayPause}
+                disabled={!activeVideoPath}
+                title="Play / Pause (Space)"
+              />
+
+              <Slider
+                min={0}
+                max={Math.max(videoDuration, 0.1)}
+                step={0.05}
+                value={Math.min(currentTime, Math.max(videoDuration, 0.1))}
+                onChange={seekVideo}
+                disabled={!activeVideoPath}
+                style={{ flex: 1, margin: "0 4px" }}
+                tooltip={{ formatter: (v) => formatTimecode(v ?? 0) }}
+              />
+
+              <Typography.Text type="secondary" className="timecode">
+                {formatTimecode(currentTime)} / {formatTimecode(videoDuration)}
+              </Typography.Text>
+
+              <Select
+                size="small"
+                value={playbackRate}
+                onChange={(nextRate) => {
+                  setPlaybackRate(nextRate);
+                  if (videoRef.current) videoRef.current.playbackRate = nextRate;
+                }}
+                style={{ width: 68 }}
+                options={[
+                  { value: 0.75, label: "0.75x" },
+                  { value: 1, label: "1x" },
+                  { value: 1.25, label: "1.25x" },
+                  { value: 1.5, label: "1.5x" },
+                ]}
+              />
+
+              <Button
+                size="small"
+                type="text"
+                icon={isMuted ? <AudioMutedOutlined /> : <SoundOutlined />}
+                onClick={() => setIsMuted((m) => !m)}
+                disabled={!activeVideoPath}
+                title={isMuted ? "Unmute" : "Mute"}
+              />
             </div>
-          )}
 
-          <div className="editor-table">
-            {segments.map((seg, idx) => (
-              <div key={idx} className="segment-row">
-                <div className="segment-meta">
-                  <div className="time-pair">
-                    <label>
-                      Start (s)
-                      <input
-                        type="number"
-                        step="0.1"
-                        min="0"
-                        value={seg.start}
-                        onChange={(e) =>
-                          updateSegment(idx, { start: Number(e.target.value) || 0 })
-                        }
-                        disabled={running}
-                      />
-                    </label>
-                    <label>
-                      End (s)
-                      <input
-                        type="number"
-                        step="0.1"
-                        min="0"
-                        value={seg.end}
-                        onChange={(e) =>
-                          updateSegment(idx, { end: Number(e.target.value) || 0 })
-                        }
-                        disabled={running}
-                      />
-                    </label>
-                  </div>
-                  <label>
-                    Speaker
-                    <select
-                      value={seg.speaker || "SPEAKER_00"}
-                      onChange={(e) =>
-                        updateSegment(idx, { speaker: e.target.value })
-                      }
-                      disabled={running}
-                    >
-                      {speakers.map((spk) => (
-                        <option key={spk} value={spk}>
-                          {spk}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="row-actions">
-                    <button
-                      type="button"
-                      onClick={() => void handlePreviewSegment(idx)}
-                      disabled={running || previewingIdx !== null || !seg.km_text.trim()}
-                      title="Preview Khmer TTS for this segment"
-                    >
-                      {previewingIdx === idx ? "..." : "▶"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => addSegmentAfter(idx)}
-                      disabled={running}
-                      title="Insert segment below"
-                    >
-                      +
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => removeSegment(idx)}
-                      disabled={running || segments.length <= 1}
-                      title="Delete segment"
-                    >
-                      ×
-                    </button>
-                  </div>
-                </div>
+            <div className="stage-stepper">
+              <Steps
+                size="small"
+                current={activeStageIndex}
+                items={stageStepItems}
+              />
+            </div>
+                  </aside>
+                </Splitter.Panel>
 
-                {previewMeta[idx] && (
-                  <div className="preview-meta">
-                    TTS duration: {previewMeta[idx].duration.toFixed(2)}s
-                    {previewMeta[idx].tempo > 1
-                      ? ` (fitted at ${previewMeta[idx].tempo.toFixed(2)}x)`
-                      : ""}
-                  </div>
+                <Splitter.Panel min={420}>
+                  {/* RIGHT SCRIPT & ENGINE WORKSPACE */}
+                  <main className="script-pane">
+            {/* ENGINE BAR */}
+            <div className="engine-bar">
+              <Space wrap size={8}>
+                <Space size={4}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    STT:
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={asrModel}
+                    onChange={setAsrModel}
+                    disabled={running}
+                    style={{ width: 158 }}
+                    options={[
+                      { value: "tiny", label: "Whisper Tiny (Fast)" },
+                      { value: "base", label: "Whisper Base (Balanced)" },
+                      { value: "small", label: "Whisper Small (Accurate)" },
+                    ]}
+                  />
+                </Space>
+
+                <Space size={4}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    Translate:
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={translateBackend}
+                    onChange={setTranslateBackend}
+                    disabled={running}
+                    style={{ width: 162 }}
+                    options={[
+                      { value: "google", label: "Google Translate (Online)" },
+                      { value: "mymemory", label: "MyMemory (Online)" },
+                      { value: "nllb", label: "NLLB-200 (Offline)" },
+                    ]}
+                  />
+                </Space>
+
+                <Space size={4}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    Src:
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={sourceLang}
+                    onChange={setSourceLang}
+                    disabled={running}
+                    style={{ width: 118 }}
+                    options={SOURCE_LANGUAGES.map((l) => ({
+                      value: l.id,
+                      label: l.label,
+                    }))}
+                  />
+                </Space>
+
+                <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                  Dub: Khmer
+                </Tag>
+              </Space>
+
+              <Space size={6}>
+                <Button
+                  size="small"
+                  onClick={() => void runPipeline("full")}
+                  disabled={running || !videoPath.trim()}
+                >
+                  1-Click Dub
+                </Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<ThunderboltOutlined />}
+                  loading={running}
+                  disabled={!videoPath.trim()}
+                  onClick={() => void runPipeline("prepare")}
+                >
+                  Transcribe
+                </Button>
+              </Space>
+            </div>
+
+            {/* SCRIPT & VOICE TOOLBAR */}
+            <div className="script-toolbar">
+              <Space wrap size={6}>
+                <Input
+                  size="small"
+                  prefix={<SearchOutlined />}
+                  allowClear
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search source or Khmer lines..."
+                  style={{ width: 195 }}
+                />
+
+                <Button
+                  size="small"
+                  icon={<WarningOutlined />}
+                  danger={warningsOnly}
+                  type={warningsOnly ? "primary" : "default"}
+                  ghost={warningsOnly}
+                  onClick={() => setWarningsOnly((v) => !v)}
+                  disabled={segments.length === 0}
+                >
+                  Warnings ({warningIndices.length})
+                </Button>
+
+                <Select
+                  size="small"
+                  value={ttsBackend}
+                  onChange={setTtsBackend}
+                  disabled={running}
+                  style={{ width: 142 }}
+                  options={[
+                    { value: "edge", label: "Edge Neural TTS" },
+                    { value: "gtts", label: "gTTS (Online)" },
+                    { value: "mms", label: "MMS-TTS (Offline)" },
+                  ]}
+                />
+
+                {ttsBackend === "edge" && (
+                  <Button
+                    size="small"
+                    icon={<TeamOutlined />}
+                    type={showSpeakerBar ? "primary" : "default"}
+                    ghost={showSpeakerBar}
+                    onClick={() => setShowSpeakerBar((v) => !v)}
+                  >
+                    Voices ({speakers.length})
+                  </Button>
                 )}
 
-                <div className="segment-texts">
-                  {seg.source_text && (
-                    <div className="source-text">{seg.source_text}</div>
-                  )}
-                  <textarea
-                    rows={2}
-                    value={seg.km_text}
-                    onChange={(e) =>
-                      updateSegment(idx, { km_text: e.target.value })
+                <Button
+                  size="small"
+                  icon={<BookOutlined />}
+                  type={Object.keys(glossaryMap).length > 0 ? "primary" : "default"}
+                  ghost={Object.keys(glossaryMap).length > 0}
+                  onClick={() => setShowGlossaryModal(true)}
+                  disabled={running}
+                >
+                  Glossary ({Object.keys(glossaryMap).length})
+                </Button>
+              </Space>
+
+              <Space wrap size={6}>
+                <Button
+                  size="small"
+                  icon={<UndoOutlined />}
+                  onClick={handleUndo}
+                  disabled={running || undoStack.length === 0}
+                  title="Undo last segment edit (Ctrl+Z)"
+                >
+                  Undo
+                </Button>
+                <Button
+                  size="small"
+                  icon={<PlusOutlined />}
+                  onClick={() =>
+                    addSegmentAfter(
+                      activeIndex !== null ? activeIndex : segments.length - 1,
+                    )
+                  }
+                  disabled={running}
+                >
+                  Add Line
+                </Button>
+                <Tooltip title="Split selected line at playhead (or midpoint)">
+                  <Button
+                    size="small"
+                    icon={<ScissorOutlined />}
+                    onClick={() => {
+                      if (activeIndex !== null) splitSegment(activeIndex);
+                    }}
+                    disabled={
+                      running ||
+                      activeIndex === null ||
+                      !segments[activeIndex] ||
+                      segments[activeIndex].end - segments[activeIndex].start < 0.4
                     }
-                    placeholder="Khmer dubbed text..."
-                    disabled={running}
-                  />
+                  >
+                    Split
+                  </Button>
+                </Tooltip>
+                <Tooltip title="Merge selected line with the next line">
+                  <Button
+                    size="small"
+                    icon={<MergeCellsOutlined />}
+                    onClick={() => {
+                      if (activeIndex !== null) mergeSegmentWithNext(activeIndex);
+                    }}
+                    disabled={
+                      running ||
+                      activeIndex === null ||
+                      activeIndex >= segments.length - 1
+                    }
+                  >
+                    Merge Next
+                  </Button>
+                </Tooltip>
+                <Button
+                  size="small"
+                  onClick={() => void handleExportSubtitlesNow("srt")}
+                  disabled={running || segments.length === 0 || !translatedJsonPath}
+                >
+                  .SRT
+                </Button>
+                <Button
+                  size="small"
+                  onClick={() => void handleExportSubtitlesNow("vtt")}
+                  disabled={running || segments.length === 0 || !translatedJsonPath}
+                >
+                  .VTT
+                </Button>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {filteredRows.length}/{segments.length} lines
+                </Typography.Text>
+              </Space>
+            </div>
+
+            {/* COLLAPSIBLE SPEAKER VOICE MAPPING BAR */}
+            {ttsBackend === "edge" && showSpeakerBar && (
+              <div className="speaker-drawer">
+                <Space wrap size={8}>
+                  <Space size={4}>
+                    <Typography.Text strong style={{ fontSize: 12 }}>
+                      Default:
+                    </Typography.Text>
+                    <Select
+                      size="small"
+                      value={ttsVoice}
+                      onChange={setTtsVoice}
+                      disabled={running}
+                      style={{ width: 155 }}
+                      options={EDGE_VOICES.map((v) => ({
+                        value: v.id,
+                        label: v.label,
+                      }))}
+                    />
+                  </Space>
+
+                  {speakers.map((spk) => {
+                    const palette = getSpeakerPalette(spk, speakers);
+                    return (
+                      <Space key={spk} size={4}>
+                        <Badge color={palette.dot} text={spk} />
+                        <Select
+                          size="small"
+                          value={speakerVoices[spk] || ttsVoice}
+                          onChange={(val) =>
+                            setSpeakerVoices((prev) => ({
+                              ...prev,
+                              [spk]: val,
+                            }))
+                          }
+                          disabled={running}
+                          style={{ width: 150 }}
+                          options={EDGE_VOICES.map((v) => ({
+                            value: v.id,
+                            label: v.label,
+                          }))}
+                        />
+                      </Space>
+                    );
+                  })}
+                </Space>
+
+                <Button
+                  size="small"
+                  icon={<PlusOutlined />}
+                  onClick={handleAddSpeaker}
+                  disabled={running}
+                >
+                  Speaker
+                </Button>
+              </div>
+            )}
+
+            {/* SEGMENT TABLE */}
+            <div className="table-wrap">
+              {running && segments.length > 0 && (
+                <div className="table-render-banner">
+                  <SyncOutlined spin />
+                  <span>{statusLabel}</span>
+                  <div style={{ flex: 1, maxWidth: 240, marginLeft: "auto" }}>
+                    <Progress
+                      size="small"
+                      status="active"
+                      percent={Math.min(
+                        96,
+                        Math.max(18, Math.round((currentStep / STAGES.length) * 90)),
+                      )}
+                    />
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+              )}
 
-      <section className="card">
-        <div className="stages">
-          {STAGES.map((s) => {
-            const state =
-              finishedVideo || currentStep > s.step
-                ? "done"
-                : currentStep === s.step && running
-                  ? "active"
-                  : currentStep === s.step && !running && s.step === 2 && segments.length > 0
-                    ? "done"
-                    : "pending";
-            return (
-              <div key={s.id} className={`stage stage-${state}`}>
-                <span className="stage-num">{s.step}</span>
-                <span>{s.name}</span>
+              <div className="table-head">
+                <div>#</div>
+                <div>START / END</div>
+                <div>SPEAKER</div>
+                <div>DUB TEXT (SOURCE + KHMER)</div>
+                <div>VOICE PROFILE</div>
+                <div>AUDIO</div>
               </div>
-            );
-          })}
+
+              <div className="table-body">
+                {segments.length === 0 ? (
+                  <TableEmptyAndLoading
+                    running={running}
+                    videoPath={videoPath}
+                    currentStep={currentStep}
+                    statusLabel={statusLabel}
+                    latestLog={logs[logs.length - 1] ?? ""}
+                    onPickVideo={() => void handlePickVideo()}
+                    onTranscribe={() => void runPipeline("prepare")}
+                    onLoadJson={() => void handleLoadTranslatedJson()}
+                    onOpenLogs={() => setShowLogsDrawer(true)}
+                  />
+                ) : filteredRows.length === 0 ? (
+                  <div className="table-empty-card">
+                    <Typography.Text strong>
+                      No lines match your current filter.
+                    </Typography.Text>
+                  </div>
+                ) : (
+                  filteredRows.map(({ seg, idx }) => {
+                    const palette = getSpeakerPalette(seg.speaker, speakers);
+                    const preview = previewMeta[idx];
+                    const warning = getSegmentWarning(seg, preview);
+                    const isActive = activeIndex === idx;
+                    const isPlayingAtPlayhead =
+                      currentTime >= seg.start && currentTime <= seg.end;
+                    const slotDur = Math.max(0, seg.end - seg.start);
+
+                    return (
+                      <div
+                        key={idx}
+                        ref={(el) => {
+                          rowRefs.current[idx] = el;
+                        }}
+                        className={`table-row ${isActive ? "row-selected" : ""} ${isPlayingAtPlayhead ? "row-playing" : ""}`}
+                        onClick={() => setActiveIndex(idx)}
+                      >
+                        <div className="col-idx">
+                          <Badge
+                            status={
+                              warning
+                                ? "warning"
+                                : preview
+                                  ? "success"
+                                  : "default"
+                            }
+                            title={
+                              warning ??
+                              (preview
+                                ? `Previewed (${preview.duration.toFixed(2)}s)`
+                                : "Ready")
+                            }
+                          />
+                          <span>{idx + 1}</span>
+                        </div>
+
+                        <div className="col-time">
+                          <div className="time-inputs">
+                            <InputNumber
+                              size="small"
+                              min={0}
+                              step={0.1}
+                              precision={1}
+                              controls={false}
+                              value={seg.start}
+                              onChange={(val) =>
+                                updateSegment(idx, {
+                                  start: typeof val === "number" ? val : 0,
+                                })
+                              }
+                              disabled={running}
+                              style={{ width: "100%" }}
+                            />
+                            <InputNumber
+                              size="small"
+                              min={0}
+                              step={0.1}
+                              precision={1}
+                              controls={false}
+                              value={seg.end}
+                              onChange={(val) =>
+                                updateSegment(idx, {
+                                  end: typeof val === "number" ? val : 0,
+                                })
+                              }
+                              disabled={running}
+                              style={{ width: "100%" }}
+                            />
+                          </div>
+                          <div className="time-meta">
+                            <span>{slotDur.toFixed(1)}s</span>
+                            <Tooltip title="Seek video to this line">
+                              <Button
+                                size="small"
+                                type="text"
+                                icon={<AimOutlined />}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  seekVideo(seg.start);
+                                }}
+                                style={{ height: 20, width: 20, padding: 0 }}
+                              />
+                            </Tooltip>
+                          </div>
+                        </div>
+
+                        <div className="col-speaker">
+                          <Select
+                            size="small"
+                            value={seg.speaker || "SPEAKER_00"}
+                            onChange={(val) =>
+                              updateSegment(idx, { speaker: val })
+                            }
+                            disabled={running}
+                            style={{ width: "100%" }}
+                            options={speakers.map((spk) => ({
+                              value: spk,
+                              label: (
+                                <Space size={5}>
+                                  <span
+                                    className="speaker-dot"
+                                    style={{ background: palette.dot }}
+                                  />
+                                  <span>{spk}</span>
+                                </Space>
+                              ),
+                            }))}
+                          />
+                        </div>
+
+                        <div className="col-text">
+                          {seg.source_text && (
+                            <Typography.Text
+                              type="secondary"
+                              ellipsis={{ tooltip: seg.source_text }}
+                              style={{ fontSize: 12 }}
+                            >
+                              {seg.source_text}
+                            </Typography.Text>
+                          )}
+                          <Input.TextArea
+                            autoSize={{ minRows: 2, maxRows: 4 }}
+                            className="row-km-input"
+                            value={seg.km_text}
+                            onChange={(e) =>
+                              updateSegment(idx, { km_text: e.target.value })
+                            }
+                            placeholder="Enter Khmer dub text..."
+                            disabled={running}
+                          />
+                          {(warning || preview) && (
+                            <Space size={4} wrap>
+                              {warning && (
+                                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                                  {warning}
+                                </Tag>
+                              )}
+                              {preview && (
+                                <Tag color="success" style={{ marginInlineEnd: 0 }}>
+                                  TTS {preview.duration.toFixed(2)}s
+                                  {preview.tempo > 1
+                                    ? ` (${preview.tempo.toFixed(2)}x)`
+                                    : ""}
+                                </Tag>
+                              )}
+                            </Space>
+                          )}
+                        </div>
+
+                        <div className="col-voice">
+                          {ttsBackend === "edge" ? (
+                            <Select
+                              size="small"
+                              value={
+                                speakerVoices[seg.speaker || "SPEAKER_00"] ||
+                                ttsVoice
+                              }
+                              onChange={(val) => {
+                                const spk = seg.speaker || "SPEAKER_00";
+                                setSpeakerVoices((prev) => ({
+                                  ...prev,
+                                  [spk]: val,
+                                }));
+                              }}
+                              disabled={running}
+                              style={{ width: "100%" }}
+                              options={EDGE_VOICES.map((v) => ({
+                                value: v.id,
+                                label: v.label,
+                              }))}
+                            />
+                          ) : (
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              {ttsBackend === "gtts" ? "gTTS Khmer" : "MMS Offline"}
+                            </Typography.Text>
+                          )}
+                        </div>
+
+                        <div className="col-audio">
+                          <Space size={4}>
+                            <Tooltip title="Preview Khmer TTS">
+                              <Button
+                                size="small"
+                                type="primary"
+                                ghost
+                                icon={<CaretRightOutlined />}
+                                loading={previewingIdx === idx}
+                                disabled={running || !seg.km_text.trim()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handlePreviewSegment(idx);
+                                }}
+                              />
+                            </Tooltip>
+                            <Tooltip title="Insert line below">
+                              <Button
+                                size="small"
+                                icon={<PlusOutlined />}
+                                disabled={running}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  addSegmentAfter(idx);
+                                }}
+                              />
+                            </Tooltip>
+                            <Tooltip title="Delete line">
+                              <Button
+                                size="small"
+                                danger
+                                icon={<DeleteOutlined />}
+                                disabled={running || segments.length <= 1}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeSegment(idx);
+                                }}
+                              />
+                            </Tooltip>
+                          </Space>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+                  </main>
+                </Splitter.Panel>
+              </Splitter>
+            </Splitter.Panel>
+
+            <Splitter.Panel
+              size={dockCollapsed ? 38 : dockHeight}
+              min={dockCollapsed ? 38 : 192}
+              max="48%"
+              resizable={!dockCollapsed}
+            >
+              {/* BOTTOM TIMELINE + TOOLS DOCK */}
+              <TimelineDock
+                segments={segments}
+                speakers={speakers}
+                activeIndex={activeIndex}
+                currentTime={currentTime}
+                videoDuration={videoDuration}
+                running={running}
+                hasVideo={Boolean(videoPath.trim())}
+                ttsBackend={ttsBackend}
+                previewMeta={previewMeta}
+                bgVolume={bgVolume}
+                onBgVolumeChange={setBgVolume}
+                duck={duck}
+                onDuckChange={setDuck}
+                removeVocals={removeVocals}
+                onRemoveVocalsChange={setRemoveVocals}
+                dubVolume={dubVolume}
+                onDubVolumeChange={setDubVolume}
+                normalizeDub={normalizeDub}
+                onNormalizeDubChange={setNormalizeDub}
+                diarize={diarize}
+                onDiarizeChange={setDiarize}
+                numSpeakers={numSpeakers}
+                onNumSpeakersChange={setNumSpeakers}
+                subtitleFormat={subtitleFormat}
+                onSubtitleFormatChange={setSubtitleFormat}
+                dualSubtitles={dualSubtitles}
+                onDualSubtitlesChange={setDualSubtitles}
+                burnSubtitles={burnSubtitles}
+                onBurnSubtitlesChange={setBurnSubtitles}
+                subtitleFontSize={subtitleFontSize}
+                onSubtitleFontSizeChange={setSubtitleFontSize}
+                subtitleMarginV={subtitleMarginV}
+                onSubtitleMarginVChange={setSubtitleMarginV}
+                onSeek={seekVideo}
+                onSelectSegment={(idx) => selectAndScrollRow(idx)}
+                onUpdateSegmentTiming={updateSegmentTiming}
+                onRenderDub={() => void runPipeline("render")}
+                onJumpNextWarning={handleJumpNextWarning}
+                warningCount={warningIndices.length}
+                previewAllRunning={previewAllRunning}
+                onPreviewAll={() => void handlePreviewAllSegments()}
+                onStopPreviewAll={handleStopPreviewAll}
+                collapsed={dockCollapsed}
+                onToggleCollapse={() => setDockCollapsed((v) => !v)}
+                theme={theme}
+              />
+            </Splitter.Panel>
+          </Splitter>
         </div>
 
-        {errorMsg && <div className="error-box">{errorMsg}</div>}
-
-        <div className="logs">
-          {logs.length === 0 ? (
-            <span className="muted">Pipeline logs will appear here...</span>
-          ) : (
-            logs.map((line, i) => <div key={i}>{line}</div>)
-          )}
-          <div ref={logEndRef} />
-        </div>
-      </section>
-
-      {finishedVideo && (
-        <section className="card">
-          <div className="preview-header">
-            <h2>Output Preview</h2>
-            <button type="button" onClick={handleRevealOutput}>
-              Show in Explorer
-            </button>
+        {/* ANT DESIGN LOGS DRAWER */}
+        <Drawer
+          placement="bottom"
+          size={260}
+          open={showLogsDrawer}
+          onClose={() => setShowLogsDrawer(false)}
+          title={
+            <Space size={8}>
+              <CodeOutlined />
+              <span>Pipeline Logs &amp; Output</span>
+              {finishedSubtitles && (
+                <Tag color="blue">{getBaseName(finishedSubtitles)}</Tag>
+              )}
+            </Space>
+          }
+          extra={
+            <Space size={6}>
+              <Button
+                size="small"
+                icon={<CopyOutlined />}
+                onClick={() => void navigator.clipboard.writeText(logs.join("\n"))}
+                disabled={logs.length === 0}
+              >
+                Copy
+              </Button>
+              <Button
+                size="small"
+                icon={<ClearOutlined />}
+                onClick={() => setLogs([])}
+                disabled={logs.length === 0}
+              >
+                Clear
+              </Button>
+            </Space>
+          }
+        >
+          <div className="logs-content">
+            {logs.length === 0 ? (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                Python &amp; FFmpeg output will stream here when a stage runs...
+              </Typography.Text>
+            ) : (
+              logs.map((line, i) => <div key={i}>{line}</div>)
+            )}
+            <div ref={logEndRef} />
           </div>
-          <p className="muted path-text">{finishedVideo}</p>
-          {finishedSubtitles && (
-            <p className="muted path-text">Subtitles: {finishedSubtitles}</p>
-          )}
-          <video
-            className="video-player"
-            src={convertFileSrc(finishedVideo)}
-            controls
-          />
-        </section>
-      )}
-      {!finishedVideo && finishedSubtitles && (
-        <section className="card">
-          <h2>Exported Subtitles</h2>
-          <p className="muted path-text">{finishedSubtitles}</p>
-        </section>
-      )}
-    </main>
+        </Drawer>
+
+        {/* ANT DESIGN SETTINGS MODAL */}
+        <Modal
+          title="Project Paths & Runtime Environment"
+          open={showSettingsModal}
+          onCancel={() => setShowSettingsModal(false)}
+          footer={[
+            <Button
+              key="close"
+              type="primary"
+              onClick={() => setShowSettingsModal(false)}
+            >
+              Done
+            </Button>,
+          ]}
+        >
+          <Space orientation="vertical" size={14} style={{ width: "100%" }}>
+            <div>
+              <Typography.Text strong style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                Input Video
+              </Typography.Text>
+              <Space.Compact style={{ width: "100%" }}>
+                <Input
+                  value={videoPath}
+                  onChange={(e) => setVideoPath(e.target.value)}
+                  placeholder="Select source video..."
+                  disabled={running}
+                />
+                <Button onClick={handlePickVideo} disabled={running}>
+                  Browse
+                </Button>
+              </Space.Compact>
+            </div>
+
+            <div>
+              <Typography.Text strong style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                Output MP4 Path
+              </Typography.Text>
+              <Space.Compact style={{ width: "100%" }}>
+                <Input
+                  value={outputPath}
+                  onChange={(e) => setOutputPath(e.target.value)}
+                  placeholder="Default: <video>_dubbed_km.mp4"
+                  disabled={running}
+                />
+                <Button onClick={handlePickOutput} disabled={running}>
+                  Save As
+                </Button>
+              </Space.Compact>
+            </div>
+
+            {translatedJsonPath && (
+              <div>
+                <Typography.Text strong style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                  Active Translated JSON
+                </Typography.Text>
+                <Typography.Text code style={{ fontSize: 11, wordBreak: "break-all" }}>
+                  {translatedJsonPath}
+                </Typography.Text>
+              </div>
+            )}
+
+            {envStatus && (
+              <Descriptions size="small" bordered column={1}>
+                <Descriptions.Item label="Pipeline Scripts">
+                  <Tag color={envStatus.pipelineOk ? "success" : "error"}>
+                    {envStatus.pipelineOk ? "OK" : "Missing"}
+                  </Tag>
+                </Descriptions.Item>
+                <Descriptions.Item label="Python ML Runtime">
+                  <Tag color={envStatus.pythonOk ? "success" : "error"}>
+                    {envStatus.pythonOk ? "OK" : "Missing"}
+                  </Tag>
+                </Descriptions.Item>
+                <Descriptions.Item label="FFmpeg Binary">
+                  <Tag color={envStatus.ffmpegOk ? "success" : "error"}>
+                    {envStatus.ffmpegOk ? "OK" : "Missing"}
+                  </Tag>
+                </Descriptions.Item>
+                <Descriptions.Item label="Python Path">
+                  <Typography.Text code style={{ fontSize: 11, wordBreak: "break-all" }}>
+                    {envStatus.pythonPath}
+                  </Typography.Text>
+                </Descriptions.Item>
+              </Descriptions>
+            )}
+          </Space>
+        </Modal>
+
+        {/* ANT DESIGN BATCH FOLDER QUEUE DRAWER */}
+        <BatchQueueDrawer
+          open={showBatchDrawer}
+          onClose={() => setShowBatchDrawer(false)}
+          items={batchQueue}
+          batchMode={batchMode}
+          onBatchModeChange={setBatchMode}
+          batchOutputDir={batchOutputDir}
+          onPickOutputDir={() => void handlePickBatchOutputDir()}
+          onClearOutputDir={handleClearBatchOutputDir}
+          batchRunning={batchRunning}
+          stopRequested={batchStopRequested}
+          pipelineRunning={running}
+          activeVideoPath={videoPath}
+          onImportFolder={() => void handleImportFolder()}
+          onAddVideos={() => void handleAddBatchVideos()}
+          onStartBatch={() => void handleStartBatch()}
+          onStopBatch={handleStopBatch}
+          onRetryFailed={() =>
+            setBatchQueue((prev) =>
+              prev.map((item) =>
+                item.status === "error"
+                  ? { ...item, status: "pending", error: undefined }
+                  : item,
+              ),
+            )
+          }
+          onRetryItem={(id) =>
+            setBatchQueue((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? { ...item, status: "pending", error: undefined }
+                  : item,
+              ),
+            )
+          }
+          onRemoveItem={(id) =>
+            setBatchQueue((prev) => prev.filter((item) => item.id !== id))
+          }
+          onClearCompleted={() =>
+            setBatchQueue((prev) => prev.filter((item) => item.status !== "done"))
+          }
+          onClearAll={() => setBatchQueue([])}
+          onLoadEpisode={(item) => void handleLoadEpisode(item)}
+          onRevealPath={(p) => void handleRevealPath(p)}
+        />
+
+        {/* ANT DESIGN GLOSSARY MODAL */}
+        <GlossaryModal
+          open={showGlossaryModal}
+          onClose={() => setShowGlossaryModal(false)}
+          entries={glossaryEntries}
+          onChange={setGlossaryEntries}
+          hasSegments={segments.length > 0}
+          onApplyToCurrent={applyGlossaryToCurrentSegments}
+        />
+      </div>
+    </ConfigProvider>
   );
 }

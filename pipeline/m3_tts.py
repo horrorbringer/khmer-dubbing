@@ -25,6 +25,7 @@ def run_m3(
     speaker_voices: dict[str, str] | None = None,
     mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
+    fit_gaps: bool = False,
 ) -> list[dict[str, Any]]:
     """Generate Khmer speech WAV(s) from an M2 translated_km.json file."""
     resolved_input = translated_path.resolve()
@@ -64,6 +65,7 @@ def run_m3(
                     speaker_voices=speaker_voices,
                     mms_model=mms_model,
                     max_speed=max_speed,
+                    fit_gaps=fit_gaps,
                 )
                 results.append({"status": "ok", **report})
             except Exception as exc:
@@ -96,6 +98,7 @@ def run_m3(
         speaker_voices=speaker_voices,
         mms_model=mms_model,
         max_speed=max_speed,
+        fit_gaps=fit_gaps,
     )
     return [{"status": "ok", **report}]
 
@@ -151,6 +154,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.35,
         help="Max FFmpeg atempo speedup when TTS exceeds segment slot. Default: 1.35.",
     )
+    parser.add_argument(
+        "--fit-gaps",
+        action="store_true",
+        help="Borrow trailing silence before the next line to reduce speedups.",
+    )
     return parser
 
 
@@ -173,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             speaker_voices=speaker_voices,
             mms_model=args.mms_model,
             max_speed=args.max_speed,
+            fit_gaps=args.fit_gaps,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

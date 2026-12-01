@@ -10,6 +10,18 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn default_dub_volume() -> f64 {
+    1.0
+}
+
+fn default_sub_font_size() -> u32 {
+    20
+}
+
+fn default_sub_margin_v() -> u32 {
+    28
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DubbingOptions {
@@ -22,14 +34,26 @@ pub struct DubbingOptions {
     pub diarize: bool,
     pub num_speakers: Option<u32>,
     pub translate_backend: String,
+    #[serde(default)]
+    pub glossary: Option<serde_json::Value>,
     pub tts_backend: String,
     pub voice: String,
     pub speaker_voices: Option<serde_json::Value>,
     pub bg_volume: f64,
     pub duck: bool,
+    #[serde(default)]
+    pub remove_vocals: bool,
+    #[serde(default = "default_dub_volume")]
+    pub dub_volume: f64,
+    #[serde(default)]
+    pub normalize_dub: bool,
     pub subtitle_format: Option<String>,
     pub dual_subtitles: bool,
     pub burn_subtitles: bool,
+    #[serde(default = "default_sub_font_size")]
+    pub subtitle_font_size: u32,
+    #[serde(default = "default_sub_margin_v")]
+    pub subtitle_margin_v: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,6 +89,14 @@ pub struct EnvStatus {
     pub ffmpeg_ok: bool,
     pub pipeline_ok: bool,
     pub project_root: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderVideoItem {
+    pub path: String,
+    pub name: String,
+    pub size_bytes: u64,
 }
 
 fn find_project_root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
@@ -218,8 +250,22 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         args.push("--speaker-voices".to_string());
         args.push(sv.to_string());
     }
+    if let Some(gloss) = &options.glossary {
+        args.push("--glossary".to_string());
+        args.push(gloss.to_string());
+    }
     if options.duck {
         args.push("--duck".to_string());
+    }
+    if options.remove_vocals {
+        args.push("--remove-vocals".to_string());
+    }
+    if (options.dub_volume - 1.0).abs() > 0.001 {
+        args.push("--dub-volume".to_string());
+        args.push(format!("{:.2}", options.dub_volume));
+    }
+    if options.normalize_dub {
+        args.push("--normalize-dub".to_string());
     }
     if let Some(sub_fmt) = &options.subtitle_format {
         if sub_fmt == "srt" || sub_fmt == "vtt" {
@@ -232,6 +278,10 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     }
     if options.burn_subtitles {
         args.push("--burn-subtitles".to_string());
+        args.push("--subtitle-font-size".to_string());
+        args.push(options.subtitle_font_size.to_string());
+        args.push("--subtitle-margin-v".to_string());
+        args.push(options.subtitle_margin_v.to_string());
     }
     args
 }
@@ -569,6 +619,53 @@ async fn preview_segment_tts(
 }
 
 #[tauri::command]
+fn list_folder_videos(folder_path: String) -> Result<Vec<FolderVideoItem>, String> {
+    let dir = Path::new(&folder_path);
+    if !dir.is_dir() {
+        return Err(format!("Folder does not exist: '{folder_path}'"));
+    }
+
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read folder '{folder_path}': {e}"))?;
+
+    let mut videos = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let Some(ext_str) = ext else {
+            continue;
+        };
+        if !matches!(ext_str.as_str(), "mp4" | "mov" | "mkv" | "avi" | "webm") {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem.ends_with("_dubbed_km") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        videos.push(FolderVideoItem {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            size_bytes,
+        });
+    }
+
+    videos.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(videos)
+}
+
+#[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -596,6 +693,7 @@ pub fn run() {
             load_translated_json,
             export_subtitles_file,
             preview_segment_tts,
+            list_folder_videos,
             reveal_in_explorer
         ])
         .run(tauri::generate_context!())

@@ -12,11 +12,14 @@
   "app": {
     "windows": [
       {
-        "title": "Khmer Video Dubbing",
-        "width": 980,
-        "height": 780,
-        "minWidth": 780,
-        "minHeight": 640
+        "title": "Khmer Dub Studio",
+        "width": 1220,
+        "height": 670,
+        "minWidth": 820,
+        "minHeight": 540,
+        "center": true,
+        "maximized": true,
+        "resizable": true
       }
     ],
     "security": {

@@ -17,6 +17,12 @@ def run_m4(
     duck: bool = False,
     subtitle_path: Path | None = None,
     burn_subtitles: bool = False,
+    bg_audio_path: Path | None = None,
+    dub_volume: float = 1.0,
+    normalize_dub: bool = False,
+    subtitle_font_size: int = 20,
+    subtitle_margin_v: int = 28,
+    subtitle_outline: int = 2,
 ) -> Path:
     """Merge dubbed audio into a video and write the output MP4."""
     resolved_video = video_path.resolve()
@@ -34,6 +40,12 @@ def run_m4(
         duck=duck,
         subtitle_path=subtitle_path.resolve() if subtitle_path is not None else None,
         burn_subtitles=burn_subtitles,
+        bg_audio_path=bg_audio_path.resolve() if bg_audio_path is not None else None,
+        dub_volume=dub_volume,
+        normalize_dub=normalize_dub,
+        subtitle_font_size=subtitle_font_size,
+        subtitle_margin_v=subtitle_margin_v,
+        subtitle_outline=subtitle_outline,
     )
 
 
@@ -78,6 +90,41 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Burn --subtitles into video frames (re-encodes video with libx264).",
     )
+    parser.add_argument(
+        "--bg-audio",
+        type=Path,
+        default=None,
+        help="Optional pre-separated instrumental/SFX WAV to mix instead of original video audio.",
+    )
+    parser.add_argument(
+        "--dub-volume",
+        type=float,
+        default=1.0,
+        help="Khmer dub voice gain multiplier (0.1-3.0). Default: 1.0.",
+    )
+    parser.add_argument(
+        "--normalize-dub",
+        action="store_true",
+        help="Apply FFmpeg EBU R128 loudness normalization (-16 LUFS) to dubbed speech.",
+    )
+    parser.add_argument(
+        "--subtitle-font-size",
+        type=int,
+        default=20,
+        help="Font size for burned subtitles. Default: 20.",
+    )
+    parser.add_argument(
+        "--subtitle-margin-v",
+        type=int,
+        default=28,
+        help="Bottom vertical margin for burned subtitles. Default: 28.",
+    )
+    parser.add_argument(
+        "--subtitle-outline",
+        type=int,
+        default=2,
+        help="Outline thickness for burned subtitles. Default: 2.",
+    )
     return parser
 
 
@@ -94,6 +141,12 @@ def main(argv: list[str] | None = None) -> int:
             duck=args.duck,
             subtitle_path=args.subtitles,
             burn_subtitles=args.burn_subtitles,
+            bg_audio_path=args.bg_audio,
+            dub_volume=args.dub_volume,
+            normalize_dub=args.normalize_dub,
+            subtitle_font_size=args.subtitle_font_size,
+            subtitle_margin_v=args.subtitle_margin_v,
+            subtitle_outline=args.subtitle_outline,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

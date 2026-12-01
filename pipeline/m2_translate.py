@@ -16,6 +16,7 @@ def run_m2(
     source_lang: str | None = None,
     target_lang: str = "km",
     backend: str = "mymemory",
+    glossary: dict[str, str] | None = None,
 ) -> Path:
     """Read an M1 transcript JSON file and write translated Khmer segments."""
     resolved_input = transcript_path.resolve()
@@ -34,6 +35,7 @@ def run_m2(
         source_lang=source_lang,
         target_lang=target_lang,
         backend=backend,
+        glossary=glossary,
     )
 
     resolved_output.parent.mkdir(parents=True, exist_ok=True)
@@ -78,6 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(BACKENDS),
         help="Translation backend (mymemory, nllb, google). Default: mymemory.",
     )
+    parser.add_argument(
+        "--glossary",
+        default=None,
+        help='Optional JSON object mapping source terms to fixed Khmer terms (e.g. \'{"Xiao Ming":"សៀវមីង"}\').',
+    )
     return parser
 
 
@@ -86,12 +93,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        glossary = json.loads(args.glossary) if args.glossary else None
+        if glossary is not None and not isinstance(glossary, dict):
+            raise ValueError("--glossary must be a JSON object.")
         out_path = run_m2(
             transcript_path=args.transcript,
             output_path=args.output,
             source_lang=args.source_lang,
             target_lang=args.target_lang,
             backend=args.backend,
+            glossary=glossary,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

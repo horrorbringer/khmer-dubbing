@@ -12,6 +12,7 @@ from pipeline.m1_transcribe import run_m1
 from pipeline.m2_translate import run_m2
 from pipeline.m3_tts import run_m3
 from pipeline.m4_merge import run_m4
+from pipeline.merge import has_audio_stream
 from pipeline.subtitles import export_subtitles
 from pipeline.translate import BACKENDS as TRANSLATE_BACKENDS
 from pipeline.tts import (
@@ -19,6 +20,7 @@ from pipeline.tts import (
     DEFAULT_MMS_MODEL,
     TTS_BACKENDS,
 )
+from pipeline.vocals import extract_instrumental_from_video
 
 
 def _emit_event(
@@ -50,6 +52,7 @@ def _run_prepare(
     translate_backend: str,
     diarize: bool,
     num_speakers: int | None,
+    glossary: dict[str, str] | None,
     progress_json: bool,
 ) -> Path:
     transcript_json = staging_dir / "transcript.json"
@@ -87,6 +90,7 @@ def _run_prepare(
         source_lang=source_lang,
         target_lang="km",
         backend=translate_backend,
+        glossary=glossary,
     )
     return translated_out
 
@@ -106,6 +110,12 @@ def _run_render(
     export_subtitles_fmt: str,
     dual_subtitles: bool,
     burn_subtitles: bool,
+    remove_vocals: bool,
+    dub_volume: float,
+    normalize_dub: bool,
+    subtitle_font_size: int,
+    subtitle_margin_v: int,
+    subtitle_outline: int,
     progress_json: bool,
 ) -> Path:
     dubbed_wav = staging_dir / "dubbed_audio.wav"
@@ -128,6 +138,7 @@ def _run_render(
         speaker_voices=speaker_voices,
         mms_model=mms_model,
         max_speed=max_speed,
+        fit_gaps=True,
     )
     if not reports or reports[0].get("status") != "ok":
         raise RuntimeError(f"TTS stage failed: {reports}")
@@ -150,6 +161,21 @@ def _run_render(
             dual=dual_subtitles,
         )
 
+    bg_audio_path: Path | None = None
+    if remove_vocals and bg_volume > 0.0 and has_audio_stream(resolved_video):
+        _emit_event(
+            progress_json,
+            "stage",
+            step=4,
+            total=4,
+            id="m4",
+            label="Removing original vocals for background music bed...",
+        )
+        bg_audio_path = extract_instrumental_from_video(
+            video_path=resolved_video,
+            output_wav_path=staging_dir / "instrumental_bg.wav",
+        )
+
     _emit_event(
         progress_json,
         "stage",
@@ -168,6 +194,12 @@ def _run_render(
         duck=duck,
         subtitle_path=burn_sub_path,
         burn_subtitles=burn_subtitles,
+        bg_audio_path=bg_audio_path,
+        dub_volume=dub_volume,
+        normalize_dub=normalize_dub,
+        subtitle_font_size=subtitle_font_size,
+        subtitle_margin_v=subtitle_margin_v,
+        subtitle_outline=subtitle_outline,
     )
     _emit_event(
         progress_json,
@@ -189,6 +221,7 @@ def run_pipeline(
     diarize: bool = False,
     num_speakers: int | None = None,
     translate_backend: str = "mymemory",
+    glossary: dict[str, str] | None = None,
     tts_backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
     speaker_voices: dict[str, str] | None = None,
@@ -199,6 +232,12 @@ def run_pipeline(
     export_subtitles_fmt: str = "none",
     dual_subtitles: bool = False,
     burn_subtitles: bool = False,
+    remove_vocals: bool = False,
+    dub_volume: float = 1.0,
+    normalize_dub: bool = False,
+    subtitle_font_size: int = 20,
+    subtitle_margin_v: int = 28,
+    subtitle_outline: int = 2,
     progress_json: bool = False,
 ) -> Path:
     """Run M1-M4 (full), M1-M2 (prepare), or M3-M4 (render)."""
@@ -230,6 +269,7 @@ def run_pipeline(
                 translate_backend=translate_backend,
                 diarize=diarize,
                 num_speakers=num_speakers,
+                glossary=glossary,
                 progress_json=progress_json,
             )
             payload = json.loads(target_translated.read_text(encoding="utf-8"))
@@ -264,6 +304,12 @@ def run_pipeline(
                 export_subtitles_fmt=export_subtitles_fmt,
                 dual_subtitles=dual_subtitles,
                 burn_subtitles=burn_subtitles,
+                remove_vocals=remove_vocals,
+                dub_volume=dub_volume,
+                normalize_dub=normalize_dub,
+                subtitle_font_size=subtitle_font_size,
+                subtitle_margin_v=subtitle_margin_v,
+                subtitle_outline=subtitle_outline,
                 progress_json=progress_json,
             )
 
@@ -280,6 +326,7 @@ def run_pipeline(
             translate_backend=translate_backend,
             diarize=diarize,
             num_speakers=num_speakers,
+            glossary=glossary,
             progress_json=progress_json,
         )
         return _run_render(
@@ -297,6 +344,12 @@ def run_pipeline(
             export_subtitles_fmt=export_subtitles_fmt,
             dual_subtitles=dual_subtitles,
             burn_subtitles=burn_subtitles,
+            remove_vocals=remove_vocals,
+            dub_volume=dub_volume,
+            normalize_dub=normalize_dub,
+            subtitle_font_size=subtitle_font_size,
+            subtitle_margin_v=subtitle_margin_v,
+            subtitle_outline=subtitle_outline,
             progress_json=progress_json,
         )
 
@@ -352,6 +405,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Translation backend. Default: mymemory.",
     )
     parser.add_argument(
+        "--glossary",
+        default=None,
+        help="Optional JSON mapping source terms to fixed Khmer terms.",
+    )
+    parser.add_argument(
         "--tts-backend",
         default="edge",
         choices=sorted(TTS_BACKENDS),
@@ -366,6 +424,40 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mms-model", default=DEFAULT_MMS_MODEL, help="MMS TTS Hugging Face repo.")
     parser.add_argument("--bg-volume", type=float, default=0.0, help="Original audio volume (0.0-2.0).")
     parser.add_argument("--duck", action="store_true", help="Duck background audio during speech.")
+    parser.add_argument(
+        "--remove-vocals",
+        action="store_true",
+        help="Separate and strip original vocals before mixing background audio.",
+    )
+    parser.add_argument(
+        "--dub-volume",
+        type=float,
+        default=1.0,
+        help="Khmer dub voice gain multiplier (0.1-3.0). Default: 1.0.",
+    )
+    parser.add_argument(
+        "--normalize-dub",
+        action="store_true",
+        help="Apply EBU R128 loudness normalization (-16 LUFS) to dubbed speech.",
+    )
+    parser.add_argument(
+        "--subtitle-font-size",
+        type=int,
+        default=20,
+        help="Font size for burned subtitles. Default: 20.",
+    )
+    parser.add_argument(
+        "--subtitle-margin-v",
+        type=int,
+        default=28,
+        help="Bottom vertical margin for burned subtitles. Default: 28.",
+    )
+    parser.add_argument(
+        "--subtitle-outline",
+        type=int,
+        default=2,
+        help="Outline thickness for burned subtitles. Default: 2.",
+    )
     parser.add_argument("--max-speed", type=float, default=1.35, help="Max TTS speedup factor.")
     parser.add_argument(
         "--export-subtitles",
@@ -401,6 +493,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         if speaker_voices is not None and not isinstance(speaker_voices, dict):
             raise ValueError("--speaker-voices must be a JSON object.")
+        glossary = json.loads(args.glossary) if args.glossary else None
+        if glossary is not None and not isinstance(glossary, dict):
+            raise ValueError("--glossary must be a JSON object.")
         run_pipeline(
             video_path=args.video,
             output_path=args.output,
@@ -412,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
             diarize=args.diarize,
             num_speakers=args.num_speakers,
             translate_backend=args.translate_backend,
+            glossary=glossary,
             tts_backend=args.tts_backend,
             voice=args.voice,
             speaker_voices=speaker_voices,
@@ -422,6 +518,12 @@ def main(argv: list[str] | None = None) -> int:
             export_subtitles_fmt=args.export_subtitles,
             dual_subtitles=args.dual_subtitles,
             burn_subtitles=args.burn_subtitles,
+            remove_vocals=args.remove_vocals,
+            dub_volume=args.dub_volume,
+            normalize_dub=args.normalize_dub,
+            subtitle_font_size=args.subtitle_font_size,
+            subtitle_margin_v=args.subtitle_margin_v,
+            subtitle_outline=args.subtitle_outline,
             progress_json=args.progress_json,
         )
     except Exception as exc:

@@ -1,0 +1,219 @@
+export interface StageEvent {
+  step: number;
+  total: number;
+  id: string;
+  label: string;
+}
+
+export interface Segment {
+  start: number;
+  end: number;
+  speaker: string;
+  source_text: string;
+  km_text: string;
+}
+
+export interface PipelineResult {
+  outputVideo: string | null;
+  translatedJson: string | null;
+  subtitlesPath: string | null;
+  segments: Segment[] | null;
+}
+
+export interface EnvStatus {
+  pythonOk: boolean;
+  pythonPath: string;
+  ffmpegOk: boolean;
+  pipelineOk: boolean;
+  projectRoot: string;
+}
+
+export interface PreviewResult {
+  wavPath: string;
+  duration: number;
+  tempo: number;
+}
+
+export interface PreviewMeta {
+  duration: number;
+  tempo: number;
+}
+
+export const STAGES = [
+  { step: 1, id: "m1", name: "Transcribe" },
+  { step: 2, id: "m2", name: "Translate" },
+  { step: 3, id: "m3", name: "Khmer TTS" },
+  { step: 4, id: "m4", name: "Merge" },
+] as const;
+
+export const EDGE_VOICES = [
+  { id: "km-KH-SreymomNeural", label: "Sreymom (Female)" },
+  { id: "km-KH-PisethNeural", label: "Piseth (Male)" },
+] as const;
+
+export const SOURCE_LANGUAGES = [
+  { id: "auto", label: "Auto-detect" },
+  { id: "en", label: "English (en)" },
+  { id: "zh", label: "Chinese (zh)" },
+  { id: "ja", label: "Japanese (ja)" },
+  { id: "ko", label: "Korean (ko)" },
+  { id: "th", label: "Thai (th)" },
+  { id: "vi", label: "Vietnamese (vi)" },
+  { id: "fr", label: "French (fr)" },
+] as const;
+
+export const SPEAKER_PALETTE = [
+  {
+    bg: "rgba(16, 185, 129, 0.22)",
+    lightBg: "rgba(16, 185, 129, 0.16)",
+    border: "#10b981",
+    dot: "#10b981",
+    text: "#a7f3d0",
+    lightText: "#065f46",
+  },
+  {
+    bg: "rgba(56, 189, 248, 0.22)",
+    lightBg: "rgba(14, 165, 233, 0.15)",
+    border: "#0ea5e9",
+    dot: "#38bdf8",
+    text: "#bae6fd",
+    lightText: "#075985",
+  },
+  {
+    bg: "rgba(168, 85, 247, 0.22)",
+    lightBg: "rgba(168, 85, 247, 0.14)",
+    border: "#a855f7",
+    dot: "#a855f7",
+    text: "#e9d5ff",
+    lightText: "#6b21a8",
+  },
+  {
+    bg: "rgba(245, 158, 11, 0.22)",
+    lightBg: "rgba(245, 158, 11, 0.18)",
+    border: "#f59e0b",
+    dot: "#f59e0b",
+    text: "#fde68a",
+    lightText: "#92400e",
+  },
+] as const;
+
+export function getSpeakerPalette(speaker: string, allSpeakers: string[]) {
+  const idx = Math.max(0, allSpeakers.indexOf(speaker || "SPEAKER_00"));
+  return SPEAKER_PALETTE[idx % SPEAKER_PALETTE.length];
+}
+
+export function formatTimecode(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds >= 0 ? seconds : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const tenths = Math.floor((safe * 10) % 10);
+  return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+export function formatRulerTime(seconds: number): string {
+  const safe = Math.max(0, Math.round(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function getBaseName(filePath: string): string {
+  if (!filePath) return "";
+  const parts = filePath.split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
+}
+
+export function getSegmentWarning(
+  seg: Segment,
+  preview?: PreviewMeta,
+): string | null {
+  const slot = seg.end - seg.start;
+  if (slot <= 0.15) return "Slot too short";
+  if (!seg.km_text.trim()) return "Missing Khmer text";
+  if (preview && preview.tempo > 1.25) {
+    return `Fast TTS (${preview.tempo.toFixed(2)}x)`;
+  }
+  const charsPerSec = seg.km_text.trim().length / Math.max(slot, 0.5);
+  if (charsPerSec > 26) {
+    return "Text may run fast";
+  }
+  return null;
+}
+
+export interface FolderVideoItem {
+  path: string;
+  name: string;
+  sizeBytes: number;
+}
+
+export type BatchItemStatus = "pending" | "running" | "done" | "error";
+
+export interface BatchQueueItem {
+  id: string;
+  videoPath: string;
+  outputPath: string;
+  name: string;
+  sizeBytes?: number;
+  status: BatchItemStatus;
+  error?: string;
+  translatedJson?: string;
+  subtitlesPath?: string;
+}
+
+export function compareEpisodeNames(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+}
+
+export function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function buildDubOutputPath(videoPath: string, outputDir?: string): string {
+  const stem = getBaseName(videoPath).replace(/\.[^/.]+$/, "");
+  if (outputDir && outputDir.trim()) {
+    const sep = outputDir.includes("\\") ? "\\" : "/";
+    const cleanDir = outputDir.replace(/[\\/]+$/, "");
+    return `${cleanDir}${sep}${stem}_dubbed_km.mp4`;
+  }
+  return videoPath.replace(/\.[^/.]+$/, "") + "_dubbed_km.mp4";
+}
+
+export function splitTextNearRatio(text: string, ratio = 0.5): [string, string] {
+  const trimmed = text.trim();
+  if (!trimmed) return ["", ""];
+  if (trimmed.length < 4) return [trimmed, ""];
+
+  const target = Math.max(1, Math.min(trimmed.length - 1, Math.round(trimmed.length * ratio)));
+  let bestSpace = -1;
+  let bestDist = Infinity;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === " ") {
+      const dist = Math.abs(i - target);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestSpace = i;
+      }
+    }
+  }
+
+  if (bestSpace > 0 && bestSpace < trimmed.length - 1) {
+    return [
+      trimmed.slice(0, bestSpace).trim(),
+      trimmed.slice(bestSpace + 1).trim(),
+    ];
+  }
+
+  return [trimmed.slice(0, target).trim(), trimmed.slice(target).trim()];
+}
+
+export interface GlossaryEntry {
+  id: string;
+  source: string;
+  target: string;
+}

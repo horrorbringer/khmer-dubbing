@@ -146,3 +146,73 @@ def test_m4_cli_real_ffmpeg_burn_khmer_subtitles(tmp_path: Path) -> None:
         == 0
     )
     assert out_burned.is_file() and out_burned.stat().st_size > 0
+
+
+def test_build_merge_cmd_uses_external_bg_audio() -> None:
+    cmd = merge.build_merge_cmd(
+        Path("in.mp4"),
+        Path("dub.wav"),
+        Path("out.mp4"),
+        bg_volume=0.25,
+        duck=True,
+        video_has_audio=True,
+        bg_audio_path=Path("instrumental.wav"),
+    )
+    assert "instrumental.wav" in cmd
+    assert "[2:a:0]volume=0.250[bg];" in " ".join(cmd)
+
+
+def test_build_merge_cmd_dub_gain_normalize_and_subtitle_style() -> None:
+    cmd = merge.build_merge_cmd(
+        Path("in.mp4"),
+        Path("dub.wav"),
+        Path("out.mp4"),
+        bg_volume=0.0,
+        subtitle_path=Path("sub.srt"),
+        burn_subtitles=True,
+        dub_volume=1.5,
+        normalize_dub=True,
+        subtitle_font_size=26,
+        subtitle_margin_v=48,
+        subtitle_outline=3,
+    )
+    joined = " ".join(cmd)
+    assert "loudnorm=I=-16:TP=-1.5:LRA=11,volume=1.500" in joined
+    assert "force_style='FontSize=26,MarginV=48,Outline=3'" in joined
+
+
+def test_m4_cli_real_ffmpeg_normalize_and_burn_style(tmp_path: Path) -> None:
+    video = tmp_path / "clip.mp4"
+    dub_wav = tmp_path / "dub.wav"
+    sub_srt = tmp_path / "khmer.srt"
+    out_mp4 = tmp_path / "out_styled.mp4"
+
+    _make_sample_video(video, duration_sec=1.5)
+    audio.write_pcm16_mono_wav(
+        np.full(24000, 1200, dtype=np.int16), dub_wav, sample_rate=24000
+    )
+    sub_srt.write_text(
+        "1\n00:00:00,000 --> 00:00:01,500\nសួស្តី\n",
+        encoding="utf-8",
+    )
+
+    code = m4_merge.main(
+        [
+            str(video),
+            str(dub_wav),
+            "-o",
+            str(out_mp4),
+            "--dub-volume",
+            "1.4",
+            "--normalize-dub",
+            "--subtitles",
+            str(sub_srt),
+            "--burn-subtitles",
+            "--subtitle-font-size",
+            "26",
+            "--subtitle-margin-v",
+            "48",
+        ]
+    )
+    assert code == 0
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0

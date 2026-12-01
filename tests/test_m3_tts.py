@@ -208,3 +208,29 @@ def test_synthesize_preview_and_cli(
 
     with pytest.raises(ValueError, match="cannot be empty"):
         tts.synthesize_preview("   ", out_wav, synthesizer_fn=fake_synth)
+
+
+def test_synthesize_segments_fit_gaps_uses_trailing_silence(tmp_path: Path) -> None:
+    def fake_synth(
+        _text: str, out_wav: Path, sample_rate: int = 24000, **_kwargs: object
+    ) -> Path:
+        samples = np.full(int(sample_rate * 2.4), 500, dtype=np.int16)
+        return audio.write_pcm16_mono_wav(samples, out_wav, sample_rate=sample_rate)
+
+    segments = [
+        {"start": 0.0, "end": 1.6, "km_text": "សួស្តី តើអ្នកសុខសប្បាយជាទេ"},
+        {"start": 3.0, "end": 4.5, "km_text": "សុខសប្បាយ"},
+    ]
+    report = tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dubbed_gaps.wav",
+        segments_dir=tmp_path / "segs_gaps",
+        total_duration=5.0,
+        max_speed=1.35,
+        fit_gaps=True,
+        synthesizer_fn=fake_synth,
+    )
+    first = report["segments"][0]
+    assert first["effective_slot"] > 1.6
+    assert first["tempo"] <= 1.10
+    assert first["overflow_sec"] == 0.0

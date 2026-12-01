@@ -152,3 +152,44 @@ def test_m2_cli_end_to_end_with_mock_backend(
 
     stdout = capsys.readouterr().out
     assert "Translated 1 segment(s)" in stdout
+
+
+def test_translate_segments_applies_glossary_and_m2_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_inputs: list[str] = []
+
+    def fake_translate(text: str) -> str:
+        seen_inputs.append(text)
+        return text.replace("Hello", "សួស្តី")
+
+    segments = [
+        {"start": 0.0, "end": 2.0, "speaker": "SPEAKER_00", "text": "Hello Xiao Ming"},
+    ]
+    translated = translate.translate_segments(
+        segments,
+        translator_fn=fake_translate,
+        glossary={"Xiao Ming": "សៀវមីង"},
+    )
+    assert "Xiao Ming" not in seen_inputs[0]
+    assert translated[0]["km_text"] == "សួស្តី សៀវមីង"
+
+    transcript_path = tmp_path / "transcript.json"
+    out_path = tmp_path / "translated.json"
+    transcript_path.write_text(
+        json.dumps({"language": "en", "duration": 2.0, "segments": segments}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(translate, "create_translator", lambda **_kwargs: fake_translate)
+    code = m2_translate.main(
+        [
+            str(transcript_path),
+            "-o",
+            str(out_path),
+            "--glossary",
+            '{"Xiao Ming":"សៀវមីង"}',
+        ]
+    )
+    assert code == 0
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["segments"][0]["km_text"] == "សួស្តី សៀវមីង"

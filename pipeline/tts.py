@@ -107,6 +107,31 @@ def get_tts_synthesizer(backend: str) -> Callable[..., Path]:
     return fn
 
 
+def _compute_gap_aware_max_slot(
+    segments: list[dict[str, Any]],
+    index: int,
+    start_sec: float,
+    end_sec: float,
+    total_duration: float,
+    min_pause: float = 0.12,
+) -> float:
+    """Compute max available slot duration by borrowing trailing silence safely."""
+    next_spoken_start: float | None = None
+    for later in segments[index + 1 :]:
+        if str(later.get("km_text", "")).strip():
+            next_spoken_start = max(start_sec, float(later.get("start", end_sec)))
+            break
+
+    if next_spoken_start is not None:
+        available_end = max(end_sec, next_spoken_start - min_pause)
+    elif total_duration > end_sec:
+        available_end = max(end_sec, total_duration - 0.05)
+    else:
+        available_end = end_sec
+
+    return max(0.0, available_end - start_sec)
+
+
 def _synthesize_fitted_segment(
     km_text: str,
     out_wav: Path,
@@ -116,7 +141,8 @@ def _synthesize_fitted_segment(
     mms_model: str,
     max_speed: float,
     sample_rate: int,
-) -> tuple[float, float, float]:
+    max_slot_duration: float | None = None,
+) -> tuple[float, float, float, float]:
     """Synthesize one segment and optionally speed-fit it to slot_duration."""
     with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
         raw_seg_wav = Path(tmp_dir) / "raw.wav"
@@ -128,13 +154,22 @@ def _synthesize_fitted_segment(
             mms_model=mms_model,
         )
         raw_duration = get_wav_duration(raw_seg_wav)
+        max_slot = max(slot_duration, max_slot_duration or slot_duration)
+        effective_slot = slot_duration
+        if (
+            max_slot > slot_duration
+            and raw_duration > slot_duration * 1.05
+        ):
+            comfortable_slot = raw_duration / 1.08
+            effective_slot = min(max_slot, max(slot_duration, comfortable_slot))
+
         applied_tempo = 1.0
         if (
             max_speed > 1.0
-            and slot_duration > 0.0
-            and raw_duration > slot_duration * 1.05
+            and effective_slot > 0.0
+            and raw_duration > effective_slot * 1.05
         ):
-            applied_tempo = min(max_speed, raw_duration / slot_duration)
+            applied_tempo = min(max_speed, raw_duration / effective_slot)
         convert_to_wav(
             raw_seg_wav,
             out_wav,
@@ -142,7 +177,7 @@ def _synthesize_fitted_segment(
             tempo=applied_tempo,
         )
     final_duration = get_wav_duration(out_wav)
-    return raw_duration, final_duration, applied_tempo
+    return raw_duration, final_duration, applied_tempo, effective_slot
 
 
 def synthesize_preview(
@@ -163,7 +198,7 @@ def synthesize_preview(
 
     synth = synthesizer_fn or get_tts_synthesizer(backend)
     output_wav_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_duration, final_duration, applied_tempo = _synthesize_fitted_segment(
+    raw_duration, final_duration, applied_tempo, _ = _synthesize_fitted_segment(
         km_text=cleaned,
         out_wav=output_wav_path,
         slot_duration=max(0.0, float(slot_duration)),
@@ -193,6 +228,7 @@ def synthesize_segments(
     speaker_voices: dict[str, str] | None = None,
     mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
+    fit_gaps: bool = False,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     synthesizer_fn: Callable[..., Path] | None = None,
 ) -> dict[str, Any]:
@@ -212,6 +248,13 @@ def synthesize_segments(
         start_sec = max(0.0, float(seg.get("start", 0.0)))
         end_sec = max(start_sec, float(seg.get("end", start_sec)))
         slot_duration = end_sec - start_sec
+        max_slot = (
+            _compute_gap_aware_max_slot(
+                segments, idx, start_sec, end_sec, total_duration
+            )
+            if fit_gaps
+            else slot_duration
+        )
         speaker = str(seg.get("speaker", "SPEAKER_00"))
         seg_voice = str(
             seg.get("voice")
@@ -220,16 +263,20 @@ def synthesize_segments(
         )
 
         seg_wav = segments_dir / f"seg_{idx:04d}.wav"
-        raw_duration, final_seg_duration, applied_tempo = _synthesize_fitted_segment(
-            km_text=km_text,
-            out_wav=seg_wav,
-            slot_duration=slot_duration,
-            synth=synth,
-            voice=seg_voice,
-            mms_model=mms_model,
-            max_speed=max_speed,
-            sample_rate=sample_rate,
+        raw_duration, final_seg_duration, applied_tempo, effective_slot = (
+            _synthesize_fitted_segment(
+                km_text=km_text,
+                out_wav=seg_wav,
+                slot_duration=slot_duration,
+                synth=synth,
+                voice=seg_voice,
+                mms_model=mms_model,
+                max_speed=max_speed,
+                sample_rate=sample_rate,
+                max_slot_duration=max_slot,
+            )
         )
+        overflow_sec = max(0.0, round(final_seg_duration - max_slot, 3)) if max_slot > 0 else 0.0
         timeline_entries.append((start_sec, seg_wav))
         segment_reports.append(
             {
@@ -238,9 +285,11 @@ def synthesize_segments(
                 "end": end_sec,
                 "speaker": speaker,
                 "voice": seg_voice,
+                "effective_slot": round(effective_slot, 3),
                 "raw_tts_duration": round(raw_duration, 3),
                 "final_tts_duration": round(final_seg_duration, 3),
                 "tempo": round(applied_tempo, 3),
+                "overflow_sec": overflow_sec,
                 "wav": str(seg_wav),
             }
         )

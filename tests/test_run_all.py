@@ -181,3 +181,80 @@ def test_run_pipeline_prepare_and_render_modes(
     assert [e["event"] for e in render_events] == ["stage", "stage", "done"]
     assert render_events[-1]["output_video"] == str(out_video.resolve())
     assert render_events[-1]["subtitles_path"] == str(expected_srt.resolve())
+
+
+def test_run_pipeline_remove_vocals_passes_bg_audio_to_m4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "input.mp4"
+    video.write_bytes(b"video")
+    translated_json = tmp_path / "edited_km.json"
+    translated_json.write_text(
+        json.dumps(
+            {
+                "duration": 2.0,
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 2.0,
+                        "speaker": "SPEAKER_00",
+                        "source_text": "Hi",
+                        "km_text": "សួស្តី",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_video = tmp_path / "final_inst.mp4"
+    captured: dict[str, object] = {}
+
+    def fake_m3(
+        translated_path: Path, output_wav_path: Path, **_kwargs: object
+    ) -> list[dict[str, object]]:
+        output_wav_path.write_bytes(b"WAV")
+        return [{"status": "ok", "output_wav": str(output_wav_path)}]
+
+    def fake_extract_instrumental(
+        video_path: Path, output_wav_path: Path, **_kwargs: object
+    ) -> Path:
+        captured["separated_video"] = video_path
+        output_wav_path.write_bytes(b"INST")
+        return output_wav_path
+
+    def fake_m4(
+        video_path: Path,
+        dubbed_audio_path: Path,
+        output_path: Path,
+        bg_audio_path: Path | None = None,
+        **_kwargs: object,
+    ) -> Path:
+        captured["bg_audio_path"] = bg_audio_path
+        output_path.write_bytes(b"MP4")
+        return output_path
+
+    monkeypatch.setattr(run_all, "has_audio_stream", lambda _p: True)
+    monkeypatch.setattr(run_all, "run_m3", fake_m3)
+    monkeypatch.setattr(
+        run_all, "extract_instrumental_from_video", fake_extract_instrumental
+    )
+    monkeypatch.setattr(run_all, "run_m4", fake_m4)
+
+    code = run_all.main(
+        [
+            str(video),
+            "-o",
+            str(out_video),
+            "--mode",
+            "render",
+            "--translated-json",
+            str(translated_json),
+            "--bg-volume",
+            "0.25",
+            "--remove-vocals",
+        ]
+    )
+    assert code == 0
+    assert captured["separated_video"] == video.resolve()
+    assert captured["bg_audio_path"] is not None
