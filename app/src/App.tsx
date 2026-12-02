@@ -93,6 +93,7 @@ import type {
 } from "./types";
 import {
   EDGE_VOICES,
+  EDGE_VOICE_BY_GENDER,
   LLM_PROVIDER_DEFAULTS,
   SOURCE_LANGUAGES,
   STAGES,
@@ -140,6 +141,7 @@ export default function App() {
   const [speakerVoices, setSpeakerVoices] = useState<Record<string, string>>({
     SPEAKER_00: EDGE_VOICES[0].id,
   });
+  const speakerVoicesEditedRef = useRef(false);
 
   const [running, setRunning] = useState(false);
   const [runningMode, setRunningMode] = useState<
@@ -708,17 +710,31 @@ export default function App() {
     });
   }
 
-  function syncSpeakerDefaults(loadedSegments: Segment[]) {
+  function syncSpeakerDefaults(
+    loadedSegments: Segment[],
+    speakerGenders?: Record<string, string> | null,
+    applyGenderDefaults = false,
+  ) {
     setSpeakerVoices((prev) => {
       const next = { ...prev };
       for (const seg of loadedSegments) {
         const spk = seg.speaker || "SPEAKER_00";
-        if (!next[spk]) {
-          next[spk] = spk === "SPEAKER_01" ? EDGE_VOICES[1].id : ttsVoice;
+        const gender = speakerGenders?.[spk]?.toLowerCase();
+        const genderVoice = gender ? EDGE_VOICE_BY_GENDER[gender] : undefined;
+        if (applyGenderDefaults && !speakerVoicesEditedRef.current && genderVoice) {
+          next[spk] = genderVoice;
+        } else if (!next[spk]) {
+          next[spk] =
+            genderVoice || (spk === "SPEAKER_01" ? EDGE_VOICES[1].id : ttsVoice);
         }
       }
       return next;
     });
+    const spk0Gender = speakerGenders?.SPEAKER_00?.toLowerCase();
+    const spk0Voice = spk0Gender ? EDGE_VOICE_BY_GENDER[spk0Gender] : undefined;
+    if (applyGenderDefaults && !speakerVoicesEditedRef.current && spk0Voice) {
+      setTtsVoice(spk0Voice);
+    }
   }
 
   async function applySession(saved: Partial<StudioSession>, announce = true) {
@@ -765,7 +781,10 @@ export default function App() {
 
     if (saved.translatedJsonPath) {
       try {
-        const data = await invoke<{ segments?: Segment[] }>("load_translated_json", {
+        const data = await invoke<{
+          segments?: Segment[];
+          speaker_genders?: Record<string, string>;
+        }>("load_translated_json", {
           path: saved.translatedJsonPath,
         });
         const loaded = Array.isArray(data.segments) ? data.segments : [];
@@ -773,7 +792,7 @@ export default function App() {
         clearUndoHistory();
         setPreviewMeta({});
         setSegments(loaded);
-        syncSpeakerDefaults(loaded);
+        syncSpeakerDefaults(loaded, data.speaker_genders, false);
         setCurrentStep(saved.finishedVideo ? 4 : 2);
         if (announce) {
           setStatusLabel(`Resumed ${saved.name || getBaseName(saved.translatedJsonPath)}`);
@@ -798,6 +817,8 @@ export default function App() {
     setFinishedVideo("");
     setFinishedSubtitles("");
     setSegments([]);
+    speakerVoicesEditedRef.current = false;
+    setSpeakerVoices({ SPEAKER_00: EDGE_VOICES[0].id });
     clearUndoHistory();
   setRedoStack([]);
     setPreviewMeta({});
@@ -819,6 +840,7 @@ export default function App() {
     });
     if (typeof selected === "string") {
       setVideoPath(selected);
+      speakerVoicesEditedRef.current = false;
       if (!outputPath) {
         setOutputPath(selected.replace(/\.[^/.]+$/, "") + "_dubbed_km.mp4");
       }
@@ -847,16 +869,18 @@ export default function App() {
     if (typeof selected !== "string") return;
 
     try {
-      const data = await invoke<{ source_video?: string; segments?: Segment[] }>(
-        "load_translated_json",
-        { path: selected },
-      );
+      const data = await invoke<{
+        source_video?: string;
+        segments?: Segment[];
+        speaker_genders?: Record<string, string>;
+      }>("load_translated_json", { path: selected });
       const loaded = Array.isArray(data.segments) ? data.segments : [];
       clearUndoHistory();
       setPreviewMeta({});
       setTranslatedJsonPath(selected);
       setSegments(loaded);
-      syncSpeakerDefaults(loaded);
+      speakerVoicesEditedRef.current = false;
+      syncSpeakerDefaults(loaded, data.speaker_genders, true);
       if (data.source_video && !videoPath) {
         setVideoPath(data.source_video);
         setOutputPath(data.source_video.replace(/\.[^/.]+$/, "") + "_dubbed_km.mp4");
@@ -993,7 +1017,11 @@ export default function App() {
           llmConfig: resolvedLlmPayload,
           ttsBackend,
           voice: ttsVoice,
-          speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
+          speakerVoices:
+            ttsBackend === "edge" &&
+            (mode !== "full" || segments.length > 0 || speakerVoicesEditedRef.current)
+              ? speakerVoices
+              : null,
           bgVolume,
           duck: bgVolume > 0 && duck,
           removeVocals: bgVolume > 0 && removeVocals,
@@ -1017,7 +1045,7 @@ export default function App() {
         setPreviewMeta({});
         setTranslatedJsonPath(result.translatedJson ?? "");
         setSegments(loaded);
-        syncSpeakerDefaults(loaded);
+        syncSpeakerDefaults(loaded, result.speakerGenders, true);
         setCurrentStep(2);
         setStatusLabel(`Ready to edit (${loaded.length} lines)`);
       } else {
@@ -1651,6 +1679,7 @@ export default function App() {
   }, []);
   const handleRowSpeakerVoiceChange = useCallback(
     (speaker: string, voice: string) => {
+      speakerVoicesEditedRef.current = true;
       setSpeakerVoices((prev) => ({
         ...prev,
         [speaker]: voice,
@@ -1898,7 +1927,11 @@ export default function App() {
             llmConfig: resolvedLlmPayload,
             ttsBackend,
             voice: ttsVoice,
-            speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
+            speakerVoices:
+              ttsBackend === "edge" &&
+              (batchMode !== "full" || speakerVoicesEditedRef.current)
+                ? speakerVoices
+                : null,
             bgVolume,
             duck: bgVolume > 0 && duck,
             removeVocals: bgVolume > 0 && removeVocals,
@@ -1935,7 +1968,7 @@ export default function App() {
           setPreviewMeta({});
           setTranslatedJsonPath(result.translatedJson ?? "");
           setSegments(result.segments);
-          syncSpeakerDefaults(result.segments);
+          syncSpeakerDefaults(result.segments, result.speakerGenders, true);
           setCurrentStep(2);
         } else if (result.outputVideo) {
           setFinishedVideo(result.outputVideo);
@@ -2060,6 +2093,8 @@ export default function App() {
           colorPrimary: "#1677ff",
           borderRadius: 6,
           fontSize: 13,
+          fontFamily:
+            '"Kantumruy Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Khmer", "Khmer OS Battambang", sans-serif',
         },
       }}
     >
@@ -2898,12 +2933,13 @@ export default function App() {
                         <Select
                           size="small"
                           value={speakerVoices[spk] || ttsVoice}
-                          onChange={(val) =>
+                          onChange={(val) => {
+                            speakerVoicesEditedRef.current = true;
                             setSpeakerVoices((prev) => ({
                               ...prev,
                               [spk]: val,
-                            }))
-                          }
+                            }));
+                          }}
                           disabled={running}
                           style={{ width: 150 }}
                           options={EDGE_VOICES.map((v) => ({

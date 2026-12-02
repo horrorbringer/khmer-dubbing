@@ -1139,7 +1139,7 @@ def translate_transcript_data(
         cache_dir=cache_dir,
     )
 
-    return {
+    payload: dict[str, Any] = {
         "source_video": transcript_data.get("source_video"),
         "source_language": resolved_source,
         "target_language": target_lang,
@@ -1147,3 +1147,7 @@ def translate_transcript_data(
         "translator_backend": backend,
         "segments": segments,
     }
+    speaker_genders = transcript_data.get("speaker_genders")
+    if isinstance(speaker_genders, dict) and speaker_genders:
+        payload["speaker_genders"] = speaker_genders
+    return payload

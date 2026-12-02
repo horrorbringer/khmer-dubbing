@@ -8,6 +8,9 @@ from pathlib import Path
 
 from pipeline.audio import run_ffmpeg
 
+BUNDLED_SUBTITLE_FONTS_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
+DEFAULT_SUBTITLE_FONT_NAME = "Kantumruy Pro"
+
 
 def has_audio_stream(video_path: Path) -> bool:
     """Return True if the video file contains at least one audio stream."""
@@ -177,9 +180,13 @@ def build_merge_cmd(
 
     if burn_subtitles and subtitle_path is not None:
         sub_filter = f"subtitles='{escape_subtitles_filter_path(subtitle_path)}'"
+        has_bundled_font = (BUNDLED_SUBTITLE_FONTS_DIR / "KantumruyPro.ttf").is_file()
+        if has_bundled_font:
+            sub_filter += f":fontsdir='{escape_subtitles_filter_path(BUNDLED_SUBTITLE_FONTS_DIR)}'"
         pos = (subtitle_position or "bottom").strip().lower()
         if (
-            subtitle_font_size != 20
+            has_bundled_font
+            or subtitle_font_size != 20
             or subtitle_margin_v != 28
             or subtitle_outline != 2
             or subtitle_box
@@ -190,6 +197,8 @@ def build_merge_cmd(
                 f"MarginV={max(0, int(subtitle_margin_v))}",
                 f"Outline={max(0, int(subtitle_outline))}",
             ]
+            if has_bundled_font:
+                style_parts.append(f"FontName={DEFAULT_SUBTITLE_FONT_NAME}")
             if subtitle_box:
                 style_parts.extend(["BorderStyle=3", "BackColour=&H26000000"])
             if pos == "top":

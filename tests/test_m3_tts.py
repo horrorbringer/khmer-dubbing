@@ -437,3 +437,112 @@ def test_preview_segments_batch_cli_and_cache(
     second_out = json.loads(capsys.readouterr().out)
     assert all(row["cached"] is True for row in second_out["items"])
     assert calls == 2
+
+
+def test_m3_auto_assigns_edge_voices_from_speaker_genders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_voices: list[str] = []
+
+    def fake_synth(
+        _text: str,
+        wav_path: Path,
+        sample_rate: int = 24000,
+        voice: str = "",
+        **_kwargs: object,
+    ) -> Path:
+        seen_voices.append(voice)
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate, 300, dtype=np.int16), wav_path, sample_rate=sample_rate
+        )
+
+    translated_json = tmp_path / "translated.json"
+    translated_json.write_text(
+        json.dumps(
+            {
+                "duration": 2.5,
+                "speaker_genders": {"SPEAKER_00": "male", "SPEAKER_01": "female"},
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "km_text": "សួស្តី"},
+                    {"start": 1.2, "end": 2.2, "speaker": "SPEAKER_01", "km_text": "អរគុណ"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(tts, "get_tts_synthesizer", lambda _backend: fake_synth)
+    reports = m3_tts.run_m3(
+        translated_path=translated_json,
+        output_wav_path=tmp_path / "dub.wav",
+        segments_dir=tmp_path / "segs",
+        backend="edge",
+    )
+    assert reports[0]["status"] == "ok"
+    assert seen_voices == ["km-KH-PisethNeural", "km-KH-SreymomNeural"]
+
+    # Explicit speaker_voices override takes precedence
+    seen_voices.clear()
+    m3_tts.run_m3(
+        translated_path=translated_json,
+        output_wav_path=tmp_path / "dub2.wav",
+        segments_dir=tmp_path / "segs2",
+        backend="edge",
+        speaker_voices={"SPEAKER_00": "km-KH-SreymomNeural"},
+    )
+    assert seen_voices == ["km-KH-SreymomNeural", "km-KH-SreymomNeural"]
+
+
+def test_synthesize_segments_differentiates_shared_edge_voices(
+    tmp_path: Path,
+) -> None:
+    seen: list[tuple[str, int, int]] = []
+
+    def fake_synth(
+        _text: str,
+        wav_path: Path,
+        sample_rate: int = 24000,
+        voice: str = "",
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+        **_kwargs: object,
+    ) -> Path:
+        seen.append((voice, pitch_hz, rate_pct))
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate, 300, dtype=np.int16), wav_path, sample_rate=sample_rate
+        )
+
+    segments = [
+        {"start": 0.0, "end": 1.2, "speaker": "SPEAKER_00", "km_text": "សួស្តី"},
+        {"start": 1.3, "end": 2.5, "speaker": "SPEAKER_01", "km_text": "បាទ"},
+        {"start": 2.6, "end": 3.8, "speaker": "SPEAKER_02", "km_text": "អរគុណ"},
+        {
+            "start": 3.9,
+            "end": 5.0,
+            "speaker": "SPEAKER_02",
+            "km_text": "ជម្រាបលា",
+            "pitch": -12,
+            "rate": 5,
+        },
+    ]
+    tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dub_3spk.wav",
+        segments_dir=tmp_path / "segs_3spk",
+        backend="edge",
+        voice="km-KH-SreymomNeural",
+        speaker_voices={
+            "SPEAKER_00": "km-KH-PisethNeural",
+            "SPEAKER_01": "km-KH-SreymomNeural",
+            "SPEAKER_02": "km-KH-PisethNeural",
+        },
+        synthesizer_fn=fake_synth,
+    )
+    # SPEAKER_00 & SPEAKER_02 share Piseth -> SPEAKER_02 gets distinct auto prosody unless manually overridden
+    assert seen == [
+        ("km-KH-PisethNeural", 0, 0),
+        ("km-KH-SreymomNeural", 0, 0),
+        ("km-KH-PisethNeural", 9, 4),
+        ("km-KH-PisethNeural", -12, 5),
+    ]

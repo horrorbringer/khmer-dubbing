@@ -136,3 +136,32 @@ def test_m1_cli_diarize_flag_assigns_speakers(
         "SPEAKER_00",
         "SPEAKER_01",
     ]
+
+
+def test_detect_speaker_genders_from_pitch(tmp_path: Path) -> None:
+    import numpy as np
+    from pipeline import audio
+
+    sr = 16000
+    t_male = np.arange(sr, dtype=np.float32) / sr
+    t_female = np.arange(sr, dtype=np.float32) / sr
+    male_wave = 0.4 * np.sin(2 * np.pi * 115.0 * t_male) + 0.25 * np.sin(
+        2 * np.pi * 230.0 * t_male
+    )
+    female_wave = 0.4 * np.sin(2 * np.pi * 220.0 * t_female) + 0.25 * np.sin(
+        2 * np.pi * 440.0 * t_female
+    )
+    wav_path = tmp_path / "two_genders.wav"
+    audio.write_pcm16_mono_wav(
+        np.concatenate([male_wave, female_wave]), wav_path, sample_rate=sr
+    )
+
+    genders = diarize.detect_speaker_genders(
+        wav_path,
+        [
+            {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"},
+            {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01"},
+        ],
+    )
+    assert genders == {"SPEAKER_00": "male", "SPEAKER_01": "female"}
+    assert diarize.classify_gender_from_pitch(None) is None

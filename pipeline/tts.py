@@ -29,6 +29,29 @@ from pipeline.audio import (
 from pipeline.khmer_text import has_speakable_text, normalize_khmer_tts_text
 
 DEFAULT_EDGE_VOICE = "km-KH-SreymomNeural"
+EDGE_VOICE_BY_GENDER: dict[str, str] = {
+    "male": "km-KH-PisethNeural",
+    "female": "km-KH-SreymomNeural",
+}
+
+
+def resolve_speaker_voices_from_genders(
+    speaker_genders: dict[str, Any] | None,
+    explicit_voices: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Build speaker->voice mapping using detected genders as defaults."""
+    resolved: dict[str, str] = {}
+    if isinstance(speaker_genders, dict):
+        for speaker, raw_gender in speaker_genders.items():
+            gender = str(raw_gender or "").strip().lower()
+            voice_id = EDGE_VOICE_BY_GENDER.get(gender)
+            if voice_id:
+                resolved[str(speaker)] = voice_id
+    if explicit_voices:
+        for speaker, voice_id in explicit_voices.items():
+            if str(voice_id or "").strip():
+                resolved[str(speaker)] = str(voice_id).strip()
+    return resolved or None
 DEFAULT_MMS_MODEL = "facebook/mms-tts-khm"
 DEFAULT_SAMPLE_RATE = 24000
 _EDGE_MIN_INTERVAL_SEC = 0.25
@@ -696,6 +719,46 @@ def preview_segments_batch(
     return results
 
 
+_SHARED_VOICE_PROSODY_PRESETS: tuple[tuple[int, int], ...] = (
+    (0, 0),
+    (9, 4),
+    (-9, -3),
+    (16, 6),
+    (-15, -5),
+)
+
+
+def _build_shared_voice_prosody_offsets(
+    segments: list[dict[str, Any]],
+    speaker_voices: dict[str, str] | None,
+    default_voice: str,
+) -> dict[str, tuple[int, int]]:
+    """Assign subtle (pitch_hz, rate_pct) offsets when 2+ speakers share the same voice."""
+    speakers_by_voice: dict[str, list[str]] = {}
+    for seg in segments:
+        if not str(seg.get("km_text", "")).strip():
+            continue
+        spk = str(seg.get("speaker", "SPEAKER_00"))
+        resolved_voice = str(
+            seg.get("voice")
+            or (speaker_voices or {}).get(spk)
+            or default_voice
+        )
+        group = speakers_by_voice.setdefault(resolved_voice, [])
+        if spk not in group:
+            group.append(spk)
+
+    offsets: dict[str, tuple[int, int]] = {}
+    for group in speakers_by_voice.values():
+        if len(group) <= 1:
+            continue
+        for rank, spk in enumerate(group):
+            offsets[spk] = _SHARED_VOICE_PROSODY_PRESETS[
+                rank % len(_SHARED_VOICE_PROSODY_PRESETS)
+            ]
+    return offsets
+
+
 def synthesize_segments(
     segments: list[dict[str, Any]],
     output_wav_path: Path,
@@ -723,6 +786,11 @@ def synthesize_segments(
     cache_hits = 0
     max_drift_sec = 0.0
 
+    shared_voice_offsets = (
+        _build_shared_voice_prosody_offsets(segments, speaker_voices, voice)
+        if backend == "edge"
+        else {}
+    )
     prepared_jobs: list[dict[str, Any]] = []
     prefetch_jobs: list[tuple[int, str, str, int, int]] = []
     pre_cached_count = 0
@@ -753,8 +821,13 @@ def synthesize_segments(
             or (speaker_voices or {}).get(speaker)
             or voice
         )
-        seg_rate = int(round(float(seg.get("rate", 0) or 0)))
-        seg_pitch = int(round(float(seg.get("pitch", 0) or 0)))
+        auto_pitch, auto_rate = shared_voice_offsets.get(speaker, (0, 0))
+        seg_rate = int(
+            round(float(seg["rate"] if seg.get("rate") is not None else auto_rate))
+        )
+        seg_pitch = int(
+            round(float(seg["pitch"] if seg.get("pitch") is not None else auto_pitch))
+        )
         spoken_text = normalize_khmer_tts_text(km_text) or km_text
 
         effective_cap = _compute_effective_speed_cap(

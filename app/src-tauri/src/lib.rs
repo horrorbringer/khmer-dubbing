@@ -79,6 +79,7 @@ pub struct PipelineResult {
     pub translated_json: Option<String>,
     pub subtitles_path: Option<String>,
     pub segments: Option<serde_json::Value>,
+    pub speaker_genders: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -521,6 +522,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
     let mut translated_json: Option<String> = None;
     let mut subtitles_path: Option<String> = None;
     let mut segments: Option<serde_json::Value> = None;
+    let mut speaker_genders: Option<serde_json::Value> = None;
 
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -541,6 +543,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
                     segments = val.get("segments").cloned();
+                    speaker_genders = val.get("speaker_genders").cloned();
                     continue;
                 }
                 Some("done") => {
@@ -601,6 +604,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
         translated_json,
         subtitles_path,
         segments,
+        speaker_genders,
     })
 }
 

@@ -9,7 +9,12 @@ import tempfile
 from pathlib import Path
 
 from pipeline.audio import extract_audio
-from pipeline.diarize import assign_speakers, diarize_audio
+from pipeline.diarize import (
+    assign_speakers,
+    classify_gender_from_pitch,
+    detect_speaker_pitches,
+    diarize_audio,
+)
 from pipeline.transcribe import transcribe_audio
 
 
@@ -35,6 +40,27 @@ def _transcribe_and_optionally_diarize(
         transcript["diarized"] = True
         print(
             f"[m1] Speaker diarization complete ({len(turns)} turn(s)).",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    try:
+        pitches = detect_speaker_pitches(wav_path, transcript["segments"])
+    except Exception:
+        pitches = {}
+    speaker_genders: dict[str, str] = {}
+    for spk, pitch_hz in pitches.items():
+        gender = classify_gender_from_pitch(pitch_hz)
+        if gender is not None:
+            speaker_genders[spk] = gender
+    if speaker_genders:
+        transcript["speaker_genders"] = speaker_genders
+        summary = ", ".join(
+            f"{spk}={gender} ({pitches[spk]:.0f} Hz)"
+            for spk, gender in sorted(speaker_genders.items())
+        )
+        print(
+            f"[m1] Detected voice gender (F0 pitch): {summary}",
             file=sys.stderr,
             flush=True,
         )

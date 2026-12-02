@@ -49,7 +49,7 @@ def _emit_event(
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
 
 
-ASR_CACHE_VERSION = "v2_word_ts"
+ASR_CACHE_VERSION = "v3_gender"
 
 
 def _get_asr_cache_path(
@@ -383,6 +383,7 @@ def run_pipeline(
                 "prepared",
                 translated_json=str(target_translated),
                 segments=payload.get("segments", []),
+                speaker_genders=payload.get("speaker_genders", {}),
             )
             return target_translated
 

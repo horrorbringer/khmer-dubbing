@@ -20,6 +20,7 @@ export interface PipelineResult {
   translatedJson: string | null;
   subtitlesPath: string | null;
   segments: Segment[] | null;
+  speakerGenders?: Record<string, string> | null;
 }
 
 export interface EnvStatus {
@@ -189,6 +190,11 @@ export const EDGE_VOICES = [
   { id: "km-KH-SreymomNeural", label: "Sreymom (Female)" },
   { id: "km-KH-PisethNeural", label: "Piseth (Male)" },
 ] as const;
+
+export const EDGE_VOICE_BY_GENDER: Record<string, string> = {
+  male: "km-KH-PisethNeural",
+  female: "km-KH-SreymomNeural",
+};
 
 export const SOURCE_LANGUAGES = [
   { id: "auto", label: "Auto-detect" },

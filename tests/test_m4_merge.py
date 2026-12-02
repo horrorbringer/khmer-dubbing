@@ -178,7 +178,9 @@ def test_build_merge_cmd_dub_gain_normalize_and_subtitle_style() -> None:
     )
     joined = " ".join(cmd)
     assert "loudnorm=I=-16:TP=-1.5:LRA=11,volume=1.500" in joined
-    assert "force_style='FontSize=26,MarginV=48,Outline=3'" in joined
+    assert "FontSize=26,MarginV=48,Outline=3" in joined
+    assert "FontName=Kantumruy Pro" in joined
+    assert "fontsdir=" in joined
 
 
 def test_m4_cli_real_ffmpeg_normalize_and_burn_style(tmp_path: Path) -> None:

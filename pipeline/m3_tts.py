@@ -12,6 +12,7 @@ from pipeline.tts import (
     DEFAULT_EDGE_VOICE,
     DEFAULT_MMS_MODEL,
     TTS_BACKENDS,
+    resolve_speaker_voices_from_genders,
     synthesize_segments,
 )
 
@@ -45,6 +46,14 @@ def run_m3(
         else resolved_input.parent
     )
 
+    resolved_speaker_voices = (
+        resolve_speaker_voices_from_genders(
+            payload.get("speaker_genders"), speaker_voices
+        )
+        if backend in {"edge", "all"}
+        else speaker_voices
+    )
+
     if backend == "all":
         backends = sorted(TTS_BACKENDS)
         results: list[dict[str, Any]] = []
@@ -63,7 +72,7 @@ def run_m3(
                     total_duration=total_duration,
                     backend=name,
                     voice=voice,
-                    speaker_voices=speaker_voices,
+                    speaker_voices=resolved_speaker_voices if name == "edge" else speaker_voices,
                     mms_model=mms_model,
                     max_speed=max_speed,
                     fit_gaps=fit_gaps,
@@ -90,6 +99,15 @@ def run_m3(
         if segments_dir is not None
         else resolved_output.parent / f"tts_segments_{backend}"
     )
+    if resolved_speaker_voices and backend == "edge":
+        mapped = ", ".join(
+            f"{spk}->{vid}" for spk, vid in sorted(resolved_speaker_voices.items())
+        )
+        print(
+            f"[tts] Speaker voice mapping: {mapped}",
+            file=sys.stderr,
+            flush=True,
+        )
     print(
         f"[tts] Synthesizing {len(segments)} segment(s) with {backend} (voice={voice})...",
         file=sys.stderr,
@@ -102,7 +120,7 @@ def run_m3(
         total_duration=total_duration,
         backend=backend,
         voice=voice,
-        speaker_voices=speaker_voices,
+        speaker_voices=resolved_speaker_voices,
         mms_model=mms_model,
         max_speed=max_speed,
         fit_gaps=fit_gaps,
