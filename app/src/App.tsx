@@ -56,15 +56,19 @@ import {
   Typography,
   theme as antdTheme,
 } from "antd";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { BatchQueueDrawer } from "./components/BatchQueueDrawer";
 import { GlossaryModal } from "./components/GlossaryModal";
 import { StudioLogo } from "./components/Icons";
-import { TableEmptyAndLoading } from "./components/TableEmptyAndLoading";
+import { SetupWizardModal } from "./components/SetupWizardModal";
 import { TimelineDock } from "./components/TimelineDock";
+import {
+  VirtualizedScriptList,
+  type VirtualizedScriptListHandle,
+} from "./components/VirtualizedScriptList";
 import type {
   BatchQueueItem,
   EnvStatus,
@@ -77,6 +81,7 @@ import type {
   PreviewResult,
   RetranslateResult,
   Segment,
+  SetupEvent,
   StageEvent,
   StudioSession,
   UpdateInfo,
@@ -135,6 +140,14 @@ export default function App() {
   const [finishedVideo, setFinishedVideo] = useState("");
   const [finishedSubtitles, setFinishedSubtitles] = useState("");
   const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
+  const [showSetupWizard, setShowSetupWizard] = useState(false);
+  const [setupChecking, setSetupChecking] = useState(false);
+  const [setupInstalling, setSetupInstalling] = useState<"python" | "ffmpeg" | null>(
+    null,
+  );
+  const [setupLogs, setSetupLogs] = useState<string[]>([]);
+  const [setupError, setSetupError] = useState("");
+  const setupAutoPromptedRef = useRef(false);
   const [previewingIdx, setPreviewingIdx] = useState<number | null>(null);
   const [previewAllRunning, setPreviewAllRunning] = useState(false);
   const [previewMeta, setPreviewMeta] = useState<Record<number, PreviewMeta>>({});
@@ -237,7 +250,7 @@ export default function App() {
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const mixAudioRef = useRef<HTMLAudioElement | null>(null);
-  const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const scriptListRef = useRef<VirtualizedScriptListHandle | null>(null);
   const batchStopRef = useRef(false);
   const previewAllStopRef = useRef(false);
   const sessionHydratedRef = useRef(false);
@@ -387,12 +400,25 @@ export default function App() {
 
   useEffect(() => {
     void invoke<EnvStatus>("check_environment")
-      .then((status) => setEnvStatus(status))
+      .then((status) => {
+        setEnvStatus(status);
+        if (
+          !setupAutoPromptedRef.current &&
+          (!status.pipelineOk || !status.pythonOk || !status.ffmpegOk)
+        ) {
+          setupAutoPromptedRef.current = true;
+          setShowSetupWizard(true);
+        }
+      })
       .catch(() => {});
 
     void invoke<UpdateInfo>("check_for_updates")
       .then((info) => setUpdateInfo(info))
       .catch(() => {});
+
+    const unlistenSetup = listen<SetupEvent>("setup-progress", (event) => {
+      setSetupLogs((prev) => [...prev.slice(-150), event.payload.message]);
+    });
 
     try {
       const rawSession = localStorage.getItem("khmer-dub-active-session");
@@ -422,6 +448,7 @@ export default function App() {
     return () => {
       void unlistenStage.then((fn) => fn());
       void unlistenLog.then((fn) => fn());
+      void unlistenSetup.then((fn) => fn());
     };
   }, []);
 
@@ -1323,6 +1350,79 @@ export default function App() {
     }
   }
 
+  const rowActionsRef = useRef({
+    updateSegment,
+    seekVideo,
+    handlePreviewSegment,
+    handleRetranslate,
+    addSegmentAfter,
+    removeSegment,
+    handlePickVideo,
+    runPipeline,
+    handleLoadTranslatedJson,
+  });
+  rowActionsRef.current = {
+    updateSegment,
+    seekVideo,
+    handlePreviewSegment,
+    handleRetranslate,
+    addSegmentAfter,
+    removeSegment,
+    handlePickVideo,
+    runPipeline,
+    handleLoadTranslatedJson,
+  };
+
+  const handleSelectRow = useCallback((idx: number) => {
+    setActiveIndex(idx);
+  }, []);
+  const handlePickVideoStable = useCallback(() => {
+    void rowActionsRef.current.handlePickVideo();
+  }, []);
+  const handleTranscribeStable = useCallback(() => {
+    void rowActionsRef.current.runPipeline("prepare");
+  }, []);
+  const handleLoadJsonStable = useCallback(() => {
+    void rowActionsRef.current.handleLoadTranslatedJson();
+  }, []);
+  const handleOpenLogsStable = useCallback(() => {
+    setShowLogsDrawer(true);
+  }, []);
+  const handleResetFiltersStable = useCallback(() => {
+    setSearchQuery("");
+    setWarningsOnly(false);
+  }, []);
+  const handleRowUpdateSegment = useCallback(
+    (idx: number, patch: Partial<Segment>, recordHistory = true) => {
+      rowActionsRef.current.updateSegment(idx, patch, recordHistory);
+    },
+    [],
+  );
+  const handleRowSeek = useCallback((time: number) => {
+    rowActionsRef.current.seekVideo(time);
+  }, []);
+  const handleRowSpeakerVoiceChange = useCallback(
+    (speaker: string, voice: string) => {
+      setSpeakerVoices((prev) => ({
+        ...prev,
+        [speaker]: voice,
+      }));
+    },
+    [],
+  );
+  const handleRowPreviewSegment = useCallback((idx: number) => {
+    void rowActionsRef.current.handlePreviewSegment(idx);
+  }, []);
+  const handleRowRetranslateSegment = useCallback((idx: number) => {
+    void rowActionsRef.current.handleRetranslate([idx]);
+  }, []);
+  const handleRowAddAfter = useCallback((idx: number) => {
+    rowActionsRef.current.addSegmentAfter(idx);
+  }, []);
+  const handleRowRemoveSegment = useCallback((idx: number) => {
+    rowActionsRef.current.removeSegment(idx);
+  }, []);
+
   function togglePlayPause() {
     const vid = videoRef.current;
     if (!vid) return;
@@ -1337,7 +1437,7 @@ export default function App() {
 
   function selectAndScrollRow(idx: number) {
     setActiveIndex(idx);
-    rowRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    scriptListRef.current?.scrollToSegment(idx);
   }
 
   function handleJumpNextWarning() {
@@ -1933,8 +2033,8 @@ export default function App() {
               </span>
             }
             action={
-              <Button size="small" onClick={() => setShowSettingsModal(true)}>
-                Details
+              <Button size="small" onClick={() => setShowSetupWizard(true)}>
+                Setup Wizard
               </Button>
             }
           />
@@ -2538,370 +2638,41 @@ export default function App() {
                 <div>AUDIO</div>
               </div>
 
-              <div className="table-body">
-                {segments.length === 0 ? (
-                  <TableEmptyAndLoading
-                    running={running}
-                    videoPath={videoPath}
-                    currentStep={currentStep}
-                    statusLabel={statusLabel}
-                    latestLog={logs[logs.length - 1] ?? ""}
-                    onPickVideo={() => void handlePickVideo()}
-                    onTranscribe={() => void runPipeline("prepare")}
-                    onLoadJson={() => void handleLoadTranslatedJson()}
-                    onOpenLogs={() => setShowLogsDrawer(true)}
-                  />
-                ) : filteredRows.length === 0 ? (
-                  <div className="table-empty-card">
-                    <Typography.Text strong>
-                      No lines match your current filter.
-                    </Typography.Text>
-                  </div>
-                ) : (
-                  filteredRows.map(({ seg, idx }) => {
-                    const palette = getSpeakerPalette(seg.speaker, speakers);
-                    const preview = previewMeta[idx];
-                    const warning = getSegmentWarning(seg, preview, segments[idx + 1]);
-                    const isActive = activeIndex === idx;
-                    const isPlayingAtPlayhead =
-                      currentTime >= seg.start && currentTime <= seg.end;
-                    const slotDur = Math.max(0, seg.end - seg.start);
-
-                    return (
-                      <div
-                        key={idx}
-                        ref={(el) => {
-                          rowRefs.current[idx] = el;
-                        }}
-                        className={`table-row ${isActive ? "row-selected" : ""} ${isPlayingAtPlayhead ? "row-playing" : ""}`}
-                        onClick={() => setActiveIndex(idx)}
-                      >
-                        <div className="col-idx">
-                          <Badge
-                            status={
-                              warning
-                                ? "warning"
-                                : preview
-                                  ? "success"
-                                  : "default"
-                            }
-                            title={
-                              warning ??
-                              (preview
-                                ? `Previewed (${preview.duration.toFixed(2)}s)`
-                                : "Ready")
-                            }
-                          />
-                          <span>{idx + 1}</span>
-                        </div>
-
-                        <div className="col-time">
-                          <div className="time-inputs">
-                            <InputNumber
-                              size="small"
-                              min={0}
-                              step={0.1}
-                              precision={1}
-                              controls={false}
-                              value={seg.start}
-                              onChange={(val) =>
-                                updateSegment(idx, {
-                                  start: typeof val === "number" ? val : 0,
-                                })
-                              }
-                              disabled={running}
-                              style={{ width: "100%" }}
-                            />
-                            <InputNumber
-                              size="small"
-                              min={0}
-                              step={0.1}
-                              precision={1}
-                              controls={false}
-                              value={seg.end}
-                              onChange={(val) =>
-                                updateSegment(idx, {
-                                  end: typeof val === "number" ? val : 0,
-                                })
-                              }
-                              disabled={running}
-                              style={{ width: "100%" }}
-                            />
-                          </div>
-                          <div className="time-meta">
-                            <span>{slotDur.toFixed(1)}s</span>
-                            <Tooltip title="Seek video to this line">
-                              <Button
-                                size="small"
-                                type="text"
-                                icon={<AimOutlined />}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  seekVideo(seg.start);
-                                }}
-                                style={{ height: 20, width: 20, padding: 0 }}
-                              />
-                            </Tooltip>
-                          </div>
-                        </div>
-
-                        <div className="col-speaker">
-                          <Select
-                            size="small"
-                            value={seg.speaker || "SPEAKER_00"}
-                            onChange={(val) =>
-                              updateSegment(idx, { speaker: val })
-                            }
-                            disabled={running}
-                            style={{ width: "100%" }}
-                            options={speakers.map((spk) => ({
-                              value: spk,
-                              label: (
-                                <Space size={5}>
-                                  <span
-                                    className="speaker-dot"
-                                    style={{ background: palette.dot }}
-                                  />
-                                  <span>{spk}</span>
-                                </Space>
-                              ),
-                            }))}
-                          />
-                        </div>
-
-                        <div className="col-text">
-                          {seg.source_text && (
-                            <Typography.Text
-                              type="secondary"
-                              ellipsis={{ tooltip: seg.source_text }}
-                              style={{ fontSize: 12 }}
-                            >
-                              {seg.source_text}
-                            </Typography.Text>
-                          )}
-                          <Input.TextArea
-                            autoSize={{ minRows: 2, maxRows: 4 }}
-                            className="row-km-input"
-                            value={seg.km_text}
-                            onChange={(e) =>
-                              updateSegment(idx, { km_text: e.target.value })
-                            }
-                            placeholder="Enter Khmer dub text..."
-                            disabled={running}
-                          />
-                          {(warning || preview) && (
-                            <Space size={4} wrap>
-                              {warning && (
-                                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
-                                  {warning}
-                                </Tag>
-                              )}
-                              {preview && (
-                                <Tag color="success" style={{ marginInlineEnd: 0 }}>
-                                  TTS {preview.duration.toFixed(2)}s
-                                  {preview.tempo > 1
-                                    ? ` (${preview.tempo.toFixed(2)}x)`
-                                    : ""}
-                                </Tag>
-                              )}
-                            </Space>
-                          )}
-                        </div>
-
-                        <div className="col-voice">
-                          <Space direction="vertical" size={4} style={{ width: "100%" }}>
-                            {ttsBackend === "edge" ? (
-                              <Select
-                                size="small"
-                                value={
-                                  speakerVoices[seg.speaker || "SPEAKER_00"] ||
-                                  ttsVoice
-                                }
-                                onChange={(val) => {
-                                  const spk = seg.speaker || "SPEAKER_00";
-                                  setSpeakerVoices((prev) => ({
-                                    ...prev,
-                                    [spk]: val,
-                                  }));
-                                }}
-                                disabled={running}
-                                style={{ width: "100%" }}
-                                options={EDGE_VOICES.map((v) => ({
-                                  value: v.id,
-                                  label: v.label,
-                                }))}
-                              />
-                            ) : (
-                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                                {ttsBackend === "gtts" ? "gTTS Khmer" : "MMS Offline"}
-                              </Typography.Text>
-                            )}
-
-                            <Popover
-                              trigger="click"
-                              placement="left"
-                              title="Line Speech Tuning"
-                              content={
-                                <div
-                                  style={{ width: 210 }}
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  <div style={{ marginBottom: 10 }}>
-                                    <div
-                                      style={{
-                                        display: "flex",
-                                        justifyContent: "space-between",
-                                        fontSize: 12,
-                                      }}
-                                    >
-                                      <span>Speed delta</span>
-                                      <span>
-                                        {(seg.rate ?? 0) >= 0 ? "+" : ""}
-                                        {Math.round(seg.rate ?? 0)}%
-                                      </span>
-                                    </div>
-                                    <Slider
-                                      min={-30}
-                                      max={40}
-                                      step={5}
-                                      value={Math.round(seg.rate ?? 0)}
-                                      onChange={(val) =>
-                                        updateSegment(idx, { rate: val }, false)
-                                      }
-                                    />
-                                  </div>
-                                  {ttsBackend === "edge" && (
-                                    <div style={{ marginBottom: 10 }}>
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          justifyContent: "space-between",
-                                          fontSize: 12,
-                                        }}
-                                      >
-                                        <span>Pitch delta</span>
-                                        <span>
-                                          {(seg.pitch ?? 0) >= 0 ? "+" : ""}
-                                          {Math.round(seg.pitch ?? 0)}Hz
-                                        </span>
-                                      </div>
-                                      <Slider
-                                        min={-20}
-                                        max={20}
-                                        step={2}
-                                        value={Math.round(seg.pitch ?? 0)}
-                                        onChange={(val) =>
-                                          updateSegment(idx, { pitch: val }, false)
-                                        }
-                                      />
-                                    </div>
-                                  )}
-                                  <Button
-                                    size="small"
-                                    block
-                                    disabled={
-                                      Math.round(seg.rate ?? 0) === 0 &&
-                                      Math.round(seg.pitch ?? 0) === 0
-                                    }
-                                    onClick={() =>
-                                      updateSegment(idx, { rate: 0, pitch: 0 })
-                                    }
-                                  >
-                                    Reset to 0
-                                  </Button>
-                                </div>
-                              }
-                            >
-                              <Button
-                                size="small"
-                                block
-                                icon={<SlidersOutlined />}
-                                type={
-                                  Math.round(seg.rate ?? 0) !== 0 ||
-                                  Math.round(seg.pitch ?? 0) !== 0
-                                    ? "primary"
-                                    : "default"
-                                }
-                                ghost={
-                                  Math.round(seg.rate ?? 0) !== 0 ||
-                                  Math.round(seg.pitch ?? 0) !== 0
-                                }
-                                disabled={running}
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ fontSize: 11 }}
-                              >
-                                {Math.round(seg.rate ?? 0) === 0 &&
-                                Math.round(seg.pitch ?? 0) === 0
-                                  ? "Rate / Pitch"
-                                  : `${(seg.rate ?? 0) >= 0 ? "+" : ""}${Math.round(seg.rate ?? 0)}% / ${(seg.pitch ?? 0) >= 0 ? "+" : ""}${Math.round(seg.pitch ?? 0)}Hz`}
-                              </Button>
-                            </Popover>
-                          </Space>
-                        </div>
-
-                        <div className="col-audio">
-                          <Space size={4}>
-                            <Tooltip title="Preview Khmer TTS">
-                              <Button
-                                size="small"
-                                type="primary"
-                                ghost
-                                icon={<CaretRightOutlined />}
-                                loading={previewingIdx === idx}
-                                disabled={running || retranslating || !seg.km_text.trim()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handlePreviewSegment(idx);
-                                }}
-                              />
-                            </Tooltip>
-                            <Tooltip title={`Re-translate line (${translateBackend})`}>
-                              <Button
-                                size="small"
-                                icon={<TranslationOutlined />}
-                                loading={retranslating && retranslatingIdx === idx}
-                                disabled={
-                                  running ||
-                                  retranslating ||
-                                  !translatedJsonPath ||
-                                  !seg.source_text.trim()
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleRetranslate([idx]);
-                                }}
-                              />
-                            </Tooltip>
-                            <Tooltip title="Insert line below">
-                              <Button
-                                size="small"
-                                icon={<PlusOutlined />}
-                                disabled={running || retranslating}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  addSegmentAfter(idx);
-                                }}
-                              />
-                            </Tooltip>
-                            <Tooltip title="Delete line">
-                              <Button
-                                size="small"
-                                danger
-                                icon={<DeleteOutlined />}
-                                disabled={running || retranslating || segments.length <= 1}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  removeSegment(idx);
-                                }}
-                              />
-                            </Tooltip>
-                          </Space>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+              <VirtualizedScriptList
+                ref={scriptListRef}
+                segments={segments}
+                filteredRows={filteredRows}
+                speakers={speakers}
+                speakerVoices={speakerVoices}
+                ttsVoice={ttsVoice}
+                previewMeta={previewMeta}
+                activeIndex={activeIndex}
+                currentTime={currentTime}
+                running={running}
+                retranslating={retranslating}
+                previewingIdx={previewingIdx}
+                retranslatingIdx={retranslatingIdx}
+                ttsBackend={ttsBackend}
+                translateBackend={translateBackend}
+                translatedJsonPath={translatedJsonPath}
+                videoPath={videoPath}
+                currentStep={currentStep}
+                statusLabel={statusLabel}
+                latestLog={logs[logs.length - 1] ?? ""}
+                onPickVideo={handlePickVideoStable}
+                onTranscribe={handleTranscribeStable}
+                onLoadJson={handleLoadJsonStable}
+                onOpenLogs={handleOpenLogsStable}
+                onResetFilters={handleResetFiltersStable}
+                onSelect={handleSelectRow}
+                onUpdateSegment={handleRowUpdateSegment}
+                onSeek={handleRowSeek}
+                onSpeakerVoiceChange={handleRowSpeakerVoiceChange}
+                onPreviewSegment={handleRowPreviewSegment}
+                onRetranslateSegment={handleRowRetranslateSegment}
+                onAddAfter={handleRowAddAfter}
+                onRemoveSegment={handleRowRemoveSegment}
+              />
             </div>
                   </main>
                 </Splitter.Panel>
@@ -3110,6 +2881,16 @@ export default function App() {
               </Descriptions>
             )}
 
+            <Button
+              size="small"
+              onClick={() => {
+                setShowSettingsModal(false);
+                setShowSetupWizard(true);
+              }}
+            >
+              Open Runtime & Dependency Setup Wizard
+            </Button>
+
             <div
               style={{
                 borderTop: "1px solid var(--border)",
@@ -3300,6 +3081,46 @@ export default function App() {
           onChange={setGlossaryEntries}
           hasSegments={segments.length > 0}
           onApplyToCurrent={applyGlossaryToCurrentSegments}
+        />
+
+        {/* FIRST-RUN / REPAIR DEPENDENCY SETUP WIZARD */}
+        <SetupWizardModal
+          open={showSetupWizard}
+          envStatus={envStatus}
+          checking={setupChecking}
+          installing={setupInstalling}
+          setupLogs={setupLogs}
+          setupError={setupError}
+          onClose={() => setShowSetupWizard(false)}
+          onRecheck={() => {
+            setSetupChecking(true);
+            setSetupError("");
+            void invoke<EnvStatus>("check_environment")
+              .then((status) => setEnvStatus(status))
+              .catch((err) => setSetupError(String(err)))
+              .finally(() => setSetupChecking(false));
+          }}
+          onInstallPython={() => {
+            setSetupInstalling("python");
+            setSetupError("");
+            setSetupLogs((prev) => [
+              ...prev,
+              "Starting Python environment & package installation...",
+            ]);
+            void invoke<EnvStatus>("install_python_dependencies")
+              .then((status) => setEnvStatus(status))
+              .catch((err) => setSetupError(String(err)))
+              .finally(() => setSetupInstalling(null));
+          }}
+          onInstallFfmpeg={() => {
+            setSetupInstalling("ffmpeg");
+            setSetupError("");
+            setSetupLogs((prev) => [...prev, "Starting FFmpeg installation via winget..."]);
+            void invoke<EnvStatus>("install_ffmpeg_winget")
+              .then((status) => setEnvStatus(status))
+              .catch((err) => setSetupError(String(err)))
+              .finally(() => setSetupInstalling(null));
+          }}
         />
       </div>
     </ConfigProvider>

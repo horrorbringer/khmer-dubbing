@@ -24,10 +24,22 @@ export interface PipelineResult {
 
 export interface EnvStatus {
   pythonOk: boolean;
+  pythonFound: boolean;
   pythonPath: string;
+  runtimeMode: "bundled" | "venv" | "appdata" | "system";
   ffmpegOk: boolean;
+  ffprobeOk: boolean;
   pipelineOk: boolean;
   projectRoot: string;
+  missingPackages: string[];
+  setupHint: string;
+}
+
+export interface SetupEvent {
+  step: string;
+  message: string;
+  done?: boolean;
+  ok?: boolean;
 }
 
 export interface PreviewResult {

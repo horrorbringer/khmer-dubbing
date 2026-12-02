@@ -146,10 +146,24 @@ struct StagePayload {
 #[serde(rename_all = "camelCase")]
 pub struct EnvStatus {
     pub python_ok: bool,
+    pub python_found: bool,
     pub python_path: String,
+    pub runtime_mode: String,
     pub ffmpeg_ok: bool,
+    pub ffprobe_ok: bool,
     pub pipeline_ok: bool,
     pub project_root: String,
+    pub missing_packages: Vec<String>,
+    pub setup_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupEvent {
+    pub step: String,
+    pub message: String,
+    pub done: bool,
+    pub ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,6 +214,22 @@ fn find_project_root(app: Option<&AppHandle>) -> Result<PathBuf, String> {
     Err("Could not locate project root containing pipeline/run_all.py".to_string())
 }
 
+fn user_runtime_dir(app: Option<&AppHandle>) -> Option<PathBuf> {
+    app.and_then(|handle| handle.path().app_local_data_dir().ok())
+        .map(|dir| dir.join("runtime"))
+}
+
+fn venv_python_path(venv_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        venv_dir.join("Scripts").join("python.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        venv_dir.join("bin").join("python")
+    }
+}
+
 fn find_python_executable(project_root: &Path, app: Option<&AppHandle>) -> String {
     if let Ok(override_py) = std::env::var("KHMER_DUBBING_PYTHON") {
         if !override_py.trim().is_empty() {
@@ -229,7 +259,41 @@ fn find_python_executable(project_root: &Path, app: Option<&AppHandle>) -> Strin
     if unix_venv.is_file() {
         return unix_venv.to_string_lossy().into_owned();
     }
+
+    if let Some(rt_dir) = user_runtime_dir(app) {
+        let appdata_py = venv_python_path(&rt_dir.join(".venv"));
+        if appdata_py.is_file() {
+            return appdata_py.to_string_lossy().into_owned();
+        }
+    }
+
     "python".to_string()
+}
+
+fn detect_runtime_mode(project_root: &Path, app: Option<&AppHandle>, python_path: &str) -> String {
+    let py = Path::new(python_path);
+    let root_bundled = project_root.join("runtime").join("python").join("python.exe");
+    if py == root_bundled {
+        return "bundled".to_string();
+    }
+    if let Some(handle) = app {
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            if py == res_dir.join("runtime").join("python").join("python.exe") {
+                return "bundled".to_string();
+            }
+        }
+    }
+    if let Some(rt_dir) = user_runtime_dir(app) {
+        if py == venv_python_path(&rt_dir.join(".venv")) {
+            return "appdata".to_string();
+        }
+    }
+    if py == project_root.join(".venv").join("Scripts").join("python.exe")
+        || py == project_root.join(".venv").join("bin").join("python")
+    {
+        return "venv".to_string();
+    }
+    "system".to_string()
 }
 
 fn find_ffmpeg_dir(project_root: &Path, app: Option<&AppHandle>) -> Option<PathBuf> {
@@ -243,6 +307,22 @@ fn find_ffmpeg_dir(project_root: &Path, app: Option<&AppHandle>) -> Option<PathB
             if res_bin.join("ffmpeg.exe").is_file() {
                 return Some(res_bin);
             }
+        }
+    }
+    if let Some(rt_dir) = user_runtime_dir(app) {
+        let appdata_bin = rt_dir.join("ffmpeg").join("bin");
+        if appdata_bin.join("ffmpeg.exe").is_file() {
+            return Some(appdata_bin);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let winget_links = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links");
+        if winget_links.join("ffmpeg.exe").is_file() {
+            return Some(winget_links);
         }
     }
     None
@@ -479,16 +559,31 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
     })
 }
 
-#[tauri::command]
-fn check_environment(app: AppHandle) -> EnvStatus {
-    let root = find_project_root(Some(&app));
-    let (pipeline_ok, project_root_str, python_path, ffmpeg_dir) = match root {
+const ENV_PACKAGE_CHECK_CODE: &str = "import importlib.util, json; pkgs=['faster_whisper','ctranslate2','deep_translator','edge_tts','gtts','httpx','torch','transformers','sentencepiece','audioread','audio_separator']; print(json.dumps([p for p in pkgs if importlib.util.find_spec(p) is None]))";
+const CORE_REQUIRED_PACKAGES: [&str; 5] = [
+    "faster_whisper",
+    "deep_translator",
+    "edge_tts",
+    "gtts",
+    "httpx",
+];
+
+fn inspect_environment(app: Option<&AppHandle>) -> EnvStatus {
+    let root = find_project_root(app);
+    let (pipeline_ok, project_root_str, python_path, runtime_mode, ffmpeg_dir) = match &root {
         Ok(dir) => {
-            let py = find_python_executable(&dir, Some(&app));
-            let ff = find_ffmpeg_dir(&dir, Some(&app));
-            (true, dir.to_string_lossy().into_owned(), py, ff)
+            let py = find_python_executable(dir, app);
+            let mode = detect_runtime_mode(dir, app, &py);
+            let ff = find_ffmpeg_dir(dir, app);
+            (true, dir.to_string_lossy().into_owned(), py, mode, ff)
         }
-        Err(_) => (false, String::new(), "python".to_string(), None),
+        Err(_) => (
+            false,
+            String::new(),
+            "python".to_string(),
+            "system".to_string(),
+            None,
+        ),
     };
 
     let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
@@ -496,11 +591,30 @@ fn check_environment(app: AppHandle) -> EnvStatus {
     let mut py_cmd = Command::new(&python_path);
     py_cmd
         .arg("-c")
-        .arg("import faster_whisper, edge_tts")
+        .arg(ENV_PACKAGE_CHECK_CODE)
         .env("PATH", &augmented_path);
     #[cfg(target_os = "windows")]
     py_cmd.creation_flags(CREATE_NO_WINDOW);
-    let python_ok = py_cmd.output().map(|o| o.status.success()).unwrap_or(false);
+
+    let (python_found, missing_packages) = match py_cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parsed = serde_json::from_str::<Vec<String>>(stdout.trim()).unwrap_or_default();
+            (true, parsed)
+        }
+        _ => (
+            false,
+            CORE_REQUIRED_PACKAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        ),
+    };
+
+    let python_ok = python_found
+        && !missing_packages
+            .iter()
+            .any(|pkg| CORE_REQUIRED_PACKAGES.contains(&pkg.as_str()));
 
     let mut ff_cmd = Command::new("ffmpeg");
     ff_cmd.arg("-version").env("PATH", &augmented_path);
@@ -508,12 +622,366 @@ fn check_environment(app: AppHandle) -> EnvStatus {
     ff_cmd.creation_flags(CREATE_NO_WINDOW);
     let ffmpeg_ok = ff_cmd.output().map(|o| o.status.success()).unwrap_or(false);
 
+    let mut fp_cmd = Command::new("ffprobe");
+    fp_cmd.arg("-version").env("PATH", &augmented_path);
+    #[cfg(target_os = "windows")]
+    fp_cmd.creation_flags(CREATE_NO_WINDOW);
+    let ffprobe_ok = fp_cmd.output().map(|o| o.status.success()).unwrap_or(false);
+
+    let setup_hint = if !pipeline_ok {
+        "Pipeline scripts folder was not found next to the app.".to_string()
+    } else if !python_found {
+        "No Python runtime found. Install Python 3.11+ or click Install / Repair Python Packages."
+            .to_string()
+    } else if !python_ok {
+        format!(
+            "Missing required Python packages: {}.",
+            missing_packages.join(", ")
+        )
+    } else if !ffmpeg_ok {
+        "FFmpeg binary was not found on PATH or runtime/ffmpeg.".to_string()
+    } else if !missing_packages.is_empty() {
+        format!(
+            "Core pipeline ready. Optional packages not installed: {}.",
+            missing_packages.join(", ")
+        )
+    } else {
+        "All core and optional runtime dependencies are ready.".to_string()
+    };
+
     EnvStatus {
         python_ok,
+        python_found,
         python_path,
+        runtime_mode,
         ffmpeg_ok,
+        ffprobe_ok,
         pipeline_ok,
         project_root: project_root_str,
+        missing_packages,
+        setup_hint,
+    }
+}
+
+fn emit_setup_progress(app: &AppHandle, step: &str, message: impl Into<String>, done: bool, ok: bool) {
+    let msg = message.into();
+    let _ = app.emit("pipeline-log", &msg);
+    let _ = app.emit(
+        "setup-progress",
+        SetupEvent {
+            step: step.to_string(),
+            message: msg,
+            done,
+            ok,
+        },
+    );
+}
+
+fn run_logged_command(
+    app: &AppHandle,
+    step: &str,
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    augmented_path: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    if let Some(path_env) = augmented_path {
+        cmd.env("PATH", path_env);
+    }
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start '{program}': {e}"))?;
+
+    let stderr = child.stderr.take();
+    let err_handle = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        if let Some(err_stream) = stderr {
+            for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                lines.push(line);
+            }
+        }
+        lines
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                emit_setup_progress(app, step, trimmed, false, true);
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting on '{program}': {e}"))?;
+    let err_lines = err_handle.join().unwrap_or_default();
+    for line in &err_lines {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            emit_setup_progress(app, step, trimmed, false, status.success());
+        }
+    }
+
+    if !status.success() {
+        let tail = err_lines
+            .into_iter()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(if tail.is_empty() {
+            format!("'{program}' exited with status {status}")
+        } else {
+            tail
+        });
+    }
+    Ok(())
+}
+
+fn find_system_python_cmd() -> Option<(String, Vec<&'static str>)> {
+    for (prog, prefix) in [("python", vec![]), ("py", vec!["-3"])] {
+        let mut cmd = Command::new(prog);
+        cmd.args(&prefix).arg("--version");
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+            return Some((prog.to_string(), prefix));
+        }
+    }
+    None
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".khmer_dub_write_probe");
+    if std::fs::write(&probe, b"ok").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        return true;
+    }
+    false
+}
+
+#[tauri::command]
+async fn check_environment(app: AppHandle) -> EnvStatus {
+    tauri::async_runtime::spawn_blocking(move || inspect_environment(Some(&app)))
+        .await
+        .unwrap_or_else(|_| EnvStatus {
+            python_ok: false,
+            python_found: false,
+            python_path: "python".to_string(),
+            runtime_mode: "system".to_string(),
+            ffmpeg_ok: false,
+            ffprobe_ok: false,
+            pipeline_ok: false,
+            project_root: String::new(),
+            missing_packages: vec![],
+            setup_hint: "Environment probe panicked.".to_string(),
+        })
+}
+
+#[tauri::command]
+async fn install_python_dependencies(app: AppHandle) -> Result<EnvStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let project_root = find_project_root(Some(&app))?;
+        let req_file = [
+            project_root.join("requirements.txt"),
+            app.path()
+                .resource_dir()
+                .map(|d| d.join("requirements.txt"))
+                .unwrap_or_default(),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "Could not locate requirements.txt to install packages.".to_string())?;
+
+        let current_env = inspect_environment(Some(&app));
+        let target_venv_py = if current_env.runtime_mode == "bundled"
+            && Path::new(&current_env.python_path).is_file()
+        {
+            PathBuf::from(&current_env.python_path)
+        } else if project_root.join(".venv").is_dir() || dir_is_writable(&project_root) {
+            let venv_dir = project_root.join(".venv");
+            let py = venv_python_path(&venv_dir);
+            if !py.is_file() {
+                let (sys_py, prefix) = find_system_python_cmd().ok_or_else(|| {
+                    "Python 3.11+ was not found on PATH. Install Python from python.org first."
+                        .to_string()
+                })?;
+                emit_setup_progress(
+                    &app,
+                    "venv",
+                    format!("Creating Python virtual environment at {}...", venv_dir.display()),
+                    false,
+                    true,
+                );
+                let mut args: Vec<&str> = prefix;
+                args.push("-m");
+                args.push("venv");
+                let venv_str = venv_dir.to_string_lossy().into_owned();
+                args.push(&venv_str);
+                run_logged_command(&app, "venv", &sys_py, &args, Some(&project_root), None)?;
+            }
+            py
+        } else {
+            let rt_dir = user_runtime_dir(Some(&app))
+                .ok_or_else(|| "Unable to resolve local AppData directory.".to_string())?;
+            let _ = std::fs::create_dir_all(&rt_dir);
+            let venv_dir = rt_dir.join(".venv");
+            let py = venv_python_path(&venv_dir);
+            if !py.is_file() {
+                let (sys_py, prefix) = find_system_python_cmd().ok_or_else(|| {
+                    "Python 3.11+ was not found on PATH. Install Python from python.org first."
+                        .to_string()
+                })?;
+                emit_setup_progress(
+                    &app,
+                    "venv",
+                    format!("Creating user Python environment at {}...", venv_dir.display()),
+                    false,
+                    true,
+                );
+                let mut args: Vec<&str> = prefix;
+                args.push("-m");
+                args.push("venv");
+                let venv_str = venv_dir.to_string_lossy().into_owned();
+                args.push(&venv_str);
+                run_logged_command(&app, "venv", &sys_py, &args, Some(&rt_dir), None)?;
+            }
+            py
+        };
+
+        let py_str = target_venv_py.to_string_lossy().into_owned();
+        emit_setup_progress(&app, "pip", "Upgrading pip...", false, true);
+        run_logged_command(
+            &app,
+            "pip",
+            &py_str,
+            &["-m", "pip", "install", "--upgrade", "pip"],
+            Some(&project_root),
+            None,
+        )?;
+
+        if current_env
+            .missing_packages
+            .iter()
+            .any(|p| p == "torch")
+        {
+            emit_setup_progress(
+                &app,
+                "torch",
+                "Installing PyTorch CPU wheel (this may take a few minutes)...",
+                false,
+                true,
+            );
+            let _ = run_logged_command(
+                &app,
+                "torch",
+                &py_str,
+                &[
+                    "-m",
+                    "pip",
+                    "install",
+                    "--index-url",
+                    "https://download.pytorch.org/whl/cpu",
+                    "torch",
+                ],
+                Some(&project_root),
+                None,
+            );
+        }
+
+        let req_str = req_file.to_string_lossy().into_owned();
+        emit_setup_progress(
+            &app,
+            "requirements",
+            format!("Installing packages from {}...", req_file.display()),
+            false,
+            true,
+        );
+        run_logged_command(
+            &app,
+            "requirements",
+            &py_str,
+            &["-m", "pip", "install", "-r", &req_str],
+            Some(&project_root),
+            None,
+        )?;
+
+        let updated = inspect_environment(Some(&app));
+        emit_setup_progress(
+            &app,
+            "complete",
+            "Python dependency check finished.",
+            true,
+            updated.python_ok,
+        );
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("Dependency installer panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn install_ffmpeg_winget(app: AppHandle) -> Result<EnvStatus, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Err("Automatic FFmpeg install via winget is only supported on Windows.".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            emit_setup_progress(
+                &app,
+                "ffmpeg",
+                "Installing FFmpeg via winget (Gyan.FFmpeg)...",
+                false,
+                true,
+            );
+            run_logged_command(
+                &app,
+                "ffmpeg",
+                "winget",
+                &[
+                    "install",
+                    "--id",
+                    "Gyan.FFmpeg",
+                    "-e",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
+                ],
+                None,
+                None,
+            )?;
+            let updated = inspect_environment(Some(&app));
+            emit_setup_progress(
+                &app,
+                "complete",
+                if updated.ffmpeg_ok {
+                    "FFmpeg installed and ready."
+                } else {
+                    "FFmpeg installed; click Re-check or restart app if PATH hasn't refreshed."
+                },
+                true,
+                updated.ffmpeg_ok,
+            );
+            Ok(updated)
+        })
+        .await
+        .map_err(|e| format!("FFmpeg installer panicked: {e}"))?
     }
 }
 
@@ -1355,6 +1823,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             check_environment,
+            install_python_dependencies,
+            install_ffmpeg_winget,
             run_dubbing_pipeline,
             save_translated_segments,
             load_translated_json,

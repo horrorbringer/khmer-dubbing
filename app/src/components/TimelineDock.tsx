@@ -25,7 +25,7 @@ import {
   Tooltip,
   Typography,
 } from "antd";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PreviewMeta, Segment } from "../types";
 import {
   formatRulerTime,
@@ -95,6 +95,202 @@ interface TimelineDockProps {
   theme: "dark" | "light";
 }
 
+interface DraggingClipState {
+  idx: number;
+  start: number;
+  end: number;
+}
+
+const WaveformCanvas = memo(function WaveformCanvas({
+  peaks,
+  theme,
+}: {
+  peaks: number[];
+  theme: "dark" | "light";
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || peaks.length === 0) return;
+
+    const barStep = 4;
+    const width = Math.max(360, peaks.length * barStep);
+    const height = 40;
+    canvas.width = width;
+    canvas.height = height;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+
+    const computedColor = getComputedStyle(canvas).color;
+    ctx.fillStyle =
+      computedColor && computedColor !== "rgba(0, 0, 0, 0)"
+        ? computedColor
+        : theme === "dark"
+          ? "#3b82f6"
+          : "#1677ff";
+
+    for (let i = 0; i < peaks.length; i += 1) {
+      const peak = peaks[i];
+      const h = Math.max(2, peak * 34);
+      const y = (height - h) / 2;
+      const x = i * barStep + 0.5;
+      if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(x, y, 2.5, h, 1);
+        ctx.fill();
+      } else {
+        ctx.fillRect(x, y, 2.5, h);
+      }
+    }
+  }, [peaks, theme]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="video-waveform"
+      aria-hidden="true"
+    />
+  );
+});
+
+const TimelineGridAndRuler = memo(function TimelineGridAndRuler({
+  ticks,
+  pxPerSec,
+}: {
+  ticks: number[];
+  pxPerSec: number;
+}) {
+  return (
+    <>
+      <div className="timeline-grid" aria-hidden="true">
+        {ticks.map((t) => (
+          <div
+            key={t}
+            className="grid-line"
+            style={{ left: `${t * pxPerSec}px` }}
+          />
+        ))}
+      </div>
+
+      <div className="timeline-ruler">
+        {ticks.map((t) => (
+          <div
+            key={t}
+            className="ruler-tick"
+            style={{ left: `${t * pxPerSec}px` }}
+          >
+            <span>{formatRulerTime(t)}</span>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+});
+
+const TimelineClipsTrack = memo(function TimelineClipsTrack({
+  segments,
+  speakers,
+  previewMeta,
+  activeIndex,
+  draggingState,
+  pxPerSec,
+  theme,
+  onStartMoveDrag,
+  onStartTrimDrag,
+  onClipClick,
+}: {
+  segments: Segment[];
+  speakers: string[];
+  previewMeta: Record<number, PreviewMeta>;
+  activeIndex: number | null;
+  draggingState: DraggingClipState | null;
+  pxPerSec: number;
+  theme: "dark" | "light";
+  onStartMoveDrag: (e: React.PointerEvent<HTMLDivElement>, idx: number) => void;
+  onStartTrimDrag: (
+    e: React.PointerEvent<HTMLDivElement>,
+    idx: number,
+    edge: "start" | "end",
+  ) => void;
+  onClipClick: (idx: number, start: number) => void;
+}) {
+  return (
+    <div className="track-lane track-lane-sub">
+      {segments.length === 0 ? (
+        <div className="timeline-empty">
+          Run &ldquo;Transcribe&rdquo; or load JSON to populate timeline clips
+        </div>
+      ) : (
+        segments.map((seg, idx) => {
+          const left = Math.max(0, seg.start * pxPerSec);
+          const width = Math.max((seg.end - seg.start) * pxPerSec, 24);
+          const palette = getSpeakerPalette(seg.speaker, speakers);
+          const preview = previewMeta[idx];
+          const warn = getSegmentWarning(seg, preview, segments[idx + 1]);
+          const isActive = activeIndex === idx;
+          const isDraggingThis = draggingState?.idx === idx;
+          return (
+            <div
+              key={idx}
+              className={`tl-clip ${isActive ? "tl-clip-active" : ""} ${warn ? "tl-clip-warn" : ""} ${isDraggingThis ? "tl-clip-dragging" : ""}`}
+              style={{
+                left: `${left}px`,
+                width: `${width}px`,
+                background: theme === "light" ? palette.lightBg : palette.bg,
+                borderColor: isActive
+                  ? theme === "light"
+                    ? "#1677ff"
+                    : "#f8fafc"
+                  : warn
+                    ? "#faad14"
+                    : palette.border,
+                color: theme === "light" ? palette.lightText : palette.text,
+              }}
+              onPointerDown={(e) => onStartMoveDrag(e, idx)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onClipClick(idx, seg.start);
+              }}
+              title={`#${idx + 1} · ${seg.speaker || "SPEAKER_00"} (${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s)${warn ? ` • ${warn}` : ""}\n${seg.km_text}`}
+            >
+              {isDraggingThis && draggingState && (
+                <div className="tl-drag-badge">
+                  {draggingState.start.toFixed(1)}s → {draggingState.end.toFixed(1)}s (
+                  {(draggingState.end - draggingState.start).toFixed(1)}s)
+                </div>
+              )}
+              <div
+                className="tl-handle tl-handle-left"
+                onPointerDown={(e) => onStartTrimDrag(e, idx, "start")}
+                title="Drag edge to adjust start (hold Alt to unsnap)"
+              >
+                <span className="tl-handle-grip" />
+              </div>
+              {width >= 46 && <span className="tl-clip-num">#{idx + 1}</span>}
+              <span className="tl-clip-text">
+                {seg.km_text.trim() || seg.source_text || `Line ${idx + 1}`}
+              </span>
+              {width >= 88 && preview && preview.tempo > 1.05 && (
+                <span className="tl-clip-speed">{preview.tempo.toFixed(1)}x</span>
+              )}
+              <div
+                className="tl-handle tl-handle-right"
+                onPointerDown={(e) => onStartTrimDrag(e, idx, "end")}
+                title="Drag edge to adjust end (hold Alt to unsnap)"
+              >
+                <span className="tl-handle-grip" />
+              </div>
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+});
+
 export function TimelineDock({
   segments,
   speakers,
@@ -151,16 +347,21 @@ export function TimelineDock({
   theme,
 }: TimelineDockProps) {
   const [pxPerSec, setPxPerSec] = useState(56);
-  const [draggingState, setDraggingState] = useState<{
-    idx: number;
-    start: number;
-    end: number;
-  } | null>(null);
+  const [draggingState, setDraggingState] = useState<DraggingClipState | null>(null);
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const trackScrollRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const suppressClipClickRef = useRef(false);
+  const clipCallbacksRef = useRef({
+    startMoveDrag: (_e: React.PointerEvent<HTMLDivElement>, _idx: number) => {},
+    startTrimDrag: (
+      _e: React.PointerEvent<HTMLDivElement>,
+      _idx: number,
+      _edge: "start" | "end",
+    ) => {},
+    onClipClick: (_idx: number, _start: number) => {},
+  });
 
   const maxSegmentEnd = useMemo(() => {
     let maxEnd = 0;
@@ -412,6 +613,38 @@ export function TimelineDock({
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   }
+
+  clipCallbacksRef.current = {
+    startMoveDrag,
+    startTrimDrag,
+    onClipClick: (idx, start) => {
+      if (suppressClipClickRef.current) return;
+      onSelectSegment(idx);
+      onSeek(start);
+    },
+  };
+
+  const handleClipMoveDrag = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, idx: number) => {
+      clipCallbacksRef.current.startMoveDrag(e, idx);
+    },
+    [],
+  );
+
+  const handleClipTrimDrag = useCallback(
+    (
+      e: React.PointerEvent<HTMLDivElement>,
+      idx: number,
+      edge: "start" | "end",
+    ) => {
+      clipCallbacksRef.current.startTrimDrag(e, idx, edge);
+    },
+    [],
+  );
+
+  const handleClipClick = useCallback((idx: number, start: number) => {
+    clipCallbacksRef.current.onClipClick(idx, start);
+  }, []);
 
   function nudgeActive(delta: number) {
     if (activeIndex === null || running) return;
@@ -846,27 +1079,7 @@ export function TimelineDock({
                 style={{ width: `${trackWidth}px` }}
                 onPointerDown={handleTimelinePointerDown}
               >
-                <div className="timeline-grid" aria-hidden="true">
-                  {ticks.map((t) => (
-                    <div
-                      key={t}
-                      className="grid-line"
-                      style={{ left: `${t * pxPerSec}px` }}
-                    />
-                  ))}
-                </div>
-
-                <div className="timeline-ruler">
-                  {ticks.map((t) => (
-                    <div
-                      key={t}
-                      className="ruler-tick"
-                      style={{ left: `${t * pxPerSec}px` }}
-                    >
-                      <span>{formatRulerTime(t)}</span>
-                    </div>
-                  ))}
-                </div>
+                <TimelineGridAndRuler ticks={ticks} pxPerSec={pxPerSec} />
 
                 <div className="track-lane track-lane-video">
                   {(hasVideo || maxSegmentEnd > 0) && (
@@ -884,28 +1097,7 @@ export function TimelineDock({
                       />
                       <div className="video-centerline" />
                       {waveformPeaks.length > 0 && (
-                        <svg
-                          className="video-waveform"
-                          viewBox={`0 0 ${waveformPeaks.length * 4} 40`}
-                          preserveAspectRatio="none"
-                          aria-hidden="true"
-                        >
-                          {waveformPeaks.map((peak, i) => {
-                            const h = Math.max(2, peak * 34);
-                            const y = (40 - h) / 2;
-                            return (
-                              <rect
-                                key={i}
-                                x={i * 4 + 0.5}
-                                y={y}
-                                width={2.5}
-                                height={h}
-                                rx={1}
-                                fill="currentColor"
-                              />
-                            );
-                          })}
-                        </svg>
+                        <WaveformCanvas peaks={waveformPeaks} theme={theme} />
                       )}
                       <span className="video-strip-label">
                         Source Audio{" "}
@@ -919,92 +1111,18 @@ export function TimelineDock({
                   )}
                 </div>
 
-                <div className="track-lane track-lane-sub">
-                  {segments.length === 0 ? (
-                    <div className="timeline-empty">
-                      Run &ldquo;Transcribe&rdquo; or load JSON to populate timeline clips
-                    </div>
-                  ) : (
-                    segments.map((seg, idx) => {
-                      const left = Math.max(0, seg.start * pxPerSec);
-                      const width = Math.max((seg.end - seg.start) * pxPerSec, 24);
-                      const palette = getSpeakerPalette(seg.speaker, speakers);
-                      const preview = previewMeta[idx];
-                      const warn = getSegmentWarning(
-                        seg,
-                        preview,
-                        segments[idx + 1],
-                      );
-                      const isActive = activeIndex === idx;
-                      const isDraggingThis = draggingState?.idx === idx;
-                      return (
-                        <div
-                          key={idx}
-                          className={`tl-clip ${isActive ? "tl-clip-active" : ""} ${warn ? "tl-clip-warn" : ""} ${isDraggingThis ? "tl-clip-dragging" : ""}`}
-                          style={{
-                            left: `${left}px`,
-                            width: `${width}px`,
-                            background:
-                              theme === "light" ? palette.lightBg : palette.bg,
-                            borderColor: isActive
-                              ? theme === "light"
-                                ? "#1677ff"
-                                : "#f8fafc"
-                              : warn
-                                ? "#faad14"
-                                : palette.border,
-                            color:
-                              theme === "light"
-                                ? palette.lightText
-                                : palette.text,
-                          }}
-                          onPointerDown={(e) => startMoveDrag(e, idx)}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (suppressClipClickRef.current) return;
-                            onSelectSegment(idx);
-                            onSeek(seg.start);
-                          }}
-                          title={`#${idx + 1} · ${seg.speaker || "SPEAKER_00"} (${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s)${warn ? ` • ${warn}` : ""}\n${seg.km_text}`}
-                        >
-                          {isDraggingThis && draggingState && (
-                            <div className="tl-drag-badge">
-                              {draggingState.start.toFixed(1)}s → {draggingState.end.toFixed(1)}s (
-                              {(draggingState.end - draggingState.start).toFixed(1)}s)
-                            </div>
-                          )}
-                          <div
-                            className="tl-handle tl-handle-left"
-                            onPointerDown={(e) => startTrimDrag(e, idx, "start")}
-                            title="Drag edge to adjust start (hold Alt to unsnap)"
-                          >
-                            <span className="tl-handle-grip" />
-                          </div>
-                          {width >= 46 && (
-                            <span className="tl-clip-num">#{idx + 1}</span>
-                          )}
-                          <span className="tl-clip-text">
-                            {seg.km_text.trim() ||
-                              seg.source_text ||
-                              `Line ${idx + 1}`}
-                          </span>
-                          {width >= 88 && preview && preview.tempo > 1.05 && (
-                            <span className="tl-clip-speed">
-                              {preview.tempo.toFixed(1)}x
-                            </span>
-                          )}
-                          <div
-                            className="tl-handle tl-handle-right"
-                            onPointerDown={(e) => startTrimDrag(e, idx, "end")}
-                            title="Drag edge to adjust end (hold Alt to unsnap)"
-                          >
-                            <span className="tl-handle-grip" />
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
+                <TimelineClipsTrack
+                  segments={segments}
+                  speakers={speakers}
+                  previewMeta={previewMeta}
+                  activeIndex={activeIndex}
+                  draggingState={draggingState}
+                  pxPerSec={pxPerSec}
+                  theme={theme}
+                  onStartMoveDrag={handleClipMoveDrag}
+                  onStartTrimDrag={handleClipTrimDrag}
+                  onClipClick={handleClipClick}
+                />
 
                 {snapGuideTime !== null && (
                   <div
