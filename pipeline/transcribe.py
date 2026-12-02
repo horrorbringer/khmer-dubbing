@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+import inspect
+import os
 from pathlib import Path
 from typing import Any
 
@@ -10,15 +13,31 @@ import numpy as np
 from pipeline.audio import load_pcm16_mono_wav
 
 
+@lru_cache(maxsize=2)
+def _load_whisper_model(
+    model_size: str,
+    device: str,
+    compute_type: str,
+    cpu_threads: int,
+) -> Any:
+    from faster_whisper import WhisperModel
+
+    return WhisperModel(
+        model_size,
+        device=device,
+        compute_type=compute_type,
+        cpu_threads=cpu_threads,
+    )
+
+
 def _create_whisper_model(
     model_size: str,
     device: str,
     compute_type: str,
 ) -> Any:
-    """Instantiate a faster-whisper WhisperModel lazily."""
-    from faster_whisper import WhisperModel
-
-    return WhisperModel(model_size, device=device, compute_type=compute_type)
+    """Instantiate a faster-whisper WhisperModel lazily with tuned CPU threads."""
+    cpu_threads = max(4, min(8, os.cpu_count() or 4)) if device == "cpu" else 0
+    return _load_whisper_model(model_size, device, compute_type, cpu_threads)
 
 
 def transcribe_audio(
@@ -44,11 +63,17 @@ def transcribe_audio(
         device=device,
         compute_type=compute_type,
     )
-    raw_segments, info = model.transcribe(
-        audio_input,
-        language=language,
-        vad_filter=True,
-    )
+    transcribe_kwargs: dict[str, Any] = {
+        "language": language,
+        "vad_filter": True,
+    }
+    try:
+        if "beam_size" in inspect.signature(model.transcribe).parameters:
+            transcribe_kwargs["beam_size"] = 2
+    except (TypeError, ValueError):
+        pass
+
+    raw_segments, info = model.transcribe(audio_input, **transcribe_kwargs)
 
     duration = float(getattr(info, "duration", 0.0))
     segments: list[dict[str, Any]] = []

@@ -26,6 +26,7 @@ def run_m3(
     mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
     fit_gaps: bool = False,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Generate Khmer speech WAV(s) from an M2 translated_km.json file."""
     resolved_input = translated_path.resolve()
@@ -66,6 +67,7 @@ def run_m3(
                     mms_model=mms_model,
                     max_speed=max_speed,
                     fit_gaps=fit_gaps,
+                    cache_dir=cache_dir,
                 )
                 results.append({"status": "ok", **report})
             except Exception as exc:
@@ -99,6 +101,7 @@ def run_m3(
         mms_model=mms_model,
         max_speed=max_speed,
         fit_gaps=fit_gaps,
+        cache_dir=cache_dir,
     )
     return [{"status": "ok", **report}]
 

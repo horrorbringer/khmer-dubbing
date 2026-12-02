@@ -1,10 +1,12 @@
 import {
   AudioOutlined,
   CaretRightOutlined,
+  ColumnWidthOutlined,
   DownOutlined,
   FileTextOutlined,
   PauseCircleOutlined,
   PlaySquareOutlined,
+  ScissorOutlined,
   SoundOutlined,
   TeamOutlined,
   ThunderboltOutlined,
@@ -23,10 +25,11 @@ import {
   Tooltip,
   Typography,
 } from "antd";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PreviewMeta, Segment } from "../types";
 import {
   formatRulerTime,
+  formatTimecode,
   getSegmentWarning,
   getSpeakerPalette,
 } from "../types";
@@ -53,6 +56,8 @@ interface TimelineDockProps {
   onDubVolumeChange: (val: number) => void;
   normalizeDub: boolean;
   onNormalizeDubChange: (val: boolean) => void;
+  fitGaps: boolean;
+  onFitGapsChange: (val: boolean) => void;
   diarize: boolean;
   onDiarizeChange: (val: boolean) => void;
   numSpeakers: string;
@@ -75,12 +80,16 @@ interface TimelineDockProps {
     end: number,
     recordHistory?: boolean,
   ) => void;
+  onSplitActive?: () => void;
   onRenderDub: () => void;
   onJumpNextWarning: () => void;
   warningCount: number;
   previewAllRunning: boolean;
   onPreviewAll: () => void;
   onStopPreviewAll: () => void;
+  mixPreviewLoading?: boolean;
+  mixPreviewPlaying?: boolean;
+  onPreviewMix: () => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
   theme: "dark" | "light";
@@ -108,6 +117,8 @@ export function TimelineDock({
   onDubVolumeChange,
   normalizeDub,
   onNormalizeDubChange,
+  fitGaps,
+  onFitGapsChange,
   diarize,
   onDiarizeChange,
   numSpeakers,
@@ -125,18 +136,30 @@ export function TimelineDock({
   onSeek,
   onSelectSegment,
   onUpdateSegmentTiming,
+  onSplitActive,
   onRenderDub,
   onJumpNextWarning,
   warningCount,
   previewAllRunning,
   onPreviewAll,
   onStopPreviewAll,
+  mixPreviewLoading = false,
+  mixPreviewPlaying = false,
+  onPreviewMix,
   collapsed,
   onToggleCollapse,
   theme,
 }: TimelineDockProps) {
   const [pxPerSec, setPxPerSec] = useState(56);
+  const [draggingState, setDraggingState] = useState<{
+    idx: number;
+    start: number;
+    end: number;
+  } | null>(null);
+  const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const trackScrollRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
   const suppressClipClickRef = useRef(false);
 
   const maxSegmentEnd = useMemo(() => {
@@ -167,12 +190,110 @@ export function TimelineDock({
 
   const previewedCount = Object.keys(previewMeta).length;
 
+  useEffect(() => {
+    const scroller = trackScrollRef.current;
+    if (!scroller || collapsed || isScrubbing || draggingState) return;
+    const playheadX = currentTime * pxPerSec;
+    const viewLeft = scroller.scrollLeft;
+    const viewWidth = scroller.clientWidth;
+    if (viewWidth <= 0) return;
+
+    if (playheadX > viewLeft + viewWidth * 0.88) {
+      scroller.scrollLeft = Math.max(0, playheadX - viewWidth * 0.25);
+    } else if (playheadX < viewLeft + 16 && viewLeft > 0) {
+      scroller.scrollLeft = Math.max(0, playheadX - 48);
+    }
+  }, [currentTime, pxPerSec, collapsed, isScrubbing, draggingState]);
+
+  function fitTimelineToView() {
+    const scroller = trackScrollRef.current;
+    const viewport = scroller?.clientWidth || 700;
+    const nextZoom = Math.max(
+      20,
+      Math.min(160, Math.round((viewport - 24) / Math.max(totalDuration, 1))),
+    );
+    setPxPerSec(nextZoom);
+    if (scroller) scroller.scrollLeft = 0;
+  }
+
+  function handleTimelineWheel(e: React.WheelEvent<HTMLDivElement>) {
+    const scroller = trackScrollRef.current;
+    if (!scroller) return;
+
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 0.87;
+      setPxPerSec((prev) => Math.max(20, Math.min(160, Math.round(prev * factor))));
+      return;
+    }
+
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && scroller.scrollWidth > scroller.clientWidth) {
+      e.preventDefault();
+      scroller.scrollLeft += e.deltaY;
+    }
+  }
+
+  function snapCandidateTime(
+    rawTime: number,
+    idx: number,
+    altBypass: boolean,
+  ): { time: number; snappedTo: number | null } {
+    const rounded = Math.round(rawTime * 10) / 10;
+    if (altBypass) return { time: rounded, snappedTo: null };
+
+    const thresholdSec = Math.min(0.2, 10 / Math.max(pxPerSec, 20));
+    const targets: number[] = [currentTime];
+    const prev = segments[idx - 1];
+    const nxt = segments[idx + 1];
+    if (prev) {
+      targets.push(prev.end, Number((prev.end + 0.05).toFixed(2)));
+    }
+    if (nxt) {
+      targets.push(nxt.start, Math.max(0, Number((nxt.start - 0.05).toFixed(2))));
+    }
+
+    let bestTarget: number | null = null;
+    let bestDist = thresholdSec;
+    for (const target of targets) {
+      const dist = Math.abs(rawTime - target);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestTarget = target;
+      }
+    }
+
+    if (bestTarget !== null) {
+      return { time: Number(bestTarget.toFixed(2)), snappedTo: bestTarget };
+    }
+    return { time: rounded, snappedTo: null };
+  }
+
   function handleTimelinePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if ((e.target as HTMLElement).closest(".tl-clip")) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.max(0, e.clientX - rect.left);
-    const time = Math.min(totalDuration, Math.max(0, x / pxPerSec));
-    onSeek(Number(time.toFixed(2)));
+    const canvas = canvasRef.current || e.currentTarget;
+
+    const updateSeekFromClientX = (clientX: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = Math.max(0, clientX - rect.left);
+      const time = Math.min(totalDuration, Math.max(0, x / pxPerSec));
+      onSeek(Number(time.toFixed(2)));
+    };
+
+    setIsScrubbing(true);
+    updateSeekFromClientX(e.clientX);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      updateSeekFromClientX(moveEvent.clientX);
+    };
+
+    const onUp = () => {
+      setIsScrubbing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
   }
 
   function startTrimDrag(
@@ -193,23 +314,42 @@ export function TimelineDock({
     const onMove = (moveEvent: PointerEvent) => {
       const dx = moveEvent.clientX - startX;
       const dt = dx / pxPerSec;
-      const snapped = (val: number) => Math.round(val * 10) / 10;
 
       if (edge === "start") {
-        const nextStart = snapped(
-          Math.max(0, Math.min(initialEnd - 0.2, initialStart + dt)),
+        const clampedRaw = Math.max(0, Math.min(initialEnd - 0.2, initialStart + dt));
+        const { time: nextStart, snappedTo } = snapCandidateTime(
+          clampedRaw,
+          idx,
+          moveEvent.altKey,
         );
-        onUpdateSegmentTiming(idx, nextStart, initialEnd, firstMove);
+        const safeStart = Math.max(0, Math.min(initialEnd - 0.2, nextStart));
+        setSnapGuideTime(snappedTo);
+        setDraggingState({ idx, start: safeStart, end: initialEnd });
+        onUpdateSegmentTiming(idx, safeStart, initialEnd, firstMove);
       } else {
-        const nextEnd = snapped(
-          Math.max(initialStart + 0.2, Math.min(totalDuration, initialEnd + dt)),
+        const clampedRaw = Math.max(
+          initialStart + 0.2,
+          Math.min(totalDuration, initialEnd + dt),
         );
-        onUpdateSegmentTiming(idx, initialStart, nextEnd, firstMove);
+        const { time: nextEnd, snappedTo } = snapCandidateTime(
+          clampedRaw,
+          idx,
+          moveEvent.altKey,
+        );
+        const safeEnd = Math.max(
+          initialStart + 0.2,
+          Math.min(totalDuration, nextEnd),
+        );
+        setSnapGuideTime(snappedTo);
+        setDraggingState({ idx, start: initialStart, end: safeEnd });
+        onUpdateSegmentTiming(idx, initialStart, safeEnd, firstMove);
       }
       firstMove = false;
     };
 
     const onUp = () => {
+      setDraggingState(null);
+      setSnapGuideTime(null);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -240,16 +380,26 @@ export function TimelineDock({
       moved = true;
       suppressClipClickRef.current = true;
       const dt = dx / pxPerSec;
-      const snapped = (val: number) => Math.round(val * 10) / 10;
-      const nextStart = snapped(
-        Math.max(0, Math.min(totalDuration - duration, initialStart + dt)),
+      const rawStart = Math.max(
+        0,
+        Math.min(totalDuration - duration, initialStart + dt),
       );
-      const nextEnd = snapped(nextStart + duration);
-      onUpdateSegmentTiming(idx, nextStart, nextEnd, firstMove);
+      const { time: nextStart, snappedTo } = snapCandidateTime(
+        rawStart,
+        idx,
+        moveEvent.altKey,
+      );
+      const safeStart = Math.max(0, Math.min(totalDuration - duration, nextStart));
+      const safeEnd = Number((safeStart + duration).toFixed(2));
+      setSnapGuideTime(snappedTo);
+      setDraggingState({ idx, start: safeStart, end: safeEnd });
+      onUpdateSegmentTiming(idx, safeStart, safeEnd, firstMove);
       firstMove = false;
     };
 
     const onUp = () => {
+      setDraggingState(null);
+      setSnapGuideTime(null);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       if (moved) {
@@ -380,6 +530,15 @@ export function TimelineDock({
                     checked={normalizeDub}
                     disabled={running}
                     onChange={onNormalizeDubChange}
+                  />
+                </div>
+                <div className="tool-card-top" style={{ justifyContent: "space-between" }}>
+                  <span className="tool-sub">Auto-Borrow Gaps</span>
+                  <Switch
+                    size="small"
+                    checked={fitGaps}
+                    disabled={running}
+                    onChange={onFitGapsChange}
                   />
                 </div>
               </div>
@@ -566,6 +725,18 @@ export function TimelineDock({
                 </Button>
               </Tooltip>
             )}
+            <Tooltip title="Hear audio-only Khmer dub + background mix without encoding MP4">
+              <Button
+                size="small"
+                icon={mixPreviewPlaying ? <PauseCircleOutlined /> : <SoundOutlined />}
+                type={mixPreviewPlaying ? "primary" : "default"}
+                loading={mixPreviewLoading}
+                onClick={onPreviewMix}
+                disabled={running || !hasVideo || segments.length === 0}
+              >
+                {mixPreviewPlaying ? "Stop Mix" : "Preview Mix"}
+              </Button>
+            </Tooltip>
             <Tooltip title="Synthesize all Khmer lines and merge dubbed audio into MP4 (M3-M4)">
               <Button
                 size="small"
@@ -600,22 +771,40 @@ export function TimelineDock({
                 <Button onClick={() => nudgeActive(0.1)} disabled={running}>
                   +0.1s
                 </Button>
+                {onSplitActive && (
+                  <Tooltip title="Split selected line at playhead (or midpoint)">
+                    <Button
+                      icon={<ScissorOutlined />}
+                      onClick={onSplitActive}
+                      disabled={
+                        running ||
+                        segments[activeIndex].end - segments[activeIndex].start < 0.4
+                      }
+                    />
+                  </Tooltip>
+                )}
               </Space.Compact>
             )}
           </Space>
 
-          <Space size={8} className="tl-zoom">
-            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-              Zoom
-            </Typography.Text>
+          <Space size={6} className="tl-zoom">
+            <Tooltip title="Fit entire video into timeline">
+              <Button
+                size="small"
+                icon={<ColumnWidthOutlined />}
+                onClick={fitTimelineToView}
+              >
+                Fit
+              </Button>
+            </Tooltip>
             <Slider
               min={20}
-              max={120}
+              max={160}
               step={4}
               value={pxPerSec}
               onChange={setPxPerSec}
-              style={{ width: 88, margin: 0 }}
-              tooltip={{ formatter: (v) => `${v}px/s` }}
+              style={{ width: 82, margin: 0 }}
+              tooltip={{ formatter: (v) => `${v}px/s (Ctrl+Wheel)` }}
             />
             <Button
               size="small"
@@ -635,10 +824,10 @@ export function TimelineDock({
         {!collapsed && (
           <div className="timeline-body">
             <div className="track-labels">
-              <div className="ruler-corner">{formatRulerTime(currentTime)}</div>
+              <div className="ruler-corner">{formatTimecode(currentTime)}</div>
               <div className="track-label">
                 <span className="track-dot track-dot-blue" />
-                <span>Video</span>
+                <span>Audio</span>
               </div>
               <div className="track-label">
                 <span className="track-dot track-dot-emerald" />
@@ -646,12 +835,27 @@ export function TimelineDock({
               </div>
             </div>
 
-            <div className="timeline-scroll" ref={trackScrollRef}>
+            <div
+              className="timeline-scroll"
+              ref={trackScrollRef}
+              onWheel={handleTimelineWheel}
+            >
               <div
+                ref={canvasRef}
                 className="timeline-canvas"
                 style={{ width: `${trackWidth}px` }}
                 onPointerDown={handleTimelinePointerDown}
               >
+                <div className="timeline-grid" aria-hidden="true">
+                  {ticks.map((t) => (
+                    <div
+                      key={t}
+                      className="grid-line"
+                      style={{ left: `${t * pxPerSec}px` }}
+                    />
+                  ))}
+                </div>
+
                 <div className="timeline-ruler">
                   {ticks.map((t) => (
                     <div
@@ -672,6 +876,13 @@ export function TimelineDock({
                         width: `${Math.max((videoDuration || waveformDuration || maxSegmentEnd || 10) * pxPerSec, 80)}px`,
                       }}
                     >
+                      <div
+                        className="video-played-overlay"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, (currentTime / Math.max(videoDuration || waveformDuration || maxSegmentEnd || 1, 0.1)) * 100))}%`,
+                        }}
+                      />
+                      <div className="video-centerline" />
                       {waveformPeaks.length > 0 && (
                         <svg
                           className="video-waveform"
@@ -718,12 +929,18 @@ export function TimelineDock({
                       const left = Math.max(0, seg.start * pxPerSec);
                       const width = Math.max((seg.end - seg.start) * pxPerSec, 24);
                       const palette = getSpeakerPalette(seg.speaker, speakers);
-                      const warn = getSegmentWarning(seg, previewMeta[idx]);
+                      const preview = previewMeta[idx];
+                      const warn = getSegmentWarning(
+                        seg,
+                        preview,
+                        segments[idx + 1],
+                      );
                       const isActive = activeIndex === idx;
+                      const isDraggingThis = draggingState?.idx === idx;
                       return (
                         <div
                           key={idx}
-                          className={`tl-clip ${isActive ? "tl-clip-active" : ""} ${warn ? "tl-clip-warn" : ""}`}
+                          className={`tl-clip ${isActive ? "tl-clip-active" : ""} ${warn ? "tl-clip-warn" : ""} ${isDraggingThis ? "tl-clip-dragging" : ""}`}
                           style={{
                             left: `${left}px`,
                             width: `${width}px`,
@@ -748,31 +965,56 @@ export function TimelineDock({
                             onSelectSegment(idx);
                             onSeek(seg.start);
                           }}
-                          title={`${seg.speaker || "SPEAKER_00"} (${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s)${warn ? ` • ${warn}` : ""}\n${seg.km_text}`}
+                          title={`#${idx + 1} · ${seg.speaker || "SPEAKER_00"} (${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s)${warn ? ` • ${warn}` : ""}\n${seg.km_text}`}
                         >
+                          {isDraggingThis && draggingState && (
+                            <div className="tl-drag-badge">
+                              {draggingState.start.toFixed(1)}s → {draggingState.end.toFixed(1)}s (
+                              {(draggingState.end - draggingState.start).toFixed(1)}s)
+                            </div>
+                          )}
                           <div
                             className="tl-handle tl-handle-left"
                             onPointerDown={(e) => startTrimDrag(e, idx, "start")}
-                            title="Drag to adjust start time"
-                          />
+                            title="Drag edge to adjust start (hold Alt to unsnap)"
+                          >
+                            <span className="tl-handle-grip" />
+                          </div>
+                          {width >= 46 && (
+                            <span className="tl-clip-num">#{idx + 1}</span>
+                          )}
                           <span className="tl-clip-text">
                             {seg.km_text.trim() ||
                               seg.source_text ||
                               `Line ${idx + 1}`}
                           </span>
+                          {width >= 88 && preview && preview.tempo > 1.05 && (
+                            <span className="tl-clip-speed">
+                              {preview.tempo.toFixed(1)}x
+                            </span>
+                          )}
                           <div
                             className="tl-handle tl-handle-right"
                             onPointerDown={(e) => startTrimDrag(e, idx, "end")}
-                            title="Drag to adjust end time"
-                          />
+                            title="Drag edge to adjust end (hold Alt to unsnap)"
+                          >
+                            <span className="tl-handle-grip" />
+                          </div>
                         </div>
                       );
                     })
                   )}
                 </div>
 
+                {snapGuideTime !== null && (
+                  <div
+                    className="snap-guide"
+                    style={{ left: `${snapGuideTime * pxPerSec}px` }}
+                  />
+                )}
+
                 <div
-                  className="playhead"
+                  className={`playhead ${isScrubbing ? "playhead-scrubbing" : ""}`}
                   style={{ left: `${currentTime * pxPerSec}px` }}
                 >
                   <div className="playhead-head" />

@@ -122,7 +122,7 @@ def main() -> int:
             "-c",
             (
                 "import faster_whisper, ctranslate2, deep_translator, sentencepiece, "
-                "edge_tts, gtts, torch, transformers, sherpa_onnx; "
+                "edge_tts, gtts, httpx, torch, transformers, sherpa_onnx, audioread, audio_separator; "
                 "print('Staged Python imports OK')"
             ),
         ],

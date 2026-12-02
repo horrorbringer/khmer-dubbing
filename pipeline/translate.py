@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -130,6 +131,7 @@ def _google_translate_factory(
     return _with_rate_limit(translator.translate, min_interval=0.35)
 
 
+@lru_cache(maxsize=2)
 def _load_nllb_components(
     model_repo: str = DEFAULT_NLLB_REPO,
 ) -> tuple[Any, Any]:
@@ -167,6 +169,54 @@ def _nllb_translate_factory(
         return str(sp.decode(out_tokens)).strip()
 
     return _translate
+
+
+def _translate_indices_nllb(
+    segments: list[dict[str, Any]],
+    target_indices: list[int],
+    source_lang: str,
+    target_lang: str,
+    glossary: dict[str, str] | None,
+) -> dict[int, str]:
+    """Translate requested segment indices in CTranslate2 GPU/CPU batches."""
+    src = normalize_nllb_lang(source_lang)
+    tgt = normalize_nllb_lang(target_lang)
+    translator, sp = _load_nllb_components()
+
+    results: dict[int, str] = {}
+    pending: list[tuple[int, str, list[tuple[str, str, str]]]] = []
+    for idx in target_indices:
+        seg = segments[idx]
+        source_text = str(seg.get("source_text") or seg.get("text") or "").strip()
+        if not source_text:
+            results[idx] = ""
+            continue
+        if glossary:
+            prepared, replacements = _prepare_with_glossary(source_text, glossary)
+        else:
+            prepared, replacements = source_text, []
+        pending.append((idx, prepared, replacements))
+
+    chunk_size = 16
+    for pos in range(0, len(pending), chunk_size):
+        chunk = pending[pos : pos + chunk_size]
+        token_batches = [
+            [src] + sp.encode(item[1], out_type=str) + ["</s>"]
+            for item in chunk
+        ]
+        batch_out = translator.translate_batch(
+            token_batches,
+            target_prefix=[[tgt]] * len(chunk),
+        )
+        for (idx, _prep, replacements), res in zip(chunk, batch_out):
+            out_tokens = res.hypotheses[0]
+            if out_tokens and out_tokens[0] == tgt:
+                out_tokens = out_tokens[1:]
+            raw_km = str(sp.decode(out_tokens)).strip()
+            results[idx] = (
+                _restore_glossary(raw_km, replacements) if replacements else raw_km
+            )
+    return results
 
 
 LLM_TONE_INSTRUCTIONS: dict[str, str] = {
@@ -620,6 +670,30 @@ def translate_segments(
             for idx, seg in enumerate(segments)
         ]
 
+    if backend == "nllb" and translator_fn is None:
+        ordered_targets = (
+            [i for i in range(len(segments)) if i in target_indices]
+            if target_indices is not None
+            else list(range(len(segments)))
+        )
+        nllb_results = _translate_indices_nllb(
+            segments=segments,
+            target_indices=ordered_targets,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+        )
+        return [
+            {
+                "start": seg["start"],
+                "end": seg["end"],
+                "speaker": seg.get("speaker", "SPEAKER_00"),
+                "source_text": str(seg.get("source_text") or seg.get("text") or "").strip(),
+                "km_text": nllb_results[idx] if idx in nllb_results else str(seg.get("km_text", "")),
+            }
+            for idx, seg in enumerate(segments)
+        ]
+
     translate = translator_fn or create_translator(
         backend=backend,
         source_lang=source_lang,
@@ -675,6 +749,30 @@ def retranslate_segments(
                 "speaker": seg.get("speaker", "SPEAKER_00"),
                 "source_text": str(seg.get("source_text") or seg.get("text") or "").strip(),
                 "km_text": llm_results[idx] if idx in llm_results else str(seg.get("km_text", "")),
+            }
+            for idx, seg in enumerate(segments)
+        ]
+
+    if backend == "nllb" and translator_fn is None:
+        ordered_targets = (
+            [i for i in range(len(segments)) if i in target_indices]
+            if target_indices is not None
+            else list(range(len(segments)))
+        )
+        nllb_results = _translate_indices_nllb(
+            segments=segments,
+            target_indices=ordered_targets,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+        )
+        return [
+            {
+                "start": seg["start"],
+                "end": seg["end"],
+                "speaker": seg.get("speaker", "SPEAKER_00"),
+                "source_text": str(seg.get("source_text") or seg.get("text") or "").strip(),
+                "km_text": nllb_results[idx] if idx in nllb_results else str(seg.get("km_text", "")),
             }
             for idx, seg in enumerate(segments)
         ]

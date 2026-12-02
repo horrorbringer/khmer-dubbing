@@ -287,3 +287,138 @@ def test_synthesize_segments_and_preview_pass_rate_and_pitch(tmp_path: Path) -> 
         synthesizer_fn=fake_synth,
     )
     assert seen == [(15, -4), (-10, 6)]
+
+
+def test_synthesize_segments_cache_hits_and_drift_protection(tmp_path: Path) -> None:
+    synth_calls = 0
+    seen_texts: list[str] = []
+
+    def counting_synth(
+        text: str, out_wav: Path, sample_rate: int = 24000, **_kwargs: object
+    ) -> Path:
+        nonlocal synth_calls
+        synth_calls += 1
+        seen_texts.append(text)
+        samples = np.full(int(sample_rate * 2.0), 500, dtype=np.int16)
+        return audio.write_pcm16_mono_wav(samples, out_wav, sample_rate=sample_rate)
+
+    cache_dir = tmp_path / "cache"
+    segments = [
+        {"start": 0.0, "end": 1.0, "km_text": "ឆ្នាំ 2026"},
+        {"start": 1.35, "end": 2.5, "km_text": "សួស្តី"},
+    ]
+
+    first = tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dub1.wav",
+        segments_dir=tmp_path / "segs1",
+        max_speed=1.35,
+        prevent_drift=True,
+        cache_dir=cache_dir,
+        synthesizer_fn=counting_synth,
+    )
+    assert synth_calls == 2
+    assert "ពីរពាន់ម្ភៃប្រាំមួយ" in seen_texts[0]
+    assert first["cache_hits"] == 0
+    # First segment (2.0s raw) collides with next spoken start at 1.35s, so drift protection speeds it up (~1.53x)
+    assert first["segments"][0]["tempo"] > 1.35
+    assert first["max_drift_sec"] == pytest.approx(0.0, abs=0.05)
+
+    second = tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dub2.wav",
+        segments_dir=tmp_path / "segs2",
+        max_speed=1.35,
+        prevent_drift=True,
+        cache_dir=cache_dir,
+        synthesizer_fn=counting_synth,
+    )
+    assert synth_calls == 2
+    assert second["cache_hits"] == 2
+
+
+def test_synthesize_edge_retries_and_falls_back_and_skips_punctuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edge_attempts = 0
+    gtts_calls = 0
+
+    async def failing_edge(*_args: object, **_kwargs: object) -> None:
+        nonlocal edge_attempts
+        edge_attempts += 1
+        raise RuntimeError("close code 1006")
+
+    def fake_gtts(text: str, out_wav: Path, sample_rate: int = 24000, **_kwargs: object) -> Path:
+        nonlocal gtts_calls
+        gtts_calls += 1
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate // 2, 400, dtype=np.int16),
+            out_wav,
+            sample_rate=sample_rate,
+        )
+
+    monkeypatch.setattr(tts, "_edge_save_async", failing_edge)
+    monkeypatch.setattr(tts, "_synthesize_gtts", fake_gtts)
+    monkeypatch.setattr(tts.time, "sleep", lambda _s: None)
+
+    out_wav = tmp_path / "fallback.wav"
+    tts._synthesize_edge("សួស្តី", out_wav)
+    assert edge_attempts == 3
+    assert gtts_calls == 1
+    assert out_wav.is_file()
+
+    # Punctuation / emoji-only segment should produce brief silence without calling synth
+    report = tts.synthesize_segments(
+        segments=[{"start": 0.0, "end": 1.0, "km_text": "... 😀 ។"}],
+        output_wav_path=tmp_path / "punct.wav",
+        segments_dir=tmp_path / "punct_segs",
+        synthesizer_fn=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("should not call synth on unpronounceable text")
+        ),
+    )
+    assert report["segment_count"] == 1
+    assert report["segments"][0]["final_tts_duration"] == pytest.approx(0.2, abs=0.05)
+
+
+def test_preview_segments_batch_cli_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = 0
+
+    def fake_synth(
+        _text: str, wav_path: Path, sample_rate: int = 24000, **_kwargs: object
+    ) -> Path:
+        nonlocal calls
+        calls += 1
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate, 350, dtype=np.int16), wav_path, sample_rate=sample_rate
+        )
+
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(
+        json.dumps(
+            [
+                {"index": 0, "text": "សួស្តី", "slot_duration": 0.8},
+                {"index": 2, "text": "អរគុណ", "slot_duration": 1.2},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cache_dir = tmp_path / "batch_cache"
+    monkeypatch.setattr(tts, "get_tts_synthesizer", lambda _backend: fake_synth)
+    monkeypatch.setattr(tts, "default_tts_cache_dir", lambda: cache_dir)
+
+    assert preview_tts.main(["--batch-json", str(batch_file), "--json"]) == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert [row["index"] for row in first_out["items"]] == [0, 2]
+    assert first_out["items"][0]["tempo"] == pytest.approx(1.25, abs=0.02)
+    assert first_out["items"][1]["tempo"] == pytest.approx(1.0, abs=0.01)
+    assert calls == 2
+
+    # Second run hits cache immediately without invoking fake_synth
+    assert preview_tts.main(["--batch-json", str(batch_file), "--json"]) == 0
+    second_out = json.loads(capsys.readouterr().out)
+    assert all(row["cached"] is True for row in second_out["items"])
+    assert calls == 2

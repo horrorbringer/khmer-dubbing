@@ -9,9 +9,11 @@ import {
   CodeOutlined,
   CopyOutlined,
   DeleteOutlined,
+  ExpandAltOutlined,
   FileTextOutlined,
   FolderAddOutlined,
   FolderOpenOutlined,
+  HistoryOutlined,
   MergeCellsOutlined,
   MoonOutlined,
   PauseOutlined,
@@ -68,12 +70,14 @@ import type {
   FolderVideoItem,
   GlossaryEntry,
   LlmConfig,
+  MixPreviewResult,
   PipelineResult,
   PreviewMeta,
   PreviewResult,
   RetranslateResult,
   Segment,
   StageEvent,
+  StudioSession,
   WaveformResult,
 } from "./types";
 import {
@@ -106,6 +110,7 @@ export default function App() {
   const [removeVocals, setRemoveVocals] = useState(false);
   const [dubVolume, setDubVolume] = useState(1.0);
   const [normalizeDub, setNormalizeDub] = useState(false);
+  const [fitGaps, setFitGaps] = useState(true);
   const [subtitleFormat, setSubtitleFormat] = useState("none");
   const [dualSubtitles, setDualSubtitles] = useState(false);
   const [burnSubtitles, setBurnSubtitles] = useState(false);
@@ -133,6 +138,18 @@ export default function App() {
   const [previewMeta, setPreviewMeta] = useState<Record<number, PreviewMeta>>({});
   const [retranslating, setRetranslating] = useState(false);
   const [retranslatingIdx, setRetranslatingIdx] = useState<number | null>(null);
+  const [mixPreviewLoading, setMixPreviewLoading] = useState(false);
+  const [mixPreviewPlaying, setMixPreviewPlaying] = useState(false);
+  const [recentSessions, setRecentSessions] = useState<StudioSession[]>(() => {
+    try {
+      const raw = localStorage.getItem("khmer-dub-recent-projects");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Studio UI states
   const [monitorMode, setMonitorMode] = useState<"original" | "dubbed">("original");
@@ -206,13 +223,20 @@ export default function App() {
   const [waveformDuration, setWaveformDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
+  const [showSubtitleOverlay, setShowSubtitleOverlay] = useState(true);
+  const [videoNaturalSize, setVideoNaturalSize] = useState({ w: 0, h: 0 });
+  const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoStageRef = useRef<HTMLDivElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const mixAudioRef = useRef<HTMLAudioElement | null>(null);
   const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const batchStopRef = useRef(false);
   const previewAllStopRef = useRef(false);
+  const sessionHydratedRef = useRef(false);
+  const skipNextAutoSaveRef = useRef(false);
   const batchQueueRef = useRef<BatchQueueItem[]>([]);
   batchQueueRef.current = batchQueue;
 
@@ -227,7 +251,7 @@ export default function App() {
   const warningIndices = useMemo(() => {
     const indices: number[] = [];
     segments.forEach((seg, idx) => {
-      if (getSegmentWarning(seg, previewMeta[idx])) {
+      if (getSegmentWarning(seg, previewMeta[idx], segments[idx + 1])) {
         indices.push(idx);
       }
     });
@@ -239,7 +263,7 @@ export default function App() {
     return segments
       .map((seg, idx) => ({ seg, idx }))
       .filter(({ seg, idx }) => {
-        if (warningsOnly && !getSegmentWarning(seg, previewMeta[idx])) {
+        if (warningsOnly && !getSegmentWarning(seg, previewMeta[idx], segments[idx + 1])) {
           return false;
         }
         if (!q) return true;
@@ -258,6 +282,29 @@ export default function App() {
       ) ?? null
     );
   }, [segments, currentTime]);
+
+  const renderedVideoFrame = useMemo(() => {
+    const sw = stageBox.w;
+    const sh = stageBox.h;
+    if (sw <= 0 || sh <= 0) {
+      return { left: 0, top: 0, width: sw, height: sh };
+    }
+    const vw = videoNaturalSize.w;
+    const vh = videoNaturalSize.h;
+    if (vw <= 0 || vh <= 0) {
+      return { left: 0, top: 0, width: sw, height: sh };
+    }
+    const stageAspect = sw / sh;
+    const videoAspect = vw / vh;
+    if (videoAspect > stageAspect) {
+      const width = sw;
+      const height = Math.round(sw / videoAspect);
+      return { left: 0, top: Math.round((sh - height) / 2), width, height };
+    }
+    const height = sh;
+    const width = Math.round(sh * videoAspect);
+    return { left: Math.round((sw - width) / 2), top: 0, width, height };
+  }, [stageBox, videoNaturalSize]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -338,6 +385,18 @@ export default function App() {
       .then((status) => setEnvStatus(status))
       .catch(() => {});
 
+    try {
+      const rawSession = localStorage.getItem("khmer-dub-active-session");
+      if (rawSession) {
+        const saved = JSON.parse(rawSession) as Partial<StudioSession>;
+        void applySession(saved, false);
+      } else {
+        sessionHydratedRef.current = true;
+      }
+    } catch {
+      sessionHydratedRef.current = true;
+    }
+
     const unlistenStage = listen<StageEvent>("pipeline-stage", (event) => {
       setCurrentStep(event.payload.step);
       setStatusLabel(event.payload.label);
@@ -356,6 +415,94 @@ export default function App() {
       void unlistenLog.then((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    if (!sessionHydratedRef.current) return;
+    if (!videoPath.trim() && !translatedJsonPath.trim()) return;
+
+    const id = videoPath.trim() || translatedJsonPath.trim();
+    const session: StudioSession = {
+      id,
+      name: getBaseName(videoPath.trim() || translatedJsonPath.trim()),
+      updatedAt: Date.now(),
+      videoPath,
+      outputPath,
+      translatedJsonPath,
+      finishedVideo,
+      asrModel,
+      sourceLang,
+      diarize,
+      numSpeakers,
+      translateBackend,
+      ttsBackend,
+      ttsVoice,
+      speakerVoices,
+      bgVolume,
+      duck,
+      removeVocals,
+      dubVolume,
+      normalizeDub,
+      fitGaps,
+      subtitleFormat,
+      dualSubtitles,
+      burnSubtitles,
+      subtitleFontSize,
+      subtitleMarginV,
+    };
+
+    try {
+      localStorage.setItem("khmer-dub-active-session", JSON.stringify(session));
+      setRecentSessions((prev) => {
+        const next = [session, ...prev.filter((item) => item.id !== id)].slice(0, 8);
+        localStorage.setItem("khmer-dub-recent-projects", JSON.stringify(next));
+        return next;
+      });
+    } catch {
+      // ignore storage errors
+    }
+  }, [
+    videoPath,
+    outputPath,
+    translatedJsonPath,
+    finishedVideo,
+    asrModel,
+    sourceLang,
+    diarize,
+    numSpeakers,
+    translateBackend,
+    ttsBackend,
+    ttsVoice,
+    speakerVoices,
+    bgVolume,
+    duck,
+    removeVocals,
+    dubVolume,
+    normalizeDub,
+    fitGaps,
+    subtitleFormat,
+    dualSubtitles,
+    burnSubtitles,
+    subtitleFontSize,
+    subtitleMarginV,
+  ]);
+
+  useEffect(() => {
+    if (!sessionHydratedRef.current || running) return;
+    if (!translatedJsonPath.trim() || segments.length === 0) return;
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void invoke("save_translated_segments", {
+        path: translatedJsonPath,
+        segments,
+      }).catch(() => {});
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, [segments, translatedJsonPath, running]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -388,6 +535,21 @@ export default function App() {
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
+  useEffect(() => {
+    const stageEl = videoStageRef.current;
+    if (!stageEl) return;
+    const updateSize = () => {
+      setStageBox({
+        w: stageEl.clientWidth,
+        h: stageEl.clientHeight,
+      });
+    };
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(stageEl);
+    return () => observer.disconnect();
+  }, []);
+
   function pushUndoSnapshot(snapshot: Segment[]) {
     setUndoStack((prev) => [...prev.slice(-24), snapshot.map((s) => ({ ...s }))]);
   }
@@ -413,6 +575,90 @@ export default function App() {
       }
       return next;
     });
+  }
+
+  async function applySession(saved: Partial<StudioSession>, announce = true) {
+    if (mixAudioRef.current) {
+      mixAudioRef.current.pause();
+      setMixPreviewPlaying(false);
+    }
+    if (saved.videoPath !== undefined) setVideoPath(saved.videoPath);
+    if (saved.outputPath !== undefined) setOutputPath(saved.outputPath);
+    if (saved.translatedJsonPath !== undefined) {
+      setTranslatedJsonPath(saved.translatedJsonPath);
+    }
+    setFinishedVideo(saved.finishedVideo || "");
+    setMonitorMode("original");
+    if (saved.asrModel) setAsrModel(saved.asrModel);
+    if (saved.sourceLang) setSourceLang(saved.sourceLang);
+    if (typeof saved.diarize === "boolean") setDiarize(saved.diarize);
+    if (saved.numSpeakers !== undefined) setNumSpeakers(saved.numSpeakers);
+    if (saved.translateBackend) setTranslateBackend(saved.translateBackend);
+    if (saved.ttsBackend) setTtsBackend(saved.ttsBackend);
+    if (saved.ttsVoice) setTtsVoice(saved.ttsVoice);
+    if (saved.speakerVoices) setSpeakerVoices(saved.speakerVoices);
+    if (typeof saved.bgVolume === "number") setBgVolume(saved.bgVolume);
+    if (typeof saved.duck === "boolean") setDuck(saved.duck);
+    if (typeof saved.removeVocals === "boolean") setRemoveVocals(saved.removeVocals);
+    if (typeof saved.dubVolume === "number") setDubVolume(saved.dubVolume);
+    if (typeof saved.normalizeDub === "boolean") setNormalizeDub(saved.normalizeDub);
+    if (typeof saved.fitGaps === "boolean") setFitGaps(saved.fitGaps);
+    if (saved.subtitleFormat) setSubtitleFormat(saved.subtitleFormat);
+    if (typeof saved.dualSubtitles === "boolean") setDualSubtitles(saved.dualSubtitles);
+    if (typeof saved.burnSubtitles === "boolean") setBurnSubtitles(saved.burnSubtitles);
+    if (typeof saved.subtitleFontSize === "number") {
+      setSubtitleFontSize(saved.subtitleFontSize);
+    }
+    if (typeof saved.subtitleMarginV === "number") {
+      setSubtitleMarginV(saved.subtitleMarginV);
+    }
+
+    if (saved.translatedJsonPath) {
+      try {
+        const data = await invoke<{ segments?: Segment[] }>("load_translated_json", {
+          path: saved.translatedJsonPath,
+        });
+        const loaded = Array.isArray(data.segments) ? data.segments : [];
+        skipNextAutoSaveRef.current = true;
+        setUndoStack([]);
+        setPreviewMeta({});
+        setSegments(loaded);
+        syncSpeakerDefaults(loaded);
+        setCurrentStep(saved.finishedVideo ? 4 : 2);
+        if (announce) {
+          setStatusLabel(`Resumed ${saved.name || getBaseName(saved.translatedJsonPath)}`);
+        }
+      } catch {
+        setSegments([]);
+      }
+    } else {
+      setSegments([]);
+    }
+    sessionHydratedRef.current = true;
+  }
+
+  function handleClearSession() {
+    if (mixAudioRef.current) {
+      mixAudioRef.current.pause();
+      setMixPreviewPlaying(false);
+    }
+    setVideoPath("");
+    setOutputPath("");
+    setTranslatedJsonPath("");
+    setFinishedVideo("");
+    setFinishedSubtitles("");
+    setSegments([]);
+    setUndoStack([]);
+    setPreviewMeta({});
+    setActiveIndex(null);
+    setCurrentStep(0);
+    setStatusLabel("Ready");
+    setErrorMsg("");
+    try {
+      localStorage.removeItem("khmer-dub-active-session");
+    } catch {
+      // ignore
+    }
   }
 
   async function handlePickVideo() {
@@ -529,6 +775,7 @@ export default function App() {
           removeVocals: bgVolume > 0 && removeVocals,
           dubVolume,
           normalizeDub,
+          fitGaps,
           subtitleFormat: subtitleFormat === "none" ? null : subtitleFormat,
           dualSubtitles,
           burnSubtitles,
@@ -714,30 +961,41 @@ export default function App() {
     setPreviewAllRunning(true);
     setErrorMsg("");
 
-    for (let i = 0; i < segments.length; i += 1) {
-      if (previewAllStopRef.current) break;
-      const seg = segments[i];
-      if (!seg || !seg.km_text.trim() || previewMeta[i]) continue;
+    const pending = segments
+      .map((seg, i) => ({ seg, i }))
+      .filter(({ seg, i }) => seg && seg.km_text.trim() && !previewMeta[i]);
 
-      const segVoice = speakerVoices[seg.speaker] || ttsVoice;
-      const slotDuration = Math.max(0, Number(seg.end) - Number(seg.start));
-      setPreviewingIdx(i);
+    const chunkSize = 20;
+    for (let offset = 0; offset < pending.length; offset += chunkSize) {
+      if (previewAllStopRef.current) break;
+      const chunk = pending.slice(offset, offset + chunkSize);
+      setPreviewingIdx(chunk[0].i);
 
       try {
-        const res = await invoke<PreviewResult>("preview_segment_tts", {
-          text: seg.km_text,
-          slotDuration,
+        const results = await invoke<
+          Array<{ index: number; duration: number; tempo: number; cached: boolean }>
+        >("preview_segments_batch", {
+          items: chunk.map(({ seg, i }) => ({
+            index: i,
+            text: seg.km_text,
+            slot_duration: Math.max(0, Number(seg.end) - Number(seg.start)),
+            voice: speakerVoices[seg.speaker] || ttsVoice,
+            rate: Math.round(seg.rate ?? 0),
+            pitch: Math.round(seg.pitch ?? 0),
+          })),
           backend: ttsBackend,
-          voice: segVoice,
-          rate: Math.round(seg.rate ?? 0),
-          pitch: Math.round(seg.pitch ?? 0),
+          voice: ttsVoice,
         });
-        setPreviewMeta((prev) => ({
-          ...prev,
-          [i]: { duration: res.duration, tempo: res.tempo },
-        }));
+
+        setPreviewMeta((prev) => {
+          const next = { ...prev };
+          for (const item of results) {
+            next[item.index] = { duration: item.duration, tempo: item.tempo };
+          }
+          return next;
+        });
       } catch (err) {
-        setErrorMsg(`Preview failed on line #${i + 1}: ${String(err)}`);
+        setErrorMsg(`Preview failed: ${String(err)}`);
         break;
       }
     }
@@ -800,6 +1058,129 @@ export default function App() {
   async function handleRevealPath(path: string) {
     if (!path) return;
     await invoke("reveal_in_explorer", { path });
+  }
+
+  function handleAutoFitWarnings() {
+    if (running || segments.length === 0 || warningIndices.length === 0) return;
+
+    const warningSet = new Set(warningIndices);
+    let adjustedCount = 0;
+    const adjustedIndices: number[] = [];
+
+    const nextSegments = segments.map((seg, idx) => {
+      if (!warningSet.has(idx) || !seg.km_text.trim()) return seg;
+      const curSlot = Math.max(0.2, seg.end - seg.start);
+      const preview = previewMeta[idx];
+      const estimatedNeeded = preview
+        ? Math.max(curSlot, preview.duration * (preview.tempo / 1.08))
+        : Math.max(curSlot, seg.km_text.trim().length / 22);
+
+      const nextSeg = segments[idx + 1];
+      const safeMaxEnd = nextSeg
+        ? Math.max(seg.end, Number((nextSeg.start - 0.12).toFixed(2)))
+        : videoDuration > seg.end
+          ? Number((videoDuration - 0.05).toFixed(2))
+          : Number((seg.end + 1.5).toFixed(2));
+
+      const targetEnd = Math.min(
+        safeMaxEnd,
+        Number((seg.start + estimatedNeeded).toFixed(2)),
+      );
+      if (targetEnd <= seg.end + 0.05) return seg;
+
+      adjustedCount += 1;
+      adjustedIndices.push(idx);
+      return { ...seg, end: targetEnd };
+    });
+
+    if (adjustedCount === 0) {
+      setStatusLabel("No extra gap space available before next lines");
+      return;
+    }
+
+    pushUndoSnapshot(segments);
+    setSegments(nextSegments);
+    setPreviewMeta((prev) => {
+      const copy = { ...prev };
+      for (const idx of adjustedIndices) delete copy[idx];
+      return copy;
+    });
+    setStatusLabel(`Auto-fitted ${adjustedCount} line(s) into quiet gaps`);
+  }
+
+  async function handlePreviewMix() {
+    if (mixPreviewPlaying && mixAudioRef.current) {
+      mixAudioRef.current.pause();
+      if (videoRef.current) videoRef.current.pause();
+      setMixPreviewPlaying(false);
+      return;
+    }
+
+    if (running || mixPreviewLoading || !videoPath.trim() || segments.length === 0) {
+      return;
+    }
+    if (!translatedJsonPath.trim()) {
+      setErrorMsg("Prepare or load translated_km.json before previewing mix.");
+      return;
+    }
+
+    setMixPreviewLoading(true);
+    setErrorMsg("");
+
+    try {
+      await invoke("save_translated_segments", {
+        path: translatedJsonPath,
+        segments,
+      });
+      const res = await invoke<MixPreviewResult>("preview_dub_mix", {
+        options: {
+          videoPath,
+          translatedJson: translatedJsonPath,
+          ttsBackend,
+          voice: ttsVoice,
+          speakerVoices: ttsBackend === "edge" ? speakerVoices : null,
+          bgVolume,
+          duck: bgVolume > 0 && duck,
+          removeVocals: bgVolume > 0 && removeVocals,
+          dubVolume,
+          normalizeDub,
+          fitGaps,
+        },
+      });
+
+      if (mixAudioRef.current) {
+        mixAudioRef.current.pause();
+      }
+      const audio = new Audio(convertFileSrc(res.outputWav));
+      mixAudioRef.current = audio;
+      audio.onended = () => {
+        setMixPreviewPlaying(false);
+        if (videoRef.current) videoRef.current.pause();
+      };
+
+      if (videoRef.current) {
+        videoRef.current.currentTime = 0;
+        videoRef.current.muted = true;
+        setIsMuted(true);
+        void videoRef.current.play().catch(() => {});
+      }
+      setMixPreviewPlaying(true);
+      await audio.play();
+      const cacheNote =
+        res.cacheHits && res.segmentCount
+          ? ` · ${res.cacheHits}/${res.segmentCount} cached`
+          : "";
+      const driftNote =
+        res.maxDriftSec && res.maxDriftSec > 0.1
+          ? ` · max drift ${res.maxDriftSec.toFixed(2)}s`
+          : "";
+      setStatusLabel(`Mix preview (${res.duration.toFixed(1)}s${cacheNote}${driftNote})`);
+    } catch (err) {
+      setMixPreviewPlaying(false);
+      setErrorMsg(`Mix preview failed: ${String(err)}`);
+    } finally {
+      setMixPreviewLoading(false);
+    }
   }
 
   async function handleRetranslate(indices?: number[]) {
@@ -1128,6 +1509,7 @@ export default function App() {
             removeVocals: bgVolume > 0 && removeVocals,
             dubVolume,
             normalizeDub,
+            fitGaps,
             subtitleFormat: subtitleFormat === "none" ? null : subtitleFormat,
             dualSubtitles,
             burnSubtitles,
@@ -1337,6 +1719,69 @@ export default function App() {
               </Button>
             </Tooltip>
 
+            <Popover
+              trigger="click"
+              placement="bottomRight"
+              title={
+                <Space style={{ width: "100%", justifyContent: "space-between" }}>
+                  <span>Recent Projects</span>
+                  {(videoPath || translatedJsonPath) && (
+                    <Button size="small" type="link" onClick={handleClearSession}>
+                      New Workspace
+                    </Button>
+                  )}
+                </Space>
+              }
+              content={
+                <div style={{ width: 290, maxHeight: 280, overflowY: "auto" }}>
+                  {recentSessions.length === 0 ? (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      Your recent video workspaces will appear here automatically.
+                    </Typography.Text>
+                  ) : (
+                    <Space orientation="vertical" size={6} style={{ width: "100%" }}>
+                      {recentSessions.map((item) => (
+                        <Button
+                          key={item.id}
+                          size="small"
+                          block
+                          style={{
+                            textAlign: "left",
+                            height: "auto",
+                            paddingBlock: 6,
+                          }}
+                          type={
+                            item.id === (videoPath.trim() || translatedJsonPath.trim())
+                              ? "primary"
+                              : "default"
+                          }
+                          ghost={
+                            item.id === (videoPath.trim() || translatedJsonPath.trim())
+                          }
+                          disabled={running}
+                          onClick={() => void applySession(item)}
+                        >
+                          <div style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                            {item.name}
+                          </div>
+                          <div style={{ fontSize: 10, opacity: 0.7 }}>
+                            {item.translateBackend} · {item.ttsBackend}
+                            {item.finishedVideo ? " · Dubbed" : ""}
+                          </div>
+                        </Button>
+                      ))}
+                    </Space>
+                  )}
+                </div>
+              }
+            >
+              <Tooltip title="Resume a recent dubbing session">
+                <Button icon={<HistoryOutlined />} disabled={running}>
+                  Recent
+                </Button>
+              </Tooltip>
+            </Popover>
+
             <Tooltip title="Import a folder or queue multiple episodes">
               <Badge count={pendingBatchCount} size="small" offset={[-2, 2]}>
                 <Button
@@ -1480,18 +1925,40 @@ export default function App() {
                 ]}
               />
 
-              {(finishedVideo || videoPath) && (
-                <Button
-                  size="small"
-                  type="link"
-                  onClick={() => void handleRevealPath(finishedVideo || videoPath)}
+              <Space size={4}>
+                <Tooltip
+                  title={
+                    showSubtitleOverlay
+                      ? "Hide live WYSIWYG subtitle overlay"
+                      : "Show live WYSIWYG subtitle overlay"
+                  }
                 >
-                  Show in folder
-                </Button>
-              )}
+                  <Button
+                    size="small"
+                    type={showSubtitleOverlay ? "primary" : "default"}
+                    ghost={showSubtitleOverlay}
+                    disabled={segments.length === 0}
+                    onClick={() => setShowSubtitleOverlay((v) => !v)}
+                  >
+                    CC
+                  </Button>
+                </Tooltip>
+                {(finishedVideo || videoPath) && (
+                  <Button
+                    size="small"
+                    type="link"
+                    onClick={() => void handleRevealPath(finishedVideo || videoPath)}
+                  >
+                    Show in folder
+                  </Button>
+                )}
+              </Space>
             </div>
 
-            <div className={`video-stage ${activeVideoPath ? "video-stage-playing" : "video-stage-empty"}`}>
+            <div
+              ref={videoStageRef}
+              className={`video-stage ${activeVideoPath ? "video-stage-playing" : "video-stage-empty"}`}
+            >
               {activeVideoPath ? (
                 <>
                   <video
@@ -1501,9 +1968,12 @@ export default function App() {
                     src={convertFileSrc(activeVideoPath)}
                     muted={isMuted}
                     onLoadedMetadata={(e) => {
-                      const dur = e.currentTarget.duration;
-                      if (Number.isFinite(dur)) setVideoDuration(dur);
-                      e.currentTarget.playbackRate = playbackRate;
+                      const el = e.currentTarget;
+                      if (Number.isFinite(el.duration)) setVideoDuration(el.duration);
+                      if (el.videoWidth > 0 && el.videoHeight > 0) {
+                        setVideoNaturalSize({ w: el.videoWidth, h: el.videoHeight });
+                      }
+                      el.playbackRate = playbackRate;
                     }}
                     onTimeUpdate={(e) =>
                       setCurrentTime(e.currentTarget.currentTime)
@@ -1513,33 +1983,63 @@ export default function App() {
                     onEnded={() => setIsPlaying(false)}
                     onClick={togglePlayPause}
                   />
-                  {activePlaybackSegment &&
+                  {showSubtitleOverlay &&
+                    !(monitorMode === "dubbed" && burnSubtitles && finishedVideo) &&
+                    activePlaybackSegment &&
                     (activePlaybackSegment.km_text.trim() ||
-                      activePlaybackSegment.source_text.trim()) && (
-                      <div
-                        className="stage-subtitle-overlay"
-                        style={{
-                          bottom: `${Math.max(8, Math.round(subtitleMarginV * 0.45))}px`,
-                        }}
-                      >
-                        {activePlaybackSegment.km_text.trim() && (
+                      activePlaybackSegment.source_text.trim()) && (() => {
+                      const frameH = Math.max(renderedVideoFrame.height || 288, 120);
+                      const scaledFont = Math.max(
+                        11,
+                        Math.round((subtitleFontSize / 288) * frameH),
+                      );
+                      const scaledMargin = Math.max(
+                        4,
+                        Math.round((subtitleMarginV / 288) * frameH),
+                      );
+                      return (
+                        <div
+                          className="stage-video-frame-box"
+                          style={{
+                            left: `${renderedVideoFrame.left}px`,
+                            top: `${renderedVideoFrame.top}px`,
+                            width:
+                              renderedVideoFrame.width > 0
+                                ? `${renderedVideoFrame.width}px`
+                                : "100%",
+                            height:
+                              renderedVideoFrame.height > 0
+                                ? `${renderedVideoFrame.height}px`
+                                : "100%",
+                          }}
+                        >
                           <div
-                            className="sub-km"
-                            style={{
-                              fontSize: `${Math.max(12, Math.round(subtitleFontSize * 0.68))}px`,
-                            }}
+                            className="stage-subtitle-overlay"
+                            style={{ bottom: `${scaledMargin}px` }}
                           >
-                            {activePlaybackSegment.km_text}
+                            {activePlaybackSegment.km_text.trim() && (
+                              <div
+                                className={`sub-km ${burnSubtitles ? "sub-km-burn" : ""}`}
+                                style={{ fontSize: `${scaledFont}px` }}
+                              >
+                                {activePlaybackSegment.km_text}
+                              </div>
+                            )}
+                            {dualSubtitles &&
+                              activePlaybackSegment.source_text.trim() && (
+                                <div
+                                  className={`sub-src ${burnSubtitles ? "sub-src-burn" : ""}`}
+                                  style={{
+                                    fontSize: `${Math.max(10, Math.round(scaledFont * 0.78))}px`,
+                                  }}
+                                >
+                                  {activePlaybackSegment.source_text}
+                                </div>
+                              )}
                           </div>
-                        )}
-                        {dualSubtitles &&
-                          activePlaybackSegment.source_text.trim() && (
-                            <div className="sub-src">
-                              {activePlaybackSegment.source_text}
-                            </div>
-                          )}
-                      </div>
-                    )}
+                        </div>
+                      );
+                    })()}
                 </>
               ) : (
                 <button
@@ -1749,6 +2249,19 @@ export default function App() {
                 >
                   Warnings ({warningIndices.length})
                 </Button>
+
+                {warningIndices.length > 0 && (
+                  <Tooltip title="Extend tight warning lines into available silent gaps before the next line">
+                    <Button
+                      size="small"
+                      icon={<ExpandAltOutlined />}
+                      onClick={handleAutoFitWarnings}
+                      disabled={running || retranslating}
+                    >
+                      Auto-Fit Gaps
+                    </Button>
+                  </Tooltip>
+                )}
 
                 <Select
                   size="small"
@@ -1990,7 +2503,7 @@ export default function App() {
                   filteredRows.map(({ seg, idx }) => {
                     const palette = getSpeakerPalette(seg.speaker, speakers);
                     const preview = previewMeta[idx];
-                    const warning = getSegmentWarning(seg, preview);
+                    const warning = getSegmentWarning(seg, preview, segments[idx + 1]);
                     const isActive = activeIndex === idx;
                     const isPlayingAtPlayhead =
                       currentTime >= seg.start && currentTime <= seg.end;
@@ -2366,6 +2879,8 @@ export default function App() {
                 onDubVolumeChange={setDubVolume}
                 normalizeDub={normalizeDub}
                 onNormalizeDubChange={setNormalizeDub}
+                fitGaps={fitGaps}
+                onFitGapsChange={setFitGaps}
                 diarize={diarize}
                 onDiarizeChange={setDiarize}
                 numSpeakers={numSpeakers}
@@ -2383,12 +2898,18 @@ export default function App() {
                 onSeek={seekVideo}
                 onSelectSegment={(idx) => selectAndScrollRow(idx)}
                 onUpdateSegmentTiming={updateSegmentTiming}
+                onSplitActive={() => {
+                  if (activeIndex !== null) splitSegment(activeIndex);
+                }}
                 onRenderDub={() => void runPipeline("render")}
                 onJumpNextWarning={handleJumpNextWarning}
                 warningCount={warningIndices.length}
                 previewAllRunning={previewAllRunning}
                 onPreviewAll={() => void handlePreviewAllSegments()}
                 onStopPreviewAll={handleStopPreviewAll}
+                mixPreviewLoading={mixPreviewLoading}
+                mixPreviewPlaying={mixPreviewPlaying}
+                onPreviewMix={() => void handlePreviewMix()}
                 collapsed={dockCollapsed}
                 onToggleCollapse={() => setDockCollapsed((v) => !v)}
                 theme={theme}

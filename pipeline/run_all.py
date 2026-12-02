@@ -20,7 +20,10 @@ from pipeline.tts import (
     DEFAULT_MMS_MODEL,
     TTS_BACKENDS,
 )
-from pipeline.vocals import extract_instrumental_from_video
+from pipeline.vocals import (
+    extract_instrumental_from_video,
+    get_cached_instrumental_path,
+)
 
 
 def _emit_event(
@@ -119,9 +122,11 @@ def _run_render(
     subtitle_margin_v: int,
     subtitle_outline: int,
     progress_json: bool,
+    fit_gaps: bool = True,
 ) -> Path:
     dubbed_wav = staging_dir / "dubbed_audio.wav"
     segments_dir = staging_dir / "tts_segments"
+    tts_cache_dir = Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "tts_segments"
 
     _emit_event(
         progress_json,
@@ -140,7 +145,8 @@ def _run_render(
         speaker_voices=speaker_voices,
         mms_model=mms_model,
         max_speed=max_speed,
-        fit_gaps=True,
+        fit_gaps=fit_gaps,
+        cache_dir=tts_cache_dir,
     )
     if not reports or reports[0].get("status") != "ok":
         raise RuntimeError(f"TTS stage failed: {reports}")
@@ -165,18 +171,21 @@ def _run_render(
 
     bg_audio_path: Path | None = None
     if remove_vocals and bg_volume > 0.0 and has_audio_stream(resolved_video):
-        _emit_event(
-            progress_json,
-            "stage",
-            step=4,
-            total=4,
-            id="m4",
-            label="Removing original vocals for background music bed...",
-        )
-        bg_audio_path = extract_instrumental_from_video(
-            video_path=resolved_video,
-            output_wav_path=staging_dir / "instrumental_bg.wav",
-        )
+        cached_bg = get_cached_instrumental_path(resolved_video)
+        if not cached_bg.is_file() or cached_bg.stat().st_size <= 44:
+            _emit_event(
+                progress_json,
+                "stage",
+                step=4,
+                total=4,
+                id="m4",
+                label="Removing original vocals for background music bed...",
+            )
+            extract_instrumental_from_video(
+                video_path=resolved_video,
+                output_wav_path=cached_bg,
+            )
+        bg_audio_path = cached_bg
 
     _emit_event(
         progress_json,
@@ -232,6 +241,7 @@ def run_pipeline(
     bg_volume: float = 0.0,
     duck: bool = False,
     max_speed: float = 1.35,
+    fit_gaps: bool = True,
     export_subtitles_fmt: str = "none",
     dual_subtitles: bool = False,
     burn_subtitles: bool = False,
@@ -315,6 +325,7 @@ def run_pipeline(
                 subtitle_margin_v=subtitle_margin_v,
                 subtitle_outline=subtitle_outline,
                 progress_json=progress_json,
+                fit_gaps=fit_gaps,
             )
 
         if mode != "full":
@@ -356,6 +367,7 @@ def run_pipeline(
             subtitle_margin_v=subtitle_margin_v,
             subtitle_outline=subtitle_outline,
             progress_json=progress_json,
+            fit_gaps=fit_gaps,
         )
 
     if work_dir is not None:
@@ -470,6 +482,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-speed", type=float, default=1.35, help="Max TTS speedup factor.")
     parser.add_argument(
+        "--fit-gaps",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Borrow trailing silence before the next line to avoid rushing TTS (default: true).",
+    )
+    parser.add_argument(
         "--export-subtitles",
         default="none",
         choices=["none", "srt", "vtt"],
@@ -529,6 +547,7 @@ def main(argv: list[str] | None = None) -> int:
             bg_volume=args.bg_volume,
             duck=args.duck,
             max_speed=args.max_speed,
+            fit_gaps=args.fit_gaps,
             export_subtitles_fmt=args.export_subtitles,
             dual_subtitles=args.dual_subtitles,
             burn_subtitles=args.burn_subtitles,

@@ -22,6 +22,10 @@ fn default_sub_margin_v() -> u32 {
     28
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DubbingOptions {
@@ -56,6 +60,8 @@ pub struct DubbingOptions {
     pub subtitle_font_size: u32,
     #[serde(default = "default_sub_margin_v")]
     pub subtitle_margin_v: u32,
+    #[serde(default = "default_true")]
+    pub fit_gaps: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +83,15 @@ pub struct PreviewResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BatchPreviewItemResult {
+    pub index: usize,
+    pub duration: f64,
+    pub tempo: f64,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RetranslateResult {
     pub translated_json: String,
     pub backend: String,
@@ -92,6 +107,17 @@ pub struct WaveformResult {
     pub duration: f64,
     pub bins: usize,
     pub peaks: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixPreviewResult {
+    pub output_wav: String,
+    pub duration: f64,
+    pub segment_count: u32,
+    pub cache_hits: u32,
+    pub max_drift_sec: f64,
+    pub tts_backend: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -287,6 +313,11 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     }
     if options.normalize_dub {
         args.push("--normalize-dub".to_string());
+    }
+    if options.fit_gaps {
+        args.push("--fit-gaps".to_string());
+    } else {
+        args.push("--no-fit-gaps".to_string());
     }
     if let Some(sub_fmt) = &options.subtitle_format {
         if sub_fmt == "srt" || sub_fmt == "vtt" {
@@ -655,6 +686,93 @@ async fn preview_segment_tts(
 }
 
 #[tauri::command]
+async fn preview_segments_batch(
+    app: AppHandle,
+    items: Vec<serde_json::Value>,
+    backend: String,
+    voice: String,
+) -> Result<Vec<BatchPreviewItemResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let batch_path = std::env::temp_dir().join(format!("khmer_dub_preview_batch_{stamp}.json"));
+        let serialized = serde_json::to_string(&items)
+            .map_err(|e| format!("Failed to serialize preview batch: {e}"))?;
+        std::fs::write(&batch_path, serialized)
+            .map_err(|e| format!("Failed to write preview batch JSON: {e}"))?;
+
+        let args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.preview_tts".to_string(),
+            "--batch-json".to_string(),
+            batch_path.to_string_lossy().into_owned(),
+            "--backend".to_string(),
+            backend,
+            "--voice".to_string(),
+            voice,
+            "--json".to_string(),
+        ];
+
+        let mut cmd = Command::new(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONPATH", &root)
+            .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd.output();
+        let _ = std::fs::remove_file(&batch_path);
+        let out = out.map_err(|e| format!("Failed to run batch preview ({python}): {e}"))?;
+
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Batch preview exited with status {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid batch preview JSON: {e}"))?;
+        let arr = parsed
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(arr
+            .into_iter()
+            .filter_map(|item| {
+                Some(BatchPreviewItemResult {
+                    index: item.get("index")?.as_u64()? as usize,
+                    duration: item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    tempo: item.get("tempo").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                    cached: item.get("cached").and_then(|v| v.as_bool()).unwrap_or(false),
+                })
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("Batch preview task panicked: {e}"))?
+}
+
+#[tauri::command]
 async fn retranslate_segments(
     app: AppHandle,
     translated_json: String,
@@ -846,6 +964,153 @@ async fn extract_waveform(
     .map_err(|e| format!("Waveform task panicked: {e}"))?
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixPreviewOptions {
+    pub video_path: String,
+    pub translated_json: String,
+    pub tts_backend: String,
+    pub voice: String,
+    pub speaker_voices: Option<serde_json::Value>,
+    pub bg_volume: f64,
+    pub duck: bool,
+    #[serde(default)]
+    pub remove_vocals: bool,
+    #[serde(default = "default_dub_volume")]
+    pub dub_volume: f64,
+    #[serde(default)]
+    pub normalize_dub: bool,
+    #[serde(default = "default_true")]
+    pub fit_gaps: bool,
+}
+
+#[tauri::command]
+async fn preview_dub_mix(
+    app: AppHandle,
+    options: MixPreviewOptions,
+) -> Result<MixPreviewResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let tmp_dir = std::env::temp_dir();
+        if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with("khmer_dub_mix_preview_") && name.ends_with(".wav") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let out_wav = tmp_dir.join(format!("khmer_dub_mix_preview_{stamp}.wav"));
+
+        let mut args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.preview_mix".to_string(),
+            "--video".to_string(),
+            options.video_path,
+            "--translated-json".to_string(),
+            options.translated_json,
+            "-o".to_string(),
+            out_wav.to_string_lossy().into_owned(),
+            "--tts-backend".to_string(),
+            options.tts_backend.clone(),
+            "--voice".to_string(),
+            options.voice,
+            "--bg-volume".to_string(),
+            format!("{:.2}", options.bg_volume),
+            "--dub-volume".to_string(),
+            format!("{:.2}", options.dub_volume),
+            "--json".to_string(),
+        ];
+        if let Some(sv) = options.speaker_voices {
+            args.push("--speaker-voices".to_string());
+            args.push(sv.to_string());
+        }
+        if options.duck {
+            args.push("--duck".to_string());
+        }
+        if options.remove_vocals {
+            args.push("--remove-vocals".to_string());
+        }
+        if options.normalize_dub {
+            args.push("--normalize-dub".to_string());
+        }
+        if options.fit_gaps {
+            args.push("--fit-gaps".to_string());
+        } else {
+            args.push("--no-fit-gaps".to_string());
+        }
+
+        let mut cmd = Command::new(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONPATH", &root)
+            .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to render mix preview ({python}): {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Mix preview exited with status {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid mix preview JSON: {e}"))?;
+
+        Ok(MixPreviewResult {
+            output_wav: parsed
+                .get("output_wav")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| out_wav.to_string_lossy().into_owned()),
+            duration: parsed
+                .get("duration")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            segment_count: parsed
+                .get("segment_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(0),
+            cache_hits: parsed
+                .get("cache_hits")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(0),
+            max_drift_sec: parsed
+                .get("max_drift_sec")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            tts_backend: parsed
+                .get("tts_backend")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or(options.tts_backend),
+        })
+    })
+    .await
+    .map_err(|e| format!("Mix preview task panicked: {e}"))?
+}
+
 #[tauri::command]
 fn list_folder_videos(folder_path: String) -> Result<Vec<FolderVideoItem>, String> {
     let dir = Path::new(&folder_path);
@@ -921,6 +1186,8 @@ pub fn run() {
             load_translated_json,
             export_subtitles_file,
             preview_segment_tts,
+            preview_segments_batch,
+            preview_dub_mix,
             retranslate_segments,
             extract_waveform,
             list_folder_videos,

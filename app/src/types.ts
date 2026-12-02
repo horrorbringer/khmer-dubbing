@@ -83,6 +83,44 @@ export const LLM_PROVIDER_DEFAULTS: Record<
   },
 };
 
+export interface MixPreviewResult {
+  outputWav: string;
+  duration: number;
+  segmentCount: number;
+  cacheHits?: number;
+  maxDriftSec?: number;
+  ttsBackend: string;
+}
+
+export interface StudioSession {
+  id: string;
+  name: string;
+  updatedAt: number;
+  videoPath: string;
+  outputPath: string;
+  translatedJsonPath: string;
+  finishedVideo: string;
+  asrModel: string;
+  sourceLang: string;
+  diarize: boolean;
+  numSpeakers: string;
+  translateBackend: string;
+  ttsBackend: string;
+  ttsVoice: string;
+  speakerVoices: Record<string, string>;
+  bgVolume: number;
+  duck: boolean;
+  removeVocals: boolean;
+  dubVolume: number;
+  normalizeDub: boolean;
+  fitGaps: boolean;
+  subtitleFormat: string;
+  dualSubtitles: boolean;
+  burnSubtitles: boolean;
+  subtitleFontSize: number;
+  subtitleMarginV: number;
+}
+
 export const LLM_TONE_OPTIONS = [
   { value: "conversational", label: "Conversational (Natural Khmer)" },
   { value: "casual", label: "Casual / Vlog" },
@@ -182,9 +220,13 @@ export function getBaseName(filePath: string): string {
 export function getSegmentWarning(
   seg: Segment,
   preview?: PreviewMeta,
+  nextSeg?: Segment,
 ): string | null {
   const slot = seg.end - seg.start;
   if (slot <= 0.15) return "Slot too short";
+  if (nextSeg && seg.end > nextSeg.start + 0.05) {
+    return "Overlaps next line";
+  }
   if (!seg.km_text.trim()) return "Missing Khmer text";
   if (preview && preview.tempo > 1.25) {
     return `Fast TTS (${preview.tempo.toFixed(2)}x)`;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import tempfile
@@ -11,6 +12,21 @@ from typing import Any
 from pipeline.audio import run_ffmpeg
 
 DEFAULT_VOCAL_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
+
+
+def get_cached_instrumental_path(
+    video_path: Path,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Return deterministic cache path for a video's separated instrumental track."""
+    resolved = video_path.resolve()
+    stat = resolved.stat()
+    vid_key = hashlib.sha256(
+        f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+    ).hexdigest()[:16]
+    base_dir = cache_dir or (Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "vocals")
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return base_dir / f"instrumental_{vid_key}.wav"
 
 
 def get_vocal_models_dir() -> Path:

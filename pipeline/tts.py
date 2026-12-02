@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import shutil
+import sys
 import tempfile
 import time
+import wave
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from pipeline.audio import (
     assemble_timeline_wav,
@@ -17,10 +24,13 @@ from pipeline.audio import (
     trim_wav_silence,
     write_pcm16_mono_wav,
 )
+from pipeline.khmer_text import has_speakable_text, normalize_khmer_tts_text
 
 DEFAULT_EDGE_VOICE = "km-KH-SreymomNeural"
 DEFAULT_MMS_MODEL = "facebook/mms-tts-khm"
 DEFAULT_SAMPLE_RATE = 24000
+_EDGE_MIN_INTERVAL_SEC = 0.25
+_LAST_EDGE_CALL_AT = 0.0
 
 
 def _format_edge_delta(value: int | float, unit: str) -> str:
@@ -43,6 +53,8 @@ async def _edge_save_async(
         voice,
         rate=_format_edge_delta(rate_pct, "%"),
         pitch=_format_edge_delta(pitch_hz, "Hz"),
+        max_retries=4,
+        retry_delay=1.5,
     )
     await communicate.save(str(out_mp3))
 
@@ -54,20 +66,62 @@ def _synthesize_edge(
     voice: str = DEFAULT_EDGE_VOICE,
     rate_pct: int = 0,
     pitch_hz: int = 0,
+    mms_model: str = DEFAULT_MMS_MODEL,
     **_kwargs: Any,
 ) -> Path:
-    with tempfile.TemporaryDirectory(prefix="khmer_edge_") as tmp_dir:
-        mp3_path = Path(tmp_dir) / "seg.mp3"
-        asyncio.run(
-            _edge_save_async(
+    global _LAST_EDGE_CALL_AT
+    last_exc: Exception | None = None
+
+    for attempt in range(3):
+        elapsed = time.monotonic() - _LAST_EDGE_CALL_AT
+        if _LAST_EDGE_CALL_AT > 0.0 and elapsed < _EDGE_MIN_INTERVAL_SEC:
+            time.sleep(_EDGE_MIN_INTERVAL_SEC - elapsed)
+        _LAST_EDGE_CALL_AT = time.monotonic()
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="khmer_edge_") as tmp_dir:
+                mp3_path = Path(tmp_dir) / "seg.mp3"
+                asyncio.run(
+                    _edge_save_async(
+                        text,
+                        voice,
+                        mp3_path,
+                        rate_pct=rate_pct,
+                        pitch_hz=pitch_hz,
+                    )
+                )
+                return convert_to_wav(mp3_path, out_wav, sample_rate=sample_rate)
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+
+    # Edge TTS service rate-limit / 1006 / voice outage fallback -> try gTTS then offline MMS.
+    print(
+        f"[tts] Edge TTS unavailable ({last_exc}); falling back to gTTS/MMS for this segment.",
+        file=sys.stderr,
+        flush=True,
+    )
+    for fallback_name, fallback_fn in (
+        ("gtts", _synthesize_gtts),
+        ("mms", _synthesize_mms),
+    ):
+        try:
+            return fallback_fn(
                 text,
-                voice,
-                mp3_path,
-                rate_pct=rate_pct,
-                pitch_hz=pitch_hz,
+                out_wav,
+                sample_rate=sample_rate,
+                mms_model=mms_model,
             )
-        )
-        return convert_to_wav(mp3_path, out_wav, sample_rate=sample_rate)
+        except Exception as fb_exc:
+            print(
+                f"[tts] Fallback '{fallback_name}' failed: {fb_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def _synthesize_gtts(
@@ -135,6 +189,19 @@ def get_tts_synthesizer(backend: str) -> Callable[..., Path]:
     return fn
 
 
+def _find_next_spoken_start(
+    segments: list[dict[str, Any]],
+    index: int,
+    start_sec: float,
+    end_sec: float,
+) -> float | None:
+    """Return the start timestamp of the next non-empty Khmer segment."""
+    for later in segments[index + 1 :]:
+        if str(later.get("km_text", "")).strip():
+            return max(start_sec, float(later.get("start", end_sec)))
+    return None
+
+
 def _compute_gap_aware_max_slot(
     segments: list[dict[str, Any]],
     index: int,
@@ -144,11 +211,7 @@ def _compute_gap_aware_max_slot(
     min_pause: float = 0.12,
 ) -> float:
     """Compute max available slot duration by borrowing trailing silence safely."""
-    next_spoken_start: float | None = None
-    for later in segments[index + 1 :]:
-        if str(later.get("km_text", "")).strip():
-            next_spoken_start = max(start_sec, float(later.get("start", end_sec)))
-            break
+    next_spoken_start = _find_next_spoken_start(segments, index, start_sec, end_sec)
 
     if next_spoken_start is not None:
         available_end = max(end_sec, next_spoken_start - min_pause)
@@ -158,6 +221,139 @@ def _compute_gap_aware_max_slot(
         available_end = end_sec
 
     return max(0.0, available_end - start_sec)
+
+
+def _compute_segment_cache_key(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def default_tts_cache_dir() -> Path:
+    """Return shared persistent cache directory for synthesized TTS segment WAVs."""
+    cache_dir = Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "tts_segments"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+def _is_matching_pcm16_mono_wav(wav_path: Path, sample_rate: int) -> bool:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            return (
+                wf.getnchannels() == 1
+                and wf.getsampwidth() == 2
+                and wf.getframerate() == sample_rate
+            )
+    except Exception:
+        return False
+
+
+async def _fetch_edge_batch_async(
+    jobs: list[tuple[int, str, str, int, int, Path]],
+    max_concurrency: int = 3,
+    stagger_sec: float = 0.08,
+) -> dict[int, Path]:
+    """Fetch multiple Edge TTS clips concurrently in one event loop with gentle limits."""
+    sem = asyncio.Semaphore(max(1, max_concurrency))
+    succeeded: dict[int, Path] = {}
+
+    async def _run_one(
+        job_idx: int,
+        order_pos: int,
+        text: str,
+        voice: str,
+        rate_pct: int,
+        pitch_hz: int,
+        out_mp3: Path,
+    ) -> None:
+        if order_pos > 0 and stagger_sec > 0:
+            await asyncio.sleep(min(order_pos * stagger_sec, 0.5))
+        async with sem:
+            try:
+                await _edge_save_async(
+                    text,
+                    voice,
+                    out_mp3,
+                    rate_pct=rate_pct,
+                    pitch_hz=pitch_hz,
+                )
+                if out_mp3.is_file() and out_mp3.stat().st_size > 0:
+                    succeeded[job_idx] = out_mp3
+            except Exception:
+                # Leave missing so _synthesize_edge runs full retry + gTTS/MMS fallback.
+                pass
+
+    await asyncio.gather(
+        *(
+            _run_one(job_idx, pos, text, voice, rate_pct, pitch_hz, out_mp3)
+            for pos, (job_idx, text, voice, rate_pct, pitch_hz, out_mp3) in enumerate(jobs)
+        )
+    )
+    return succeeded
+
+
+def _prefetch_edge_raw_wavs(
+    jobs: list[tuple[int, str, str, int, int]],
+    tmp_dir: Path,
+    sample_rate: int,
+) -> dict[int, Path]:
+    """Pre-download uncached Edge clips concurrently and convert them to raw WAVs."""
+    if len(jobs) <= 1:
+        return {}
+    mp3_jobs = [
+        (job_idx, text, voice, rate_pct, pitch_hz, tmp_dir / f"edge_prefetch_{job_idx}.mp3")
+        for job_idx, text, voice, rate_pct, pitch_hz in jobs
+    ]
+    try:
+        mp3_map = asyncio.run(_fetch_edge_batch_async(mp3_jobs))
+    except Exception:
+        return {}
+
+    raw_wavs: dict[int, Path] = {}
+    for job_idx, mp3_path in mp3_map.items():
+        wav_path = tmp_dir / f"edge_prefetch_{job_idx}.wav"
+        try:
+            convert_to_wav(mp3_path, wav_path, sample_rate=sample_rate)
+            raw_wavs[job_idx] = wav_path
+        except Exception:
+            pass
+    return raw_wavs
+
+
+def _build_cache_paths(
+    cache_dir: Path | None,
+    spoken_text: str,
+    backend: str,
+    voice: str,
+    mms_model: str,
+    slot_duration: float,
+    max_slot_duration: float | None,
+    hard_slot_limit: float | None,
+    max_speed: float,
+    effective_cap: float,
+    rate_pct: int,
+    pitch_hz: int,
+    sample_rate: int,
+) -> tuple[Path, Path] | None:
+    if cache_dir is None:
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = _compute_segment_cache_key(
+        {
+            "text": spoken_text,
+            "backend": backend,
+            "voice": voice,
+            "mms_model": mms_model if backend == "mms" else "",
+            "slot": round(slot_duration, 3),
+            "max_slot": round(max_slot_duration or slot_duration, 3),
+            "hard_limit": round(hard_slot_limit, 3) if hard_slot_limit else None,
+            "max_speed": round(max_speed, 3),
+            "effective_cap": round(effective_cap, 3),
+            "rate": rate_pct,
+            "pitch": pitch_hz,
+            "sr": sample_rate,
+        }
+    )
+    return cache_dir / f"{digest}.wav", cache_dir / f"{digest}.json"
 
 
 def _synthesize_fitted_segment(
@@ -173,19 +369,74 @@ def _synthesize_fitted_segment(
     backend: str = "edge",
     rate_pct: int = 0,
     pitch_hz: int = 0,
-) -> tuple[float, float, float, float]:
-    """Synthesize one segment, trim silence, and optionally speed-fit to slot_duration."""
+    hard_slot_limit: float | None = None,
+    prevent_drift: bool = True,
+    cache_dir: Path | None = None,
+    prefetched_raw_wav: Path | None = None,
+) -> tuple[float, float, float, float, bool]:
+    """Synthesize one segment, normalize Khmer text, trim silence, and fit slot timing."""
+    spoken_text = normalize_khmer_tts_text(km_text) or km_text.strip()
+    if not has_speakable_text(spoken_text):
+        silent_len = max(1, int(round(0.2 * sample_rate)))
+        write_pcm16_mono_wav(
+            np.zeros(silent_len, dtype=np.int16),
+            out_wav,
+            sample_rate=sample_rate,
+        )
+        dur = get_wav_duration(out_wav)
+        return dur, dur, 1.0, slot_duration, False
+
+    effective_cap = max_speed
+    if prevent_drift and hard_slot_limit is not None and hard_slot_limit > 0.0:
+        effective_cap = max(max_speed, min(1.65, max_speed + 0.30))
+
+    cache_paths = _build_cache_paths(
+        cache_dir=cache_dir,
+        spoken_text=spoken_text,
+        backend=backend,
+        voice=voice,
+        mms_model=mms_model,
+        slot_duration=slot_duration,
+        max_slot_duration=max_slot_duration,
+        hard_slot_limit=hard_slot_limit,
+        max_speed=max_speed,
+        effective_cap=effective_cap,
+        rate_pct=rate_pct,
+        pitch_hz=pitch_hz,
+        sample_rate=sample_rate,
+    )
+    cache_file: Path | None = None
+    if cache_paths is not None:
+        cache_file, meta_file = cache_paths
+        if cache_file.is_file() and cache_file.stat().st_size > 44 and meta_file.is_file():
+            try:
+                cached_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                out_wav.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cache_file, out_wav)
+                return (
+                    float(cached_meta["raw_duration"]),
+                    get_wav_duration(out_wav),
+                    float(cached_meta["applied_tempo"]),
+                    float(cached_meta["effective_slot"]),
+                    True,
+                )
+            except Exception:
+                pass
+
     with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
         raw_seg_wav = Path(tmp_dir) / "raw.wav"
-        synth(
-            km_text,
-            raw_seg_wav,
-            sample_rate=sample_rate,
-            voice=voice,
-            mms_model=mms_model,
-            rate_pct=rate_pct,
-            pitch_hz=pitch_hz,
-        )
+        if prefetched_raw_wav is not None and prefetched_raw_wav.is_file():
+            shutil.copy2(prefetched_raw_wav, raw_seg_wav)
+        else:
+            synth(
+                spoken_text,
+                raw_seg_wav,
+                sample_rate=sample_rate,
+                voice=voice,
+                mms_model=mms_model,
+                rate_pct=rate_pct,
+                pitch_hz=pitch_hz,
+            )
         trim_wav_silence(raw_seg_wav)
         raw_duration = get_wav_duration(raw_seg_wav)
         max_slot = max(slot_duration, max_slot_duration or slot_duration)
@@ -210,14 +461,48 @@ def _synthesize_fitted_segment(
         ):
             fit_tempo = raw_duration / effective_slot
             applied_tempo = min(max(max_speed, base_tempo), max(base_tempo, fit_tempo))
-        convert_to_wav(
-            raw_seg_wav,
-            out_wav,
-            sample_rate=sample_rate,
-            tempo=applied_tempo,
-        )
+
+        if (
+            prevent_drift
+            and hard_slot_limit is not None
+            and hard_slot_limit > 0.0
+            and (raw_duration / max(applied_tempo, 1e-3)) > hard_slot_limit
+        ):
+            drift_tempo = raw_duration / hard_slot_limit
+            applied_tempo = min(
+                max(effective_cap, applied_tempo),
+                max(applied_tempo, drift_tempo),
+            )
+
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        if abs(applied_tempo - 1.0) <= 1e-3 and _is_matching_pcm16_mono_wav(
+            raw_seg_wav, sample_rate
+        ):
+            shutil.copy2(raw_seg_wav, out_wav)
+        else:
+            convert_to_wav(
+                raw_seg_wav,
+                out_wav,
+                sample_rate=sample_rate,
+                tempo=applied_tempo,
+            )
     final_duration = get_wav_duration(out_wav)
-    return raw_duration, final_duration, applied_tempo, effective_slot
+    if cache_file is not None:
+        try:
+            shutil.copy2(out_wav, cache_file)
+            (cache_file.with_suffix(".json")).write_text(
+                json.dumps(
+                    {
+                        "raw_duration": raw_duration,
+                        "applied_tempo": applied_tempo,
+                        "effective_slot": effective_slot,
+                    }
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+    return raw_duration, final_duration, applied_tempo, effective_slot, False
 
 
 def synthesize_preview(
@@ -231,6 +516,7 @@ def synthesize_preview(
     rate_pct: int = 0,
     pitch_hz: int = 0,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
+    cache_dir: Path | None = None,
     synthesizer_fn: Callable[..., Path] | None = None,
 ) -> dict[str, Any]:
     """Synthesize a single Khmer text line to a WAV file for UI/CLI preview."""
@@ -239,8 +525,11 @@ def synthesize_preview(
         raise ValueError("Preview text cannot be empty.")
 
     synth = synthesizer_fn or get_tts_synthesizer(backend)
+    resolved_cache = cache_dir if cache_dir is not None else (
+        default_tts_cache_dir() if synthesizer_fn is None else None
+    )
     output_wav_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_duration, final_duration, applied_tempo, _ = _synthesize_fitted_segment(
+    raw_duration, final_duration, applied_tempo, _, _ = _synthesize_fitted_segment(
         km_text=cleaned,
         out_wav=output_wav_path,
         slot_duration=max(0.0, float(slot_duration)),
@@ -252,6 +541,7 @@ def synthesize_preview(
         backend=backend,
         rate_pct=int(round(rate_pct)),
         pitch_hz=int(round(pitch_hz)),
+        cache_dir=resolved_cache,
     )
     return {
         "backend": backend,
@@ -261,6 +551,92 @@ def synthesize_preview(
         "final_tts_duration": round(final_duration, 3),
         "tempo": round(applied_tempo, 3),
     }
+
+
+def preview_segments_batch(
+    items: list[dict[str, Any]],
+    backend: str = "edge",
+    default_voice: str = DEFAULT_EDGE_VOICE,
+    mms_model: str = DEFAULT_MMS_MODEL,
+    max_speed: float = 1.35,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    cache_dir: Path | None = None,
+    synthesizer_fn: Callable[..., Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Measure/pre-cache TTS durations & tempos for many segments in one call."""
+    synth = synthesizer_fn or get_tts_synthesizer(backend)
+    resolved_cache = cache_dir if cache_dir is not None else default_tts_cache_dir()
+
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="khmer_preview_batch_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        prefetch_jobs: list[tuple[int, str, str, int, int]] = []
+        prepared: list[tuple[int, str, float, str, int, int]] = []
+
+        for item in items:
+            idx = int(item.get("index", 0))
+            text = str(item.get("text", "")).strip()
+            if not text:
+                continue
+            slot = max(0.0, float(item.get("slot_duration", 0.0) or 0.0))
+            voice = str(item.get("voice") or default_voice)
+            rate_pct = int(round(float(item.get("rate", 0) or 0)))
+            pitch_hz = int(round(float(item.get("pitch", 0) or 0)))
+            prepared.append((idx, text, slot, voice, rate_pct, pitch_hz))
+
+            spoken = normalize_khmer_tts_text(text) or text
+            if backend == "edge" and synth is _synthesize_edge and has_speakable_text(spoken):
+                paths = _build_cache_paths(
+                    cache_dir=resolved_cache,
+                    spoken_text=spoken,
+                    backend=backend,
+                    voice=voice,
+                    mms_model=mms_model,
+                    slot_duration=slot,
+                    max_slot_duration=None,
+                    hard_slot_limit=None,
+                    max_speed=max_speed,
+                    effective_cap=max_speed,
+                    rate_pct=rate_pct,
+                    pitch_hz=pitch_hz,
+                    sample_rate=sample_rate,
+                )
+                if paths is None or not (paths[0].is_file() and paths[1].is_file()):
+                    prefetch_jobs.append((idx, spoken, voice, rate_pct, pitch_hz))
+
+        prefetched = (
+            _prefetch_edge_raw_wavs(prefetch_jobs, tmp, sample_rate)
+            if prefetch_jobs
+            else {}
+        )
+
+        for idx, text, slot, voice, rate_pct, pitch_hz in prepared:
+            out_wav = tmp / f"p_{idx}.wav"
+            _, final_dur, tempo, _, cached = _synthesize_fitted_segment(
+                km_text=text,
+                out_wav=out_wav,
+                slot_duration=slot,
+                synth=synth,
+                voice=voice,
+                mms_model=mms_model,
+                max_speed=max_speed,
+                sample_rate=sample_rate,
+                backend=backend,
+                rate_pct=rate_pct,
+                pitch_hz=pitch_hz,
+                prevent_drift=False,
+                cache_dir=resolved_cache,
+                prefetched_raw_wav=prefetched.get(idx),
+            )
+            results.append(
+                {
+                    "index": idx,
+                    "duration": round(final_dur, 3),
+                    "tempo": round(tempo, 3),
+                    "cached": cached,
+                }
+            )
+    return results
 
 
 def synthesize_segments(
@@ -274,6 +650,8 @@ def synthesize_segments(
     mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
     fit_gaps: bool = False,
+    prevent_drift: bool = True,
+    cache_dir: Path | None = None,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     synthesizer_fn: Callable[..., Path] | None = None,
 ) -> dict[str, Any]:
@@ -284,7 +662,12 @@ def synthesize_segments(
 
     timeline_entries: list[tuple[float, Path]] = []
     segment_reports: list[dict[str, Any]] = []
+    cursor_sec = 0.0
+    cache_hits = 0
+    max_drift_sec = 0.0
 
+    prepared_jobs: list[dict[str, Any]] = []
+    prefetch_jobs: list[tuple[int, str, str, int, int]] = []
     for idx, seg in enumerate(segments):
         km_text = str(seg.get("km_text", "")).strip()
         if not km_text:
@@ -293,6 +676,12 @@ def synthesize_segments(
         start_sec = max(0.0, float(seg.get("start", 0.0)))
         end_sec = max(start_sec, float(seg.get("end", start_sec)))
         slot_duration = end_sec - start_sec
+        next_spoken = _find_next_spoken_start(segments, idx, start_sec, end_sec)
+        hard_slot_limit = (
+            max(0.2, next_spoken - start_sec - 0.04)
+            if next_spoken is not None
+            else None
+        )
         max_slot = (
             _compute_gap_aware_max_slot(
                 segments, idx, start_sec, end_sec, total_duration
@@ -306,43 +695,118 @@ def synthesize_segments(
             or (speaker_voices or {}).get(speaker)
             or voice
         )
-
         seg_rate = int(round(float(seg.get("rate", 0) or 0)))
         seg_pitch = int(round(float(seg.get("pitch", 0) or 0)))
-        seg_wav = segments_dir / f"seg_{idx:04d}.wav"
-        raw_duration, final_seg_duration, applied_tempo, effective_slot = (
-            _synthesize_fitted_segment(
-                km_text=km_text,
-                out_wav=seg_wav,
-                slot_duration=slot_duration,
-                synth=synth,
+        spoken_text = normalize_khmer_tts_text(km_text) or km_text
+
+        effective_cap = max_speed
+        if prevent_drift and hard_slot_limit is not None and hard_slot_limit > 0.0:
+            effective_cap = max(max_speed, min(1.65, max_speed + 0.30))
+
+        is_cached = False
+        if cache_dir is not None:
+            paths = _build_cache_paths(
+                cache_dir=cache_dir,
+                spoken_text=spoken_text,
+                backend=backend,
                 voice=seg_voice,
                 mms_model=mms_model,
-                max_speed=max_speed,
-                sample_rate=sample_rate,
+                slot_duration=slot_duration,
                 max_slot_duration=max_slot,
-                backend=backend,
+                hard_slot_limit=hard_slot_limit,
+                max_speed=max_speed,
+                effective_cap=effective_cap,
                 rate_pct=seg_rate,
                 pitch_hz=seg_pitch,
+                sample_rate=sample_rate,
             )
-        )
-        overflow_sec = max(0.0, round(final_seg_duration - max_slot, 3)) if max_slot > 0 else 0.0
-        timeline_entries.append((start_sec, seg_wav))
-        segment_reports.append(
+            if paths is not None and paths[0].is_file() and paths[1].is_file():
+                is_cached = True
+
+        if (
+            backend == "edge"
+            and synth is _synthesize_edge
+            and not is_cached
+            and has_speakable_text(spoken_text)
+        ):
+            prefetch_jobs.append((idx, spoken_text, seg_voice, seg_rate, seg_pitch))
+
+        prepared_jobs.append(
             {
-                "index": idx,
-                "start": start_sec,
-                "end": end_sec,
+                "idx": idx,
+                "km_text": km_text,
+                "start_sec": start_sec,
+                "end_sec": end_sec,
+                "slot_duration": slot_duration,
+                "max_slot": max_slot,
+                "hard_slot_limit": hard_slot_limit,
                 "speaker": speaker,
                 "voice": seg_voice,
-                "effective_slot": round(effective_slot, 3),
-                "raw_tts_duration": round(raw_duration, 3),
-                "final_tts_duration": round(final_seg_duration, 3),
-                "tempo": round(applied_tempo, 3),
-                "overflow_sec": overflow_sec,
-                "wav": str(seg_wav),
+                "rate": seg_rate,
+                "pitch": seg_pitch,
             }
         )
+
+    with tempfile.TemporaryDirectory(prefix="khmer_edge_batch_") as prefetch_dir:
+        prefetched_raw = (
+            _prefetch_edge_raw_wavs(prefetch_jobs, Path(prefetch_dir), sample_rate)
+            if prefetch_jobs
+            else {}
+        )
+
+        for job in prepared_jobs:
+            idx = job["idx"]
+            seg_wav = segments_dir / f"seg_{idx:04d}.wav"
+            raw_duration, final_seg_duration, applied_tempo, effective_slot, cached = (
+                _synthesize_fitted_segment(
+                    km_text=job["km_text"],
+                    out_wav=seg_wav,
+                    slot_duration=job["slot_duration"],
+                    synth=synth,
+                    voice=job["voice"],
+                    mms_model=mms_model,
+                    max_speed=max_speed,
+                    sample_rate=sample_rate,
+                    max_slot_duration=job["max_slot"],
+                    backend=backend,
+                    rate_pct=job["rate"],
+                    pitch_hz=job["pitch"],
+                    hard_slot_limit=job["hard_slot_limit"],
+                    prevent_drift=prevent_drift,
+                    cache_dir=cache_dir,
+                    prefetched_raw_wav=prefetched_raw.get(idx),
+                )
+            )
+            if cached:
+                cache_hits += 1
+
+            start_sec = job["start_sec"]
+            max_slot = job["max_slot"]
+            placed_start = max(cursor_sec, start_sec)
+            drift_sec = max(0.0, round(placed_start - start_sec, 3))
+            if drift_sec > max_drift_sec:
+                max_drift_sec = drift_sec
+            cursor_sec = placed_start + final_seg_duration
+
+            overflow_sec = max(0.0, round(final_seg_duration - max_slot, 3)) if max_slot > 0 else 0.0
+            timeline_entries.append((start_sec, seg_wav))
+            segment_reports.append(
+                {
+                    "index": idx,
+                    "start": start_sec,
+                    "end": job["end_sec"],
+                    "speaker": job["speaker"],
+                    "voice": job["voice"],
+                    "effective_slot": round(effective_slot, 3),
+                    "raw_tts_duration": round(raw_duration, 3),
+                    "final_tts_duration": round(final_seg_duration, 3),
+                    "tempo": round(applied_tempo, 3),
+                    "overflow_sec": overflow_sec,
+                    "drift_sec": drift_sec,
+                    "cached": cached,
+                    "wav": str(seg_wav),
+                }
+            )
 
     assemble_timeline_wav(
         timeline_entries,
@@ -357,6 +821,8 @@ def synthesize_segments(
         "output_wav": str(output_wav_path),
         "segments_dir": str(segments_dir),
         "segment_count": len(segment_reports),
+        "cache_hits": cache_hits,
+        "max_drift_sec": max_drift_sec,
         "duration": round(get_wav_duration(output_wav_path), 3),
         "elapsed_sec": round(elapsed_sec, 2),
         "segments": segment_reports,

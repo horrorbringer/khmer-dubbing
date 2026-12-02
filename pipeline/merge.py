@@ -61,6 +61,80 @@ def _build_dub_audio_filters(
     return filters
 
 
+def _build_mix_filter_complex(
+    bg_input: str,
+    bg_volume: float,
+    duck: bool,
+    fg_filters: list[str],
+) -> str:
+    """Build shared FFmpeg filter_complex graph for dub + background mixing."""
+    fg_chain = ",".join(fg_filters) if fg_filters else "anull"
+    if duck:
+        return (
+            f"[{bg_input}]volume={bg_volume:.3f}[bg];"
+            f"[1:a:0]{fg_chain},asplit=2[fg1][fg2];"
+            "[bg][fg1]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=250[ducked];"
+            "[ducked][fg2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
+        )
+    return (
+        f"[{bg_input}]volume={bg_volume:.3f}[bg];"
+        f"[1:a:0]{fg_chain},aresample=async=1[fg];"
+        "[bg][fg]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
+    )
+
+
+def build_audio_mix_cmd(
+    video_path: Path,
+    dubbed_audio_path: Path,
+    output_wav_path: Path,
+    bg_volume: float = 0.0,
+    duck: bool = False,
+    video_has_audio: bool = True,
+    bg_audio_path: Path | None = None,
+    dub_volume: float = 1.0,
+    normalize_dub: bool = False,
+    sample_rate: int = 24000,
+) -> list[str]:
+    """Build FFmpeg command to render an audio-only dub mix preview WAV."""
+    if not 0.0 <= bg_volume <= 2.0:
+        raise ValueError(f"bg_volume must be between 0.0 and 2.0, got {bg_volume}.")
+
+    fg_filters = _build_dub_audio_filters(
+        dub_volume=dub_volume,
+        normalize_dub=normalize_dub,
+    )
+    use_external_bg = bg_volume > 0.0 and bg_audio_path is not None
+    base = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video_path),
+        "-i",
+        str(dubbed_audio_path),
+    ]
+    if use_external_bg:
+        base.extend(["-i", str(bg_audio_path)])
+
+    pcm_args = [
+        "-vn",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        str(output_wav_path),
+    ]
+
+    if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
+        audio_filter_args = ["-af", ",".join(fg_filters)] if fg_filters else []
+        return [*base, "-map", "1:a:0", *audio_filter_args, *pcm_args]
+
+    bg_input = "2:a:0" if use_external_bg else "0:a:0"
+    filter_complex = _build_mix_filter_complex(bg_input, bg_volume, duck, fg_filters)
+    return [*base, "-filter_complex", filter_complex, "-map", "[aout]", *pcm_args]
+
+
 def build_merge_cmd(
     video_path: Path,
     dubbed_audio_path: Path,
@@ -149,20 +223,7 @@ def build_merge_cmd(
         ]
 
     bg_input = "2:a:0" if use_external_bg else "0:a:0"
-    fg_chain = ",".join(fg_filters) if fg_filters else "anull"
-    if duck:
-        filter_complex = (
-            f"[{bg_input}]volume={bg_volume:.3f}[bg];"
-            f"[1:a:0]{fg_chain},asplit=2[fg1][fg2];"
-            "[bg][fg1]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=250[ducked];"
-            "[ducked][fg2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
-        )
-    else:
-        filter_complex = (
-            f"[{bg_input}]volume={bg_volume:.3f}[bg];"
-            f"[1:a:0]{fg_chain},aresample=async=1[fg];"
-            "[bg][fg]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
-        )
+    filter_complex = _build_mix_filter_complex(bg_input, bg_volume, duck, fg_filters)
 
     return [
         *base,
@@ -236,3 +297,38 @@ def merge_dubbed_audio(
             f"FFmpeg finished without producing a valid video at: {output_video_path}"
         )
     return output_video_path
+
+
+def mix_dub_audio_preview(
+    video_path: Path,
+    dubbed_audio_path: Path,
+    output_wav_path: Path,
+    bg_volume: float = 0.0,
+    duck: bool = False,
+    bg_audio_path: Path | None = None,
+    dub_volume: float = 1.0,
+    normalize_dub: bool = False,
+) -> Path:
+    """Render an audio-only dub mix WAV without re-encoding or muxing video frames."""
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Input video not found: {video_path}")
+    if not dubbed_audio_path.is_file():
+        raise FileNotFoundError(f"Dubbed audio file not found: {dubbed_audio_path}")
+    if bg_audio_path is not None and not bg_audio_path.is_file():
+        raise FileNotFoundError(f"Background audio file not found: {bg_audio_path}")
+
+    video_has_audio = has_audio_stream(video_path) if bg_volume > 0.0 else False
+    output_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = build_audio_mix_cmd(
+        video_path=video_path,
+        dubbed_audio_path=dubbed_audio_path,
+        output_wav_path=output_wav_path,
+        bg_volume=bg_volume,
+        duck=duck,
+        video_has_audio=video_has_audio,
+        bg_audio_path=bg_audio_path,
+        dub_volume=dub_volume,
+        normalize_dub=normalize_dub,
+    )
+    run_ffmpeg(cmd, f"rendering audio mix preview for '{video_path.name}'")
+    return output_wav_path
