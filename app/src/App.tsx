@@ -19,6 +19,7 @@ import {
   MoonOutlined,
   PauseOutlined,
   PlusOutlined,
+  RedoOutlined,
   ScissorOutlined,
   SearchOutlined,
   SettingOutlined,
@@ -38,11 +39,8 @@ import {
   Badge,
   Button,
   ConfigProvider,
-  Descriptions,
   Drawer,
   Input,
-  InputNumber,
-  Modal,
   Popover,
   Progress,
   Segmented,
@@ -63,6 +61,10 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { BatchQueueDrawer } from "./components/BatchQueueDrawer";
 import { GlossaryModal } from "./components/GlossaryModal";
 import { StudioLogo } from "./components/Icons";
+import {
+  SettingsModal,
+  type SettingsTabKey,
+} from "./components/SettingsModal";
 import { SetupWizardModal } from "./components/SetupWizardModal";
 import { TimelineDock } from "./components/TimelineDock";
 import {
@@ -71,6 +73,7 @@ import {
 } from "./components/VirtualizedScriptList";
 import type {
   BatchQueueItem,
+  EmbeddedSubtitleStream,
   EnvStatus,
   FolderVideoItem,
   GlossaryEntry,
@@ -84,13 +87,13 @@ import type {
   SetupEvent,
   StageEvent,
   StudioSession,
+  SubtitleImportResult,
   UpdateInfo,
   WaveformResult,
 } from "./types";
 import {
   EDGE_VOICES,
   LLM_PROVIDER_DEFAULTS,
-  LLM_TONE_OPTIONS,
   SOURCE_LANGUAGES,
   STAGES,
   buildDubOutputPath,
@@ -123,16 +126,27 @@ export default function App() {
   const [burnSubtitles, setBurnSubtitles] = useState(false);
   const [subtitleFontSize, setSubtitleFontSize] = useState(20);
   const [subtitleMarginV, setSubtitleMarginV] = useState(28);
+  const [subtitleBox, setSubtitleBox] = useState(false);
+  const [subtitlePosition, setSubtitlePosition] = useState<"bottom" | "top">("bottom");
 
   const [translatedJsonPath, setTranslatedJsonPath] = useState("");
   const [segments, setSegments] = useState<Segment[]>([]);
+  const [embeddedSubs, setEmbeddedSubs] = useState<EmbeddedSubtitleStream[]>([]);
+  const [selectedSubStream, setSelectedSubStream] = useState<number>(0);
+  const [importingSubs, setImportingSubs] = useState(false);
   const [undoStack, setUndoStack] = useState<Segment[][]>([]);
+  const [redoStack, setRedoStack] = useState<Segment[][]>([]);
   const [customSpeakers, setCustomSpeakers] = useState<string[]>([]);
   const [speakerVoices, setSpeakerVoices] = useState<Record<string, string>>({
     SPEAKER_00: EDGE_VOICES[0].id,
   });
 
   const [running, setRunning] = useState(false);
+  const [runningMode, setRunningMode] = useState<
+    "full" | "prepare" | "render" | null
+  >(null);
+  const [canRetryTranslate, setCanRetryTranslate] = useState(false);
+  const latestStepRef = useRef(0);
   const [currentStep, setCurrentStep] = useState(0);
   const [statusLabel, setStatusLabel] = useState("Ready");
   const [logs, setLogs] = useState<string[]>([]);
@@ -142,9 +156,9 @@ export default function App() {
   const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
   const [setupChecking, setSetupChecking] = useState(false);
-  const [setupInstalling, setSetupInstalling] = useState<"python" | "ffmpeg" | null>(
-    null,
-  );
+  const [setupInstalling, setSetupInstalling] = useState<
+    "python" | "ffmpeg" | "cuda" | null
+  >(null);
   const [setupLogs, setSetupLogs] = useState<string[]>([]);
   const [setupError, setSetupError] = useState("");
   const setupAutoPromptedRef = useRef(false);
@@ -175,6 +189,7 @@ export default function App() {
   const [showBatchDrawer, setShowBatchDrawer] = useState(false);
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -433,6 +448,7 @@ export default function App() {
     }
 
     const unlistenStage = listen<StageEvent>("pipeline-stage", (event) => {
+      latestStepRef.current = event.payload.step;
       setCurrentStep(event.payload.step);
       setStatusLabel(event.payload.label);
       setLogs((prev) => [
@@ -451,6 +467,10 @@ export default function App() {
       void unlistenSetup.then((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    setCanRetryTranslate(false);
+  }, [videoPath, asrModel, sourceLang, diarize, numSpeakers]);
 
   useEffect(() => {
     if (!sessionHydratedRef.current) return;
@@ -484,6 +504,8 @@ export default function App() {
       burnSubtitles,
       subtitleFontSize,
       subtitleMarginV,
+      subtitleBox,
+      subtitlePosition,
     };
 
     try {
@@ -520,7 +542,31 @@ export default function App() {
     burnSubtitles,
     subtitleFontSize,
     subtitleMarginV,
+    subtitleBox,
+    subtitlePosition,
   ]);
+
+  useEffect(() => {
+    const vp = videoPath.trim();
+    if (!vp) {
+      setEmbeddedSubs([]);
+      return;
+    }
+    let cancelled = false;
+    void invoke<EmbeddedSubtitleStream[]>("probe_video_subtitles", { videoPath: vp })
+      .then((streams) => {
+        if (cancelled) return;
+        setEmbeddedSubs(streams);
+        const firstText = streams.find((s) => s.isText);
+        if (firstText) setSelectedSubStream(firstText.streamIndex);
+      })
+      .catch(() => {
+        if (!cancelled) setEmbeddedSubs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [videoPath]);
 
   useEffect(() => {
     if (!sessionHydratedRef.current || running) return;
@@ -550,12 +596,56 @@ export default function App() {
         Boolean(target?.closest(".ant-select"));
       if (isEditing) return;
 
-      if (e.code === "Space") {
+      const keyLower = e.key.toLowerCase();
+      if (e.code === "Space" || (!e.ctrlKey && !e.metaKey && !e.altKey && keyLower === "k")) {
         e.preventDefault();
         togglePlayPause();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && keyLower === "z") {
+        e.preventDefault();
+        handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && keyLower === "y") {
+        e.preventDefault();
+        handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && keyLower === "z") {
         e.preventDefault();
         handleUndo();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && keyLower === "j") {
+        e.preventDefault();
+        seekVideo(currentTime - 2);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && keyLower === "l") {
+        e.preventDefault();
+        seekVideo(currentTime + 2);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        seekVideo(currentTime - (e.shiftKey ? 5 : 0.5));
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        seekVideo(currentTime + (e.shiftKey ? 5 : 0.5));
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+        filteredRows.length > 0
+      ) {
+        e.preventDefault();
+        const curPos = filteredRows.findIndex((item) => item.idx === activeIndex);
+        const nextPos =
+          curPos < 0
+            ? e.key === "ArrowDown"
+              ? 0
+              : filteredRows.length - 1
+            : Math.max(
+                0,
+                Math.min(
+                  filteredRows.length - 1,
+                  curPos + (e.key === "ArrowDown" ? 1 : -1),
+                ),
+              );
+        const targetItem = filteredRows[nextPos];
+        if (targetItem) {
+          selectAndScrollRow(targetItem.idx);
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -588,13 +678,31 @@ export default function App() {
 
   function pushUndoSnapshot(snapshot: Segment[]) {
     setUndoStack((prev) => [...prev.slice(-24), snapshot.map((s) => ({ ...s }))]);
+    setRedoStack([]);
+  }
+
+  function clearUndoHistory() {
+    setUndoStack([]);
+    setRedoStack([]);
   }
 
   function handleUndo() {
     setUndoStack((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
+      setRedoStack((r) => [...r.slice(-24), segments.map((s) => ({ ...s }))]);
       setSegments(last);
+      setPreviewMeta({});
+      return prev.slice(0, -1);
+    });
+  }
+
+  function handleRedo() {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[prev.length - 1];
+      setUndoStack((u) => [...u.slice(-24), segments.map((s) => ({ ...s }))]);
+      setSegments(next);
       setPreviewMeta({});
       return prev.slice(0, -1);
     });
@@ -648,6 +756,12 @@ export default function App() {
     if (typeof saved.subtitleMarginV === "number") {
       setSubtitleMarginV(saved.subtitleMarginV);
     }
+    if (typeof saved.subtitleBox === "boolean") {
+      setSubtitleBox(saved.subtitleBox);
+    }
+    if (saved.subtitlePosition === "top" || saved.subtitlePosition === "bottom") {
+      setSubtitlePosition(saved.subtitlePosition);
+    }
 
     if (saved.translatedJsonPath) {
       try {
@@ -656,7 +770,7 @@ export default function App() {
         });
         const loaded = Array.isArray(data.segments) ? data.segments : [];
         skipNextAutoSaveRef.current = true;
-        setUndoStack([]);
+        clearUndoHistory();
         setPreviewMeta({});
         setSegments(loaded);
         syncSpeakerDefaults(loaded);
@@ -684,7 +798,8 @@ export default function App() {
     setFinishedVideo("");
     setFinishedSubtitles("");
     setSegments([]);
-    setUndoStack([]);
+    clearUndoHistory();
+  setRedoStack([]);
     setPreviewMeta({});
     setActiveIndex(null);
     setCurrentStep(0);
@@ -737,7 +852,7 @@ export default function App() {
         { path: selected },
       );
       const loaded = Array.isArray(data.segments) ? data.segments : [];
-      setUndoStack([]);
+      clearUndoHistory();
       setPreviewMeta({});
       setTranslatedJsonPath(selected);
       setSegments(loaded);
@@ -754,6 +869,75 @@ export default function App() {
     }
   }
 
+  function applyImportedSubtitles(res: SubtitleImportResult, originLabel: string) {
+    const loaded = Array.isArray(res.segments) ? res.segments : [];
+    clearUndoHistory();
+    setPreviewMeta({});
+    setTranslatedJsonPath(res.translatedJson);
+    setSegments(loaded);
+    syncSpeakerDefaults(loaded);
+    setCurrentStep(2);
+    setStatusLabel(
+      res.mode === "khmer"
+        ? `Imported ${loaded.length} Khmer cue(s) from ${originLabel} (ready for TTS)`
+        : `Imported & translated ${loaded.length} cue(s) from ${originLabel} (M1 ASR skipped)`,
+    );
+    setErrorMsg("");
+  }
+
+  async function handleImportSubtitleFile() {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "Subtitles", extensions: ["srt", "vtt", "ass", "ssa"] }],
+    });
+    if (typeof selected !== "string") return;
+
+    setImportingSubs(true);
+    setErrorMsg("");
+    setStatusLabel(`Importing ${getBaseName(selected)}...`);
+    try {
+      const res = await invoke<SubtitleImportResult>("import_subtitle_file", {
+        subtitlePath: selected,
+        videoPath: videoPath.trim() || null,
+        subMode: "auto",
+        translateBackend,
+        sourceLang: sourceLang === "auto" ? null : sourceLang,
+        glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
+        llmConfig: resolvedLlmPayload,
+      });
+      applyImportedSubtitles(res, getBaseName(selected));
+    } catch (err) {
+      setErrorMsg(String(err));
+      setStatusLabel("Subtitle import failed");
+    } finally {
+      setImportingSubs(false);
+    }
+  }
+
+  async function handleImportEmbeddedTrack(streamIndex: number) {
+    if (!videoPath.trim()) return;
+    setImportingSubs(true);
+    setErrorMsg("");
+    setStatusLabel(`Extracting subtitle track #${streamIndex}...`);
+    try {
+      const res = await invoke<SubtitleImportResult>("extract_embedded_subtitle", {
+        videoPath: videoPath.trim(),
+        streamIndex,
+        subMode: "auto",
+        translateBackend,
+        sourceLang: sourceLang === "auto" ? null : sourceLang,
+        glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
+        llmConfig: resolvedLlmPayload,
+      });
+      applyImportedSubtitles(res, `embedded track #${streamIndex}`);
+    } catch (err) {
+      setErrorMsg(String(err));
+      setStatusLabel("Embedded subtitle extract failed");
+    } finally {
+      setImportingSubs(false);
+    }
+  }
+
   async function runPipeline(mode: "full" | "prepare" | "render") {
     if (!videoPath.trim()) {
       setErrorMsg("Please choose an input video first.");
@@ -761,13 +945,17 @@ export default function App() {
     }
 
     setRunning(true);
+    setRunningMode(mode);
+    setCanRetryTranslate(false);
     setErrorMsg("");
     if (mode !== "render") {
       setFinishedVideo("");
       setMonitorMode("original");
     }
     setFinishedSubtitles("");
-    setCurrentStep(mode === "render" ? 2 : 0);
+    const initStep = mode === "render" ? 2 : 0;
+    latestStepRef.current = initStep;
+    setCurrentStep(initStep);
     setStatusLabel(
       mode === "prepare"
         ? "Transcribing & translating..."
@@ -817,12 +1005,15 @@ export default function App() {
           burnSubtitles,
           subtitleFontSize,
           subtitleMarginV,
+          subtitleBox,
+          subtitlePosition,
         },
       });
 
       if (mode === "prepare") {
         const loaded = result.segments ?? [];
-        setUndoStack([]);
+        clearUndoHistory();
+  setRedoStack([]);
         setPreviewMeta({});
         setTranslatedJsonPath(result.translatedJson ?? "");
         setSegments(loaded);
@@ -841,10 +1032,16 @@ export default function App() {
       }
     } catch (err) {
       setErrorMsg(String(err));
-      setStatusLabel("Failed");
+      if (mode === "prepare" && latestStepRef.current >= 2) {
+        setCanRetryTranslate(true);
+        setStatusLabel("Translation failed (Stage 1 cached)");
+      } else {
+        setStatusLabel("Failed");
+      }
       setShowLogsDrawer(true);
     } finally {
       setRunning(false);
+      setRunningMode(null);
     }
   }
 
@@ -1089,6 +1286,52 @@ export default function App() {
     } finally {
       setPreviewingIdx(null);
     }
+  }
+
+  function openSettings(tab: SettingsTabKey = "general") {
+    setSettingsTab(tab);
+    setShowSettingsModal(true);
+  }
+
+  function handleClearRecentSessions() {
+    setRecentSessions([]);
+    try {
+      localStorage.removeItem("khmer-dub-recent-projects");
+    } catch {
+      // ignore storage errors
+    }
+    setStatusLabel("Cleared recent projects");
+  }
+
+  function handleResetStudioDefaults() {
+    setAsrModel("base");
+    setSourceLang("auto");
+    setDiarize(false);
+    setNumSpeakers("");
+    setTranslateBackend("mymemory");
+    setTtsBackend("edge");
+    setTtsVoice(EDGE_VOICES[0].id);
+    setFitGaps(true);
+    setNormalizeDub(false);
+    setDuck(false);
+    setRemoveVocals(false);
+    setSubtitleFormat("none");
+    setDualSubtitles(false);
+    setBurnSubtitles(false);
+    setSubtitleBox(false);
+    setSubtitlePosition("bottom");
+    setShowSubtitleOverlay(true);
+    setDockCollapsed(false);
+    setStatusLabel("Reset studio defaults");
+  }
+
+  function handleRecheckEnvironment() {
+    setSetupChecking(true);
+    setSetupError("");
+    void invoke<EnvStatus>("check_environment")
+      .then((status) => setEnvStatus(status))
+      .catch((err) => setSetupError(String(err)))
+      .finally(() => setSetupChecking(false));
   }
 
   async function handleRevealPath(path: string) {
@@ -1360,6 +1603,7 @@ export default function App() {
     handlePickVideo,
     runPipeline,
     handleLoadTranslatedJson,
+    handleImportSubtitleFile,
   });
   rowActionsRef.current = {
     updateSegment,
@@ -1371,6 +1615,7 @@ export default function App() {
     handlePickVideo,
     runPipeline,
     handleLoadTranslatedJson,
+    handleImportSubtitleFile,
   };
 
   const handleSelectRow = useCallback((idx: number) => {
@@ -1384,6 +1629,9 @@ export default function App() {
   }, []);
   const handleLoadJsonStable = useCallback(() => {
     void rowActionsRef.current.handleLoadTranslatedJson();
+  }, []);
+  const handleImportSubtitleStable = useCallback(() => {
+    void rowActionsRef.current.handleImportSubtitleFile();
   }, []);
   const handleOpenLogsStable = useCallback(() => {
     setShowLogsDrawer(true);
@@ -1571,7 +1819,8 @@ export default function App() {
           path: item.translatedJson,
         });
         const loaded = Array.isArray(data.segments) ? data.segments : [];
-        setUndoStack([]);
+        clearUndoHistory();
+  setRedoStack([]);
         setPreviewMeta({});
         setTranslatedJsonPath(item.translatedJson);
         setSegments(loaded);
@@ -1603,6 +1852,7 @@ export default function App() {
     setBatchStopRequested(false);
     setBatchRunning(true);
     setRunning(true);
+    setRunningMode(batchMode);
     setErrorMsg("");
 
     let doneCount = 0;
@@ -1680,7 +1930,8 @@ export default function App() {
         );
 
         if (batchMode === "prepare" && result.segments) {
-          setUndoStack([]);
+          clearUndoHistory();
+  setRedoStack([]);
           setPreviewMeta({});
           setTranslatedJsonPath(result.translatedJson ?? "");
           setSegments(result.segments);
@@ -1708,6 +1959,7 @@ export default function App() {
 
     setBatchRunning(false);
     setRunning(false);
+    setRunningMode(null);
     setBatchStopRequested(false);
     setStatusLabel(
       batchStopRef.current
@@ -1858,9 +2110,20 @@ export default function App() {
               <Button
                 icon={<FileTextOutlined />}
                 onClick={handleLoadTranslatedJson}
-                disabled={running}
+                disabled={running || importingSubs}
               >
                 Load JSON
+              </Button>
+            </Tooltip>
+
+            <Tooltip title="Import existing .srt, .vtt, or .ass subtitles (skips ASR)">
+              <Button
+                icon={<FileTextOutlined />}
+                loading={importingSubs}
+                onClick={handleImportSubtitleFile}
+                disabled={running}
+              >
+                Import Sub
               </Button>
             </Tooltip>
 
@@ -1969,11 +2232,11 @@ export default function App() {
               />
             </Tooltip>
 
-            <Tooltip title="Project Paths & Environment">
+            <Tooltip title="Studio Settings, Paths & Environment">
               <Button
                 icon={<SettingOutlined />}
                 danger={Boolean(missingDeps)}
-                onClick={() => setShowSettingsModal(true)}
+                onClick={() => openSettings("general")}
                 aria-label="Settings"
               />
             </Tooltip>
@@ -1984,7 +2247,7 @@ export default function App() {
                   icon={<CloudDownloadOutlined />}
                   type="primary"
                   ghost
-                  onClick={() => setShowSettingsModal(true)}
+                  onClick={() => openSettings("runtime")}
                 >
                   v{updateInfo.latestVersion}
                 </Button>
@@ -2173,11 +2436,15 @@ export default function App() {
                         >
                           <div
                             className="stage-subtitle-overlay"
-                            style={{ bottom: `${scaledMargin}px` }}
+                            style={
+                              subtitlePosition === "top"
+                                ? { top: `${scaledMargin}px`, bottom: "auto" }
+                                : { bottom: `${scaledMargin}px`, top: "auto" }
+                            }
                           >
                             {activePlaybackSegment.km_text.trim() && (
                               <div
-                                className={`sub-km ${burnSubtitles ? "sub-km-burn" : ""}`}
+                                className={`sub-km ${burnSubtitles && !subtitleBox ? "sub-km-burn" : ""}`}
                                 style={{ fontSize: `${scaledFont}px` }}
                               >
                                 {activePlaybackSegment.km_text}
@@ -2186,7 +2453,7 @@ export default function App() {
                             {dualSubtitles &&
                               activePlaybackSegment.source_text.trim() && (
                                 <div
-                                  className={`sub-src ${burnSubtitles ? "sub-src-burn" : ""}`}
+                                  className={`sub-src ${burnSubtitles && !subtitleBox ? "sub-src-burn" : ""}`}
                                   style={{
                                     fontSize: `${Math.max(10, Math.round(scaledFont * 0.78))}px`,
                                   }}
@@ -2332,7 +2599,7 @@ export default function App() {
                           LLM_PROVIDER_DEFAULTS[llmConfig.provider].needsKey &&
                           !llmConfig.apiKey.trim()
                         }
-                        onClick={() => setShowSettingsModal(true)}
+                        onClick={() => openSettings("llm")}
                       >
                         LLM
                       </Button>
@@ -2363,23 +2630,64 @@ export default function App() {
               </Space>
 
               <Space size={6}>
-                <Button
-                  size="small"
-                  onClick={() => void runPipeline("full")}
-                  disabled={running || !videoPath.trim()}
-                >
-                  1-Click Dub
-                </Button>
-                <Button
-                  size="small"
-                  type="primary"
-                  icon={<ThunderboltOutlined />}
-                  loading={running}
-                  disabled={!videoPath.trim()}
-                  onClick={() => void runPipeline("prepare")}
-                >
-                  Transcribe
-                </Button>
+                {segments.length === 0 ? (
+                  <>
+                    <Button
+                      size="small"
+                      loading={running && runningMode === "full"}
+                      onClick={() => void runPipeline("full")}
+                      disabled={running || !videoPath.trim()}
+                    >
+                      1-Click Dub
+                    </Button>
+                    <Tooltip
+                      title={
+                        canRetryTranslate
+                          ? "Retry Khmer translation using cached Stage 1 transcript (skips Whisper ASR)"
+                          : "Extract speech (Whisper) and translate into Khmer lines (M1–M2)"
+                      }
+                    >
+                      <Button
+                        size="small"
+                        type="primary"
+                        icon={<ThunderboltOutlined />}
+                        loading={running && runningMode === "prepare"}
+                        disabled={running || !videoPath.trim()}
+                        onClick={() => void runPipeline("prepare")}
+                      >
+                        {canRetryTranslate
+                          ? "Retry Translate"
+                          : "Transcribe & Translate"}
+                      </Button>
+                    </Tooltip>
+                  </>
+                ) : (
+                  <>
+                    <Tooltip title="Re-run speech transcription & Khmer translation from video (overwrites current lines)">
+                      <Button
+                        size="small"
+                        icon={<ThunderboltOutlined />}
+                        loading={running && runningMode === "prepare"}
+                        disabled={running || !videoPath.trim()}
+                        onClick={() => void runPipeline("prepare")}
+                      >
+                        Re-transcribe
+                      </Button>
+                    </Tooltip>
+                    <Tooltip title="Save edits and render dubbed MP4 (M3–M4)">
+                      <Button
+                        size="small"
+                        type="primary"
+                        icon={<CloudUploadOutlined />}
+                        loading={running && runningMode === "render"}
+                        disabled={running || !videoPath.trim()}
+                        onClick={() => void runPipeline("render")}
+                      >
+                        Render Dub
+                      </Button>
+                    </Tooltip>
+                  </>
+                )}
               </Space>
             </div>
 
@@ -2486,6 +2794,15 @@ export default function App() {
                   title="Undo last segment edit (Ctrl+Z)"
                 >
                   Undo
+                </Button>
+                <Button
+                  size="small"
+                  icon={<RedoOutlined />}
+                  onClick={handleRedo}
+                  disabled={running || retranslating || redoStack.length === 0}
+                  title="Redo segment edit (Ctrl+Y / Ctrl+Shift+Z)"
+                >
+                  Redo
                 </Button>
                 <Button
                   size="small"
@@ -2612,6 +2929,35 @@ export default function App() {
 
             {/* SEGMENT TABLE */}
             <div className="table-wrap">
+              {embeddedSubs.some((s) => s.isText) && segments.length === 0 && !running && (
+                <div className="table-render-banner">
+                  <FileTextOutlined />
+                  <span>
+                    Found {embeddedSubs.filter((s) => s.isText).length} embedded subtitle track(s) in video:
+                  </span>
+                  <Select
+                    size="small"
+                    value={selectedSubStream}
+                    onChange={setSelectedSubStream}
+                    style={{ minWidth: 165 }}
+                    options={embeddedSubs
+                      .filter((s) => s.isText)
+                      .map((s) => ({
+                        value: s.streamIndex,
+                        label: `#${s.streamIndex} ${s.language || "und"} (${s.codecName})${s.title ? ` - ${s.title}` : ""}`,
+                      }))}
+                  />
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={importingSubs}
+                    onClick={() => void handleImportEmbeddedTrack(selectedSubStream)}
+                  >
+                    Import Track (Skip ASR)
+                  </Button>
+                </div>
+              )}
+
               {running && segments.length > 0 && (
                 <div className="table-render-banner">
                   <SyncOutlined spin />
@@ -2662,6 +3008,7 @@ export default function App() {
                 onPickVideo={handlePickVideoStable}
                 onTranscribe={handleTranscribeStable}
                 onLoadJson={handleLoadJsonStable}
+                onImportSubtitle={handleImportSubtitleStable}
                 onOpenLogs={handleOpenLogsStable}
                 onResetFilters={handleResetFiltersStable}
                 onSelect={handleSelectRow}
@@ -2724,6 +3071,10 @@ export default function App() {
                 onSubtitleFontSizeChange={setSubtitleFontSize}
                 subtitleMarginV={subtitleMarginV}
                 onSubtitleMarginVChange={setSubtitleMarginV}
+                subtitleBox={subtitleBox}
+                onSubtitleBoxChange={setSubtitleBox}
+                subtitlePosition={subtitlePosition}
+                onSubtitlePositionChange={setSubtitlePosition}
                 onSeek={seekVideo}
                 onSelectSegment={(idx) => selectAndScrollRow(idx)}
                 onUpdateSegmentTiming={updateSegmentTiming}
@@ -2796,235 +3147,80 @@ export default function App() {
         </Drawer>
 
         {/* ANT DESIGN SETTINGS MODAL */}
-        <Modal
-          title="Project Paths & Runtime Environment"
+        <SettingsModal
           open={showSettingsModal}
-          onCancel={() => setShowSettingsModal(false)}
-          footer={[
-            <Button
-              key="close"
-              type="primary"
-              onClick={() => setShowSettingsModal(false)}
-            >
-              Done
-            </Button>,
-          ]}
-        >
-          <Space orientation="vertical" size={14} style={{ width: "100%" }}>
-            <div>
-              <Typography.Text strong style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
-                Input Video
-              </Typography.Text>
-              <Space.Compact style={{ width: "100%" }}>
-                <Input
-                  value={videoPath}
-                  onChange={(e) => setVideoPath(e.target.value)}
-                  placeholder="Select source video..."
-                  disabled={running}
-                />
-                <Button onClick={handlePickVideo} disabled={running}>
-                  Browse
-                </Button>
-              </Space.Compact>
-            </div>
-
-            <div>
-              <Typography.Text strong style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
-                Output MP4 Path
-              </Typography.Text>
-              <Space.Compact style={{ width: "100%" }}>
-                <Input
-                  value={outputPath}
-                  onChange={(e) => setOutputPath(e.target.value)}
-                  placeholder="Default: <video>_dubbed_km.mp4"
-                  disabled={running}
-                />
-                <Button onClick={handlePickOutput} disabled={running}>
-                  Save As
-                </Button>
-              </Space.Compact>
-            </div>
-
-            {translatedJsonPath && (
-              <div>
-                <Typography.Text strong style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
-                  Active Translated JSON
-                </Typography.Text>
-                <Typography.Text code style={{ fontSize: 11, wordBreak: "break-all" }}>
-                  {translatedJsonPath}
-                </Typography.Text>
-              </div>
-            )}
-
-            {envStatus && (
-              <Descriptions size="small" bordered column={1}>
-                <Descriptions.Item label="Pipeline Scripts">
-                  <Tag color={envStatus.pipelineOk ? "success" : "error"}>
-                    {envStatus.pipelineOk ? "OK" : "Missing"}
-                  </Tag>
-                </Descriptions.Item>
-                <Descriptions.Item label="Python ML Runtime">
-                  <Tag color={envStatus.pythonOk ? "success" : "error"}>
-                    {envStatus.pythonOk ? "OK" : "Missing"}
-                  </Tag>
-                </Descriptions.Item>
-                <Descriptions.Item label="FFmpeg Binary">
-                  <Tag color={envStatus.ffmpegOk ? "success" : "error"}>
-                    {envStatus.ffmpegOk ? "OK" : "Missing"}
-                  </Tag>
-                </Descriptions.Item>
-                <Descriptions.Item label="Python Path">
-                  <Typography.Text code style={{ fontSize: 11, wordBreak: "break-all" }}>
-                    {envStatus.pythonPath}
-                  </Typography.Text>
-                </Descriptions.Item>
-              </Descriptions>
-            )}
-
-            <Button
-              size="small"
-              onClick={() => {
-                setShowSettingsModal(false);
-                setShowSetupWizard(true);
-              }}
-            >
-              Open Runtime & Dependency Setup Wizard
-            </Button>
-
-            <div
-              style={{
-                borderTop: "1px solid var(--border)",
-                paddingTop: 12,
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <Typography.Text strong style={{ fontSize: 13 }}>
-                AI LLM Translation (Context-Aware Khmer)
-              </Typography.Text>
-              <Space wrap size={8} style={{ width: "100%" }}>
-                <Select
-                  value={llmConfig.provider}
-                  disabled={running}
-                  style={{ width: 185 }}
-                  onChange={(nextProvider) => {
-                    const defaults = LLM_PROVIDER_DEFAULTS[nextProvider];
-                    setLlmConfig((prev) => ({
-                      ...prev,
-                      provider: nextProvider,
-                      baseUrl: defaults.baseUrl,
-                      model: defaults.model,
-                    }));
-                  }}
-                  options={Object.entries(LLM_PROVIDER_DEFAULTS).map(
-                    ([value, info]) => ({
-                      value,
-                      label: info.label,
-                    }),
-                  )}
-                />
-                <Select
-                  value={llmConfig.tone}
-                  disabled={running}
-                  style={{ width: 220 }}
-                  onChange={(tone) =>
-                    setLlmConfig((prev) => ({ ...prev, tone }))
-                  }
-                  options={[...LLM_TONE_OPTIONS]}
-                />
-              </Space>
-
-              <Input
-                size="small"
-                addonBefore="Model"
-                value={llmConfig.model}
-                disabled={running}
-                onChange={(e) =>
-                  setLlmConfig((prev) => ({ ...prev, model: e.target.value }))
-                }
-                placeholder={LLM_PROVIDER_DEFAULTS[llmConfig.provider].model}
-              />
-
-              <Input
-                size="small"
-                addonBefore="Endpoint"
-                value={llmConfig.baseUrl}
-                disabled={running}
-                onChange={(e) =>
-                  setLlmConfig((prev) => ({ ...prev, baseUrl: e.target.value }))
-                }
-                placeholder={LLM_PROVIDER_DEFAULTS[llmConfig.provider].baseUrl}
-              />
-
-              <Input.Password
-                size="small"
-                addonBefore="API Key"
-                value={llmConfig.apiKey}
-                disabled={running}
-                onChange={(e) =>
-                  setLlmConfig((prev) => ({ ...prev, apiKey: e.target.value }))
-                }
-                placeholder={
-                  llmConfig.provider === "ollama"
-                    ? "Optional for local Ollama"
-                    : "Stored locally on this machine"
-                }
-              />
-            </div>
-
-            <div
-              style={{
-                borderTop: "1px solid var(--border)",
-                paddingTop: 12,
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              <Space style={{ justifyContent: "space-between", width: "100%" }}>
-                <Typography.Text strong style={{ fontSize: 13 }}>
-                  App Updates (GitHub Releases)
-                </Typography.Text>
-                <Button
-                  size="small"
-                  icon={<SyncOutlined />}
-                  loading={checkingUpdate}
-                  onClick={() => void handleCheckForUpdates()}
-                >
-                  Check for Updates
-                </Button>
-              </Space>
-
-              <Space wrap size={8} style={{ justifyContent: "space-between", width: "100%" }}>
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  Current: v{updateInfo?.currentVersion || "0.1.0"}
-                  {updateInfo
-                    ? updateInfo.updateAvailable
-                      ? ` · New: v${updateInfo.latestVersion}`
-                      : " (Latest)"
-                    : ""}
-                </Typography.Text>
-                {updateInfo?.updateAvailable && updateInfo.downloadUrl && (
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<CloudDownloadOutlined />}
-                    loading={installingUpdate}
-                    onClick={() => void handleInstallUpdate()}
-                  >
-                    Download &amp; Install v{updateInfo.latestVersion}
-                  </Button>
-                )}
-              </Space>
-              {updateInfo?.updateAvailable && updateInfo.notes && (
-                <Typography.Text type="secondary" style={{ fontSize: 11, whiteSpace: "pre-wrap" }}>
-                  {updateInfo.notes}
-                </Typography.Text>
-              )}
-            </div>
-          </Space>
-        </Modal>
+          activeTab={settingsTab}
+          onTabChange={setSettingsTab}
+          onClose={() => setShowSettingsModal(false)}
+          running={running}
+          theme={theme}
+          onThemeChange={setTheme}
+          showSubtitleOverlay={showSubtitleOverlay}
+          onShowSubtitleOverlayChange={setShowSubtitleOverlay}
+          dockCollapsed={dockCollapsed}
+          onDockCollapsedChange={setDockCollapsed}
+          asrModel={asrModel}
+          onAsrModelChange={setAsrModel}
+          sourceLang={sourceLang}
+          onSourceLangChange={setSourceLang}
+          diarize={diarize}
+          onDiarizeChange={setDiarize}
+          numSpeakers={numSpeakers}
+          onNumSpeakersChange={setNumSpeakers}
+          translateBackend={translateBackend}
+          onTranslateBackendChange={setTranslateBackend}
+          ttsBackend={ttsBackend}
+          onTtsBackendChange={setTtsBackend}
+          ttsVoice={ttsVoice}
+          onTtsVoiceChange={setTtsVoice}
+          fitGaps={fitGaps}
+          onFitGapsChange={setFitGaps}
+          normalizeDub={normalizeDub}
+          onNormalizeDubChange={setNormalizeDub}
+          duck={duck}
+          onDuckChange={setDuck}
+          removeVocals={removeVocals}
+          onRemoveVocalsChange={setRemoveVocals}
+          subtitleFormat={subtitleFormat}
+          onSubtitleFormatChange={setSubtitleFormat}
+          dualSubtitles={dualSubtitles}
+          onDualSubtitlesChange={setDualSubtitles}
+          burnSubtitles={burnSubtitles}
+          onBurnSubtitlesChange={setBurnSubtitles}
+          subtitleBox={subtitleBox}
+          onSubtitleBoxChange={setSubtitleBox}
+          subtitlePosition={subtitlePosition}
+          onSubtitlePositionChange={setSubtitlePosition}
+          onResetStudioDefaults={handleResetStudioDefaults}
+          videoPath={videoPath}
+          onVideoPathChange={setVideoPath}
+          outputPath={outputPath}
+          onOutputPathChange={setOutputPath}
+          translatedJsonPath={translatedJsonPath}
+          finishedVideo={finishedVideo}
+          onPickVideo={() => void handlePickVideo()}
+          onPickOutput={() => void handlePickOutput()}
+          onLoadJson={() => void handleLoadTranslatedJson()}
+          onRevealPath={(p) => void handleRevealPath(p)}
+          recentCount={recentSessions.length}
+          glossaryCount={glossaryEntries.length}
+          onClearRecentSessions={handleClearRecentSessions}
+          onClearSession={handleClearSession}
+          llmConfig={llmConfig}
+          onLlmConfigChange={setLlmConfig}
+          envStatus={envStatus}
+          setupChecking={setupChecking}
+          onRecheckEnv={handleRecheckEnvironment}
+          onOpenSetupWizard={() => {
+            setShowSettingsModal(false);
+            setShowSetupWizard(true);
+          }}
+          updateInfo={updateInfo}
+          checkingUpdate={checkingUpdate}
+          installingUpdate={installingUpdate}
+          onCheckForUpdates={() => void handleCheckForUpdates()}
+          onInstallUpdate={() => void handleInstallUpdate()}
+        />
 
         {/* ANT DESIGN BATCH FOLDER QUEUE DRAWER */}
         <BatchQueueDrawer
@@ -3092,14 +3288,7 @@ export default function App() {
           setupLogs={setupLogs}
           setupError={setupError}
           onClose={() => setShowSetupWizard(false)}
-          onRecheck={() => {
-            setSetupChecking(true);
-            setSetupError("");
-            void invoke<EnvStatus>("check_environment")
-              .then((status) => setEnvStatus(status))
-              .catch((err) => setSetupError(String(err)))
-              .finally(() => setSetupChecking(false));
-          }}
+          onRecheck={handleRecheckEnvironment}
           onInstallPython={() => {
             setSetupInstalling("python");
             setSetupError("");
@@ -3117,6 +3306,18 @@ export default function App() {
             setSetupError("");
             setSetupLogs((prev) => [...prev, "Starting FFmpeg installation via winget..."]);
             void invoke<EnvStatus>("install_ffmpeg_winget")
+              .then((status) => setEnvStatus(status))
+              .catch((err) => setSetupError(String(err)))
+              .finally(() => setSetupInstalling(null));
+          }}
+          onInstallCuda={() => {
+            setSetupInstalling("cuda");
+            setSetupError("");
+            setSetupLogs((prev) => [
+              ...prev,
+              "Installing PyTorch CUDA runtime and onnxruntime-gpu...",
+            ]);
+            void invoke<EnvStatus>("install_cuda_runtime")
               .then((status) => setEnvStatus(status))
               .catch((err) => setSetupError(String(err)))
               .finally(() => setSetupInstalling(null));

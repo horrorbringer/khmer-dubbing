@@ -33,6 +33,8 @@ export interface EnvStatus {
   projectRoot: string;
   missingPackages: string[];
   setupHint: string;
+  gpuName: string;
+  cudaOk: boolean;
 }
 
 export interface SetupEvent {
@@ -50,6 +52,23 @@ export interface PreviewResult {
 
 export interface RetranslateResult {
   translatedJson: string;
+  backend: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+  segments: Segment[];
+}
+
+export interface EmbeddedSubtitleStream {
+  streamIndex: number;
+  codecName: string;
+  language: string;
+  title: string;
+  isText: boolean;
+}
+
+export interface SubtitleImportResult {
+  translatedJson: string;
+  mode: string;
   backend: string;
   sourceLanguage: string;
   targetLanguage: string;
@@ -143,6 +162,8 @@ export interface StudioSession {
   burnSubtitles: boolean;
   subtitleFontSize: number;
   subtitleMarginV: number;
+  subtitleBox?: boolean;
+  subtitlePosition?: "bottom" | "top";
 }
 
 export const LLM_TONE_OPTIONS = [

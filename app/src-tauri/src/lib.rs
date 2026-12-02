@@ -26,6 +26,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_sub_position() -> String {
+    "bottom".to_string()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DubbingOptions {
@@ -60,6 +64,10 @@ pub struct DubbingOptions {
     pub subtitle_font_size: u32,
     #[serde(default = "default_sub_margin_v")]
     pub subtitle_margin_v: u32,
+    #[serde(default)]
+    pub subtitle_box: bool,
+    #[serde(default = "default_sub_position")]
+    pub subtitle_position: String,
     #[serde(default = "default_true")]
     pub fit_gaps: bool,
 }
@@ -94,6 +102,27 @@ pub struct BatchPreviewItemResult {
 #[serde(rename_all = "camelCase")]
 pub struct RetranslateResult {
     pub translated_json: String,
+    pub backend: String,
+    pub source_language: String,
+    pub target_language: String,
+    pub segments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedSubtitleStream {
+    pub stream_index: usize,
+    pub codec_name: String,
+    pub language: String,
+    pub title: String,
+    pub is_text: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleImportResult {
+    pub translated_json: String,
+    pub mode: String,
     pub backend: String,
     pub source_language: String,
     pub target_language: String,
@@ -155,6 +184,8 @@ pub struct EnvStatus {
     pub project_root: String,
     pub missing_packages: Vec<String>,
     pub setup_hint: String,
+    pub gpu_name: String,
+    pub cuda_ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -428,6 +459,13 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         args.push(options.subtitle_font_size.to_string());
         args.push("--subtitle-margin-v".to_string());
         args.push(options.subtitle_margin_v.to_string());
+        if options.subtitle_box {
+            args.push("--subtitle-box".to_string());
+        }
+        if options.subtitle_position == "top" {
+            args.push("--subtitle-position".to_string());
+            args.push("top".to_string());
+        }
     }
     args
 }
@@ -528,15 +566,22 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
         .map_err(|e| format!("Failed waiting for Python process: {e}"))?;
 
     if !status.success() {
-        let tail = stderr_lines
-            .into_iter()
-            .rev()
-            .take(8)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
+        let tail = if let Some(err_idx) = stderr_lines
+            .iter()
+            .rposition(|line| line.trim_start().starts_with("Error:"))
+        {
+            stderr_lines[err_idx..].join("\n")
+        } else {
+            stderr_lines
+                .into_iter()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         return Err(if tail.is_empty() {
             format!("Pipeline exited with status {status}")
         } else {
@@ -559,7 +604,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
     })
 }
 
-const ENV_PACKAGE_CHECK_CODE: &str = "import importlib.util, json; pkgs=['faster_whisper','ctranslate2','deep_translator','edge_tts','gtts','httpx','torch','transformers','sentencepiece','audioread','audio_separator']; print(json.dumps([p for p in pkgs if importlib.util.find_spec(p) is None]))";
+const ENV_PACKAGE_CHECK_CODE: &str = "import ctypes, importlib.util, json, sys\npkgs=['faster_whisper','ctranslate2','deep_translator','edge_tts','gtts','httpx','torch','transformers','sentencepiece','audioread','audio_separator']\nmissing=[p for p in pkgs if importlib.util.find_spec(p) is None]\nct2_cuda=False\ntry:\n from pipeline.device import get_ctranslate2_cuda_count\n ct2_cuda=get_ctranslate2_cuda_count()>0\nexcept Exception:\n try:\n  import ctranslate2\n  ct2_cuda=ctranslate2.get_cuda_device_count()>0\n  if ct2_cuda and sys.platform=='win32':\n   try:\n    ctypes.WinDLL('cublas64_12.dll')\n   except OSError:\n    ct2_cuda=False\n except Exception:\n  pass\ntorch_cuda=False\nif not ct2_cuda:\n try:\n  import torch\n  torch_cuda=bool(torch.cuda.is_available())\n except Exception:\n  pass\nprint(json.dumps({'missing':missing,'cuda':ct2_cuda or torch_cuda}))";
 const CORE_REQUIRED_PACKAGES: [&str; 5] = [
     "faster_whisper",
     "deep_translator",
@@ -567,6 +612,23 @@ const CORE_REQUIRED_PACKAGES: [&str; 5] = [
     "gtts",
     "httpx",
 ];
+
+fn detect_nvidia_gpu_name(augmented_path: &std::ffi::OsStr) -> String {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=name", "--format=csv,noheader"])
+        .env("PATH", augmented_path);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    match cmd.output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
 
 fn inspect_environment(app: Option<&AppHandle>) -> EnvStatus {
     let root = find_project_root(app);
@@ -587,20 +649,32 @@ fn inspect_environment(app: Option<&AppHandle>) -> EnvStatus {
     };
 
     let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+    let gpu_name = detect_nvidia_gpu_name(&augmented_path);
 
     let mut py_cmd = Command::new(&python_path);
     py_cmd
         .arg("-c")
         .arg(ENV_PACKAGE_CHECK_CODE)
         .env("PATH", &augmented_path);
+    if !project_root_str.is_empty() {
+        py_cmd.env("PYTHONPATH", &project_root_str);
+    }
     #[cfg(target_os = "windows")]
     py_cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let (python_found, missing_packages) = match py_cmd.output() {
+    let (python_found, missing_packages, cuda_ok) = match py_cmd.output() {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let parsed = serde_json::from_str::<Vec<String>>(stdout.trim()).unwrap_or_default();
-            (true, parsed)
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                let missing = parsed
+                    .get("missing")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let cuda = parsed.get("cuda").and_then(|v| v.as_bool()).unwrap_or(false);
+                (true, missing, cuda)
+            } else {
+                (true, vec![], false)
+            }
         }
         _ => (
             false,
@@ -608,6 +682,7 @@ fn inspect_environment(app: Option<&AppHandle>) -> EnvStatus {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            false,
         ),
     };
 
@@ -645,6 +720,15 @@ fn inspect_environment(app: Option<&AppHandle>) -> EnvStatus {
             "Core pipeline ready. Optional packages not installed: {}.",
             missing_packages.join(", ")
         )
+    } else if !gpu_name.is_empty() && !cuda_ok {
+        format!(
+            "Runtime ready on CPU. NVIDIA GPU ({gpu_name}) detected—enable CUDA acceleration for faster Whisper/NLLB/TTS."
+        )
+    } else if cuda_ok {
+        format!(
+            "All runtime dependencies ready with CUDA acceleration ({}).",
+            if gpu_name.is_empty() { "NVIDIA GPU" } else { gpu_name.as_str() }
+        )
     } else {
         "All core and optional runtime dependencies are ready.".to_string()
     };
@@ -660,6 +744,8 @@ fn inspect_environment(app: Option<&AppHandle>) -> EnvStatus {
         project_root: project_root_str,
         missing_packages,
         setup_hint,
+        gpu_name,
+        cuda_ok,
     }
 }
 
@@ -789,7 +875,69 @@ async fn check_environment(app: AppHandle) -> EnvStatus {
             project_root: String::new(),
             missing_packages: vec![],
             setup_hint: "Environment probe panicked.".to_string(),
+            gpu_name: String::new(),
+            cuda_ok: false,
         })
+}
+
+#[tauri::command]
+async fn install_cuda_runtime(app: AppHandle) -> Result<EnvStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let project_root = find_project_root(Some(&app))?;
+        let current_env = inspect_environment(Some(&app));
+        if !current_env.python_found {
+            return Err(
+                "Python runtime not found yet. Run 'Install / Repair Python Packages' first."
+                    .to_string(),
+            );
+        }
+        emit_setup_progress(
+            &app,
+            "cuda",
+            "Installing PyTorch CUDA 12.4 wheel and onnxruntime-gpu...",
+            false,
+            true,
+        );
+        run_logged_command(
+            &app,
+            "cuda",
+            &current_env.python_path,
+            &[
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "--index-url",
+                "https://download.pytorch.org/whl/cu124",
+                "torch",
+            ],
+            Some(&project_root),
+            None,
+        )?;
+        let _ = run_logged_command(
+            &app,
+            "cuda",
+            &current_env.python_path,
+            &["-m", "pip", "install", "--upgrade", "onnxruntime-gpu"],
+            Some(&project_root),
+            None,
+        );
+        let updated = inspect_environment(Some(&app));
+        emit_setup_progress(
+            &app,
+            "complete",
+            if updated.cuda_ok {
+                "CUDA acceleration is active."
+            } else {
+                "CUDA packages installed; verify NVIDIA drivers are up to date."
+            },
+            true,
+            updated.cuda_ok,
+        );
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("CUDA installer panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -1369,6 +1517,242 @@ async fn retranslate_segments(
     .map_err(|e| format!("Re-translate task panicked: {e}"))?
 }
 
+fn run_import_sub_command(
+    app: &AppHandle,
+    extra_args: Vec<String>,
+    sub_mode: String,
+    translate_backend: String,
+    source_lang: Option<String>,
+    glossary: Option<serde_json::Value>,
+    llm_config: Option<serde_json::Value>,
+) -> Result<SubtitleImportResult, String> {
+    let root = find_project_root(Some(app))?;
+    let python = find_python_executable(&root, Some(app));
+    let ffmpeg_dir = find_ffmpeg_dir(&root, Some(app));
+    let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+    let mut args = vec![
+        "-u".to_string(),
+        "-m".to_string(),
+        "pipeline.import_sub".to_string(),
+        "--sub-mode".to_string(),
+        sub_mode.clone(),
+        "--translate-backend".to_string(),
+        translate_backend.clone(),
+        "--json".to_string(),
+    ];
+    args.extend(extra_args);
+
+    if let Some(lang) = source_lang.filter(|s| !s.trim().is_empty() && s != "auto") {
+        args.push("--source-lang".to_string());
+        args.push(lang);
+    }
+    if let Some(gloss) = glossary {
+        let serialized = serde_json::to_string(&gloss)
+            .map_err(|e| format!("Failed to serialize glossary: {e}"))?;
+        args.push("--glossary-json".to_string());
+        args.push(serialized);
+    }
+
+    let mut cmd = Command::new(&python);
+    cmd.args(&args)
+        .current_dir(&root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root)
+        .env("PATH", &augmented_path);
+    if let Some(llm_cfg) = llm_config {
+        let serialized = serde_json::to_string(&llm_cfg)
+            .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
+        cmd.env("KHMER_DUB_LLM_CONFIG", serialized);
+    }
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to import subtitles ({python}): {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("Subtitle import exited with status {}", out.status)
+        } else {
+            err
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Invalid subtitle import JSON: {e}"))?;
+
+    Ok(SubtitleImportResult {
+        translated_json: parsed
+            .get("translated_json")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_default(),
+        mode: parsed
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or(sub_mode),
+        backend: parsed
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or(translate_backend),
+        source_language: parsed
+            .get("source_language")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "en".to_string()),
+        target_language: parsed
+            .get("target_language")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "km".to_string()),
+        segments: parsed
+            .get("segments")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+    })
+}
+
+#[tauri::command]
+async fn probe_video_subtitles(
+    app: AppHandle,
+    video_path: String,
+) -> Result<Vec<EmbeddedSubtitleStream>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let mut cmd = Command::new(&python);
+        cmd.args([
+            "-u",
+            "-m",
+            "pipeline.import_sub",
+            "--probe-video",
+            &video_path,
+            "--json",
+        ])
+        .current_dir(&root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root)
+        .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to probe subtitle tracks ({python}): {e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+        let streams = parsed
+            .get("streams")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| EmbeddedSubtitleStream {
+                        stream_index: item.get("stream_index").and_then(|v| v.as_u64()).unwrap_or(0)
+                            as usize,
+                        codec_name: item
+                            .get("codec_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        language: item
+                            .get("language")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        title: item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        is_text: item.get("is_text").and_then(|v| v.as_bool()).unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(streams)
+    })
+    .await
+    .map_err(|e| format!("Subtitle probe panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn import_subtitle_file(
+    app: AppHandle,
+    subtitle_path: String,
+    video_path: Option<String>,
+    sub_mode: String,
+    translate_backend: String,
+    source_lang: Option<String>,
+    glossary: Option<serde_json::Value>,
+    llm_config: Option<serde_json::Value>,
+) -> Result<SubtitleImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut extra = vec!["--subtitle".to_string(), subtitle_path];
+        if let Some(vp) = video_path.filter(|s| !s.trim().is_empty()) {
+            extra.push("--video".to_string());
+            extra.push(vp);
+        }
+        run_import_sub_command(
+            &app,
+            extra,
+            sub_mode,
+            translate_backend,
+            source_lang,
+            glossary,
+            llm_config,
+        )
+    })
+    .await
+    .map_err(|e| format!("Subtitle import panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn extract_embedded_subtitle(
+    app: AppHandle,
+    video_path: String,
+    stream_index: usize,
+    sub_mode: String,
+    translate_backend: String,
+    source_lang: Option<String>,
+    glossary: Option<serde_json::Value>,
+    llm_config: Option<serde_json::Value>,
+) -> Result<SubtitleImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let extra = vec![
+            "--video".to_string(),
+            video_path,
+            "--stream-index".to_string(),
+            stream_index.to_string(),
+        ];
+        run_import_sub_command(
+            &app,
+            extra,
+            sub_mode,
+            translate_backend,
+            source_lang,
+            glossary,
+            llm_config,
+        )
+    })
+    .await
+    .map_err(|e| format!("Embedded subtitle extract panicked: {e}"))?
+}
+
 #[tauri::command]
 async fn extract_waveform(
     app: AppHandle,
@@ -1825,6 +2209,7 @@ pub fn run() {
             check_environment,
             install_python_dependencies,
             install_ffmpeg_winget,
+            install_cuda_runtime,
             run_dubbing_pipeline,
             save_translated_segments,
             load_translated_json,
@@ -1833,6 +2218,9 @@ pub fn run() {
             preview_segments_batch,
             preview_dub_mix,
             retranslate_segments,
+            probe_video_subtitles,
+            import_subtitle_file,
+            extract_embedded_subtitle,
             extract_waveform,
             list_folder_videos,
             check_for_updates,

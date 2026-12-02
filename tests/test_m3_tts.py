@@ -336,6 +336,21 @@ def test_synthesize_segments_cache_hits_and_drift_protection(tmp_path: Path) -> 
     assert synth_calls == 2
     assert second["cache_hits"] == 2
 
+    # Even a 1.75x overflow fits without cascading drift when prevent_drift=True
+    tight = tts.synthesize_segments(
+        segments=[
+            {"start": 0.0, "end": 1.0, "km_text": "សួស្តីអ្នកទាំងអស់គ្នា"},
+            {"start": 1.2, "end": 2.4, "km_text": "បន្ត"},
+        ],
+        output_wav_path=tmp_path / "dub_tight.wav",
+        segments_dir=tmp_path / "segs_tight",
+        max_speed=1.35,
+        prevent_drift=True,
+        synthesizer_fn=counting_synth,
+    )
+    assert tight["segments"][0]["tempo"] > 1.65
+    assert tight["max_drift_sec"] == pytest.approx(0.0, abs=0.05)
+
 
 def test_synthesize_edge_retries_and_falls_back_and_skips_punctuation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

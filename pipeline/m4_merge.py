@@ -23,6 +23,8 @@ def run_m4(
     subtitle_font_size: int = 20,
     subtitle_margin_v: int = 28,
     subtitle_outline: int = 2,
+    subtitle_box: bool = False,
+    subtitle_position: str = "bottom",
 ) -> Path:
     """Merge dubbed audio into a video and write the output MP4."""
     resolved_video = video_path.resolve()
@@ -31,6 +33,12 @@ def run_m4(
         output_path.resolve()
         if output_path is not None
         else resolved_video.with_name(f"{resolved_video.stem}_dubbed.mp4")
+    )
+    print(
+        f"[merge] Muxing dubbed audio into {resolved_output.name} "
+        f"(bg_volume={bg_volume:.2f}, duck={duck}, burn_subtitles={burn_subtitles})...",
+        file=sys.stderr,
+        flush=True,
     )
     return merge_dubbed_audio(
         video_path=resolved_video,
@@ -46,6 +54,8 @@ def run_m4(
         subtitle_font_size=subtitle_font_size,
         subtitle_margin_v=subtitle_margin_v,
         subtitle_outline=subtitle_outline,
+        subtitle_box=subtitle_box,
+        subtitle_position=subtitle_position,
     )
 
 

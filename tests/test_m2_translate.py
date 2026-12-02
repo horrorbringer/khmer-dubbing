@@ -407,3 +407,282 @@ def test_llm_backend_context_batches_glossary_and_selective_retranslate(
 
     with pytest.raises(ValueError, match="requires an API key"):
         translate._resolve_llm_config({"provider": "gemini", "api_key": ""})
+
+
+def test_llm_retries_read_timeout_and_splits_slow_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(translate.time, "sleep", lambda _secs: None)
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    # 1) Single-attempt ReadTimeout recovers on retry
+    calls = 0
+
+    def flaky_post(url: str, headers=None, json=None, timeout=None):  # noqa: A002
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("The read operation timed out")
+        return FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": '{"translations": ["សួស្តី"]}'}
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", flaky_post)
+    out = translate.translate_segments(
+        [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "Hello"}],
+        backend="llm",
+        llm_config={"provider": "gemini", "api_key": "test-key"},
+    )
+    assert calls == 2
+    assert out[0]["km_text"] == "សួស្តី"
+
+    # 2) Multi-line batch that keeps timing out splits into halves and succeeds
+    batch_sizes_seen: list[int] = []
+
+    def batch_timeout_post(url: str, headers=None, json=None, timeout=None):  # noqa: A002
+        import json as _json
+
+        user_content = json["contents"][0]["parts"][0]["text"]
+        lines = _json.loads(user_content)["lines"]
+        batch_sizes_seen.append(len(lines))
+        if len(lines) > 1:
+            raise httpx.ReadTimeout("The read operation timed out")
+        return FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": _json.dumps(
+                                        {"translations": [f"KM:{lines[0]['text']}"]}
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", batch_timeout_post)
+    out_split = translate.translate_segments(
+        [
+            {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "Line 1"},
+            {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_00", "text": "Line 2"},
+        ],
+        backend="llm",
+        llm_config={"provider": "gemini", "api_key": "test-key"},
+    )
+    assert [seg["km_text"] for seg in out_split] == ["KM:Line 1", "KM:Line 2"]
+    assert 2 in batch_sizes_seen
+    assert batch_sizes_seen.count(1) == 2
+
+
+def test_rate_limit_wrapper_retries_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(translate.time, "sleep", lambda _secs: None)
+    attempts = 0
+
+    def flaky_fn(text: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("The read operation timed out")
+        return f"km:{text}"
+
+    wrapped = translate._with_rate_limit(flaky_fn, min_interval=0.0, retries=2)
+    assert wrapped("hi") == "km:hi"
+    assert attempts == 2
+
+
+def test_gemini_503_overload_falls_back_to_default_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(translate.time, "sleep", lambda _secs: None)
+    urls_called: list[str] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    def fake_post(url: str, headers=None, json=None, timeout=None):  # noqa: A002
+        urls_called.append(str(url))
+        if "gemini-3.8-flash" in str(url):
+            return FakeResponse(
+                503,
+                {"error": {"message": "This model is currently experiencing high demand."}},
+            )
+        return FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": '{"translations": ["សួស្តី"]}'}]}}
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    out = translate.translate_segments(
+        [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "Hello"}],
+        backend="llm",
+        llm_config={
+            "provider": "gemini",
+            "api_key": "test-key",
+            "model": "gemini-3.8-flash",
+        },
+    )
+    assert out[0]["km_text"] == "សួស្តី"
+    assert any("gemini-3.8-flash" in u for u in urls_called)
+    assert any("gemini-2.5-flash" in u for u in urls_called)
+
+
+def test_llm_rejects_thai_script_and_retries_in_khmer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    calls = 0
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    def fake_post(url: str, headers=None, json=None, timeout=None):  # noqa: A002
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # First attempt leaks Thai characters
+            return FakeResponse(
+                200,
+                {
+                    "candidates": [
+                        {"content": {"parts": [{"text": '{"translations": ["สวัสดีครับ"]}'}]}}
+                    ]
+                },
+            )
+        return FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": '{"translations": ["សួស្តី"]}'}]}}
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    out = translate.translate_segments(
+        [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "你好"}],
+        source_lang="zh",
+        target_lang="km",
+        backend="llm",
+        llm_config={"provider": "gemini", "api_key": "test-key", "model": "gemini-3.5-flash-lite"},
+    )
+    assert calls == 2
+    assert out[0]["km_text"] == "សួស្តី"
+
+
+def test_llm_batch_cache_reuses_completed_batches_after_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(translate.time, "sleep", lambda _secs: None)
+    cache_dir = tmp_path / "llm_cache"
+    batch_calls: list[str] = []
+    fail_second = True
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    def fake_post(url: str, headers=None, json=None, timeout=None):  # noqa: A002
+        import json as _json
+
+        user_content = json["contents"][0]["parts"][0]["text"]
+        first_text = _json.loads(user_content)["lines"][0]["text"]
+        batch_calls.append(first_text)
+        if first_text == "Line B" and fail_second:
+            return FakeResponse(503, {"error": {"message": "temporary spike"}})
+        return FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": _json.dumps({"translations": [f"KM:{first_text}"]})}
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    segs = [
+        {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "Line A"},
+        {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_00", "text": "Line B"},
+    ]
+    cfg = {
+        "provider": "gemini",
+        "api_key": "test-key",
+        "model": "gemini-2.5-flash",
+        "batch_size": 1,
+    }
+
+    with pytest.raises(RuntimeError, match="503"):
+        translate.translate_segments(
+            segs, backend="llm", llm_config=cfg, cache_dir=cache_dir
+        )
+    assert "Line A" in batch_calls
+
+    batch_calls.clear()
+    fail_second = False
+    out = translate.translate_segments(
+        segs, backend="llm", llm_config=cfg, cache_dir=cache_dir
+    )
+    # Line A was served from cache; only Line B hit the API
+    assert batch_calls == ["Line B"]
+    assert [s["km_text"] for s in out] == ["KM:Line A", "KM:Line B"]

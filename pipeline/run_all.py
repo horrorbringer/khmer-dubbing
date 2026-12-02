@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 
+from pipeline.import_sub import import_subtitle_to_json
 from pipeline.m1_transcribe import run_m1
 from pipeline.m2_translate import run_m2
 from pipeline.m3_tts import run_m3
@@ -46,6 +49,36 @@ def _emit_event(
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
 
 
+ASR_CACHE_VERSION = "v2_word_ts"
+
+
+def _get_asr_cache_path(
+    resolved_video: Path,
+    asr_model: str,
+    source_lang: str | None,
+    diarize: bool,
+    num_speakers: int | None,
+) -> Path:
+    """Return persistent cache path for raw Stage 1 Whisper/diarized transcript JSON."""
+    stat = resolved_video.stat()
+    payload = {
+        "v": ASR_CACHE_VERSION,
+        "video": str(resolved_video),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "asr_model": asr_model,
+        "source_lang": source_lang or "auto",
+        "diarize": bool(diarize),
+        "num_speakers": num_speakers,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    cache_dir = Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "asr_transcripts"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / f"{digest}.json"
+
+
 def _run_prepare(
     resolved_video: Path,
     staging_dir: Path,
@@ -60,6 +93,13 @@ def _run_prepare(
     llm_config: dict[str, object] | None = None,
 ) -> Path:
     transcript_json = staging_dir / "transcript.json"
+    asr_cache_path = _get_asr_cache_path(
+        resolved_video=resolved_video,
+        asr_model=asr_model,
+        source_lang=source_lang,
+        diarize=diarize,
+        num_speakers=num_speakers,
+    )
 
     _emit_event(
         progress_json,
@@ -71,14 +111,37 @@ def _run_prepare(
         if diarize
         else "Extracting audio & transcribing speech...",
     )
-    run_m1(
-        video_path=resolved_video,
-        output_path=transcript_json,
-        model_size=asr_model,
-        language=source_lang,
-        diarize=diarize,
-        num_speakers=num_speakers,
-    )
+
+    used_cache = False
+    if asr_cache_path.is_file():
+        try:
+            cached_payload = json.loads(asr_cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached_payload, dict) and isinstance(
+                cached_payload.get("segments"), list
+            ):
+                shutil.copy2(asr_cache_path, transcript_json)
+                used_cache = True
+                print(
+                    f"[m1] Using cached transcript ({len(cached_payload['segments'])} segment(s)) — skipping Whisper ASR.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception:
+            used_cache = False
+
+    if not used_cache:
+        run_m1(
+            video_path=resolved_video,
+            output_path=transcript_json,
+            model_size=asr_model,
+            language=source_lang,
+            diarize=diarize,
+            num_speakers=num_speakers,
+        )
+        try:
+            shutil.copy2(transcript_json, asr_cache_path)
+        except Exception:
+            pass
 
     _emit_event(
         progress_json,
@@ -88,6 +151,7 @@ def _run_prepare(
         id="m2",
         label="Translating transcript to Khmer...",
     )
+    llm_cache_dir = Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "llm_batches"
     run_m2(
         transcript_path=transcript_json,
         output_path=translated_out,
@@ -96,6 +160,7 @@ def _run_prepare(
         backend=translate_backend,
         glossary=glossary,
         llm_config=llm_config,
+        cache_dir=llm_cache_dir,
     )
     return translated_out
 
@@ -123,6 +188,8 @@ def _run_render(
     subtitle_outline: int,
     progress_json: bool,
     fit_gaps: bool = True,
+    subtitle_box: bool = False,
+    subtitle_position: str = "bottom",
 ) -> Path:
     dubbed_wav = staging_dir / "dubbed_audio.wav"
     segments_dir = staging_dir / "tts_segments"
@@ -211,6 +278,8 @@ def _run_render(
         subtitle_font_size=subtitle_font_size,
         subtitle_margin_v=subtitle_margin_v,
         subtitle_outline=subtitle_outline,
+        subtitle_box=subtitle_box,
+        subtitle_position=subtitle_position,
     )
     _emit_event(
         progress_json,
@@ -226,6 +295,7 @@ def run_pipeline(
     output_path: Path | None = None,
     work_dir: Path | None = None,
     translated_json_path: Path | None = None,
+    subtitle_input: Path | None = None,
     mode: str = "full",
     asr_model: str = "base",
     source_lang: str | None = None,
@@ -251,6 +321,8 @@ def run_pipeline(
     subtitle_font_size: int = 20,
     subtitle_margin_v: int = 28,
     subtitle_outline: int = 2,
+    subtitle_box: bool = False,
+    subtitle_position: str = "bottom",
     progress_json: bool = False,
 ) -> Path:
     """Run M1-M4 (full), M1-M2 (prepare), or M3-M4 (render)."""
@@ -273,19 +345,38 @@ def run_pipeline(
                     f"{resolved_video.stem}_translated_km.json"
                 )
             )
-            _run_prepare(
-                resolved_video=resolved_video,
-                staging_dir=staging_dir,
-                translated_out=target_translated,
-                asr_model=asr_model,
-                source_lang=source_lang,
-                translate_backend=translate_backend,
-                diarize=diarize,
-                num_speakers=num_speakers,
-                glossary=glossary,
-                progress_json=progress_json,
-                llm_config=llm_config,
-            )
+            if subtitle_input is not None:
+                _emit_event(
+                    progress_json,
+                    "stage",
+                    step=2,
+                    total=4,
+                    id="m2",
+                    label="Importing existing subtitles (skipping ASR)...",
+                )
+                import_subtitle_to_json(
+                    subtitle_path=subtitle_input,
+                    output_json=target_translated,
+                    source_video=resolved_video,
+                    translate_backend=translate_backend,
+                    source_lang=source_lang,
+                    glossary=glossary,
+                    llm_config=llm_config,
+                )
+            else:
+                _run_prepare(
+                    resolved_video=resolved_video,
+                    staging_dir=staging_dir,
+                    translated_out=target_translated,
+                    asr_model=asr_model,
+                    source_lang=source_lang,
+                    translate_backend=translate_backend,
+                    diarize=diarize,
+                    num_speakers=num_speakers,
+                    glossary=glossary,
+                    progress_json=progress_json,
+                    llm_config=llm_config,
+                )
             payload = json.loads(target_translated.read_text(encoding="utf-8"))
             _emit_event(
                 progress_json,
@@ -326,25 +417,46 @@ def run_pipeline(
                 subtitle_outline=subtitle_outline,
                 progress_json=progress_json,
                 fit_gaps=fit_gaps,
+                subtitle_box=subtitle_box,
+                subtitle_position=subtitle_position,
             )
 
         if mode != "full":
             raise ValueError(f"Unsupported mode '{mode}'. Use full, prepare, or render.")
 
         translated_json = staging_dir / "translated_km.json"
-        _run_prepare(
-            resolved_video=resolved_video,
-            staging_dir=staging_dir,
-            translated_out=translated_json,
-            asr_model=asr_model,
-            source_lang=source_lang,
-            translate_backend=translate_backend,
-            diarize=diarize,
-            num_speakers=num_speakers,
-            glossary=glossary,
-            progress_json=progress_json,
-            llm_config=llm_config,
-        )
+        if subtitle_input is not None:
+            _emit_event(
+                progress_json,
+                "stage",
+                step=2,
+                total=4,
+                id="m2",
+                label="Importing existing subtitles (skipping ASR)...",
+            )
+            import_subtitle_to_json(
+                subtitle_path=subtitle_input,
+                output_json=translated_json,
+                source_video=resolved_video,
+                translate_backend=translate_backend,
+                source_lang=source_lang,
+                glossary=glossary,
+                llm_config=llm_config,
+            )
+        else:
+            _run_prepare(
+                resolved_video=resolved_video,
+                staging_dir=staging_dir,
+                translated_out=translated_json,
+                asr_model=asr_model,
+                source_lang=source_lang,
+                translate_backend=translate_backend,
+                diarize=diarize,
+                num_speakers=num_speakers,
+                glossary=glossary,
+                progress_json=progress_json,
+                llm_config=llm_config,
+            )
         return _run_render(
             resolved_video=resolved_video,
             translated_json=translated_json,
@@ -368,6 +480,8 @@ def run_pipeline(
             subtitle_outline=subtitle_outline,
             progress_json=progress_json,
             fit_gaps=fit_gaps,
+            subtitle_box=subtitle_box,
+            subtitle_position=subtitle_position,
         )
 
     if work_dir is not None:
@@ -504,6 +618,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Burn subtitles into the dubbed video frames.",
     )
     parser.add_argument(
+        "--subtitle-box",
+        action="store_true",
+        help="Draw an opaque dark background box behind burned subtitles (helps cover hardcoded subs).",
+    )
+    parser.add_argument(
+        "--subtitle-position",
+        default="bottom",
+        choices=["bottom", "top"],
+        help="Placement for burned subtitles (bottom or top). Default: bottom.",
+    )
+    parser.add_argument(
+        "--subtitle-input",
+        type=Path,
+        default=None,
+        help="Optional external .srt/.vtt/.ass subtitle file (skips M1 Whisper ASR).",
+    )
+    parser.add_argument(
         "--progress-json",
         action="store_true",
         help="Emit JSON lines for UI progress streaming.",
@@ -532,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             work_dir=args.work_dir,
             translated_json_path=args.translated_json,
+            subtitle_input=args.subtitle_input,
             mode=args.mode,
             asr_model=args.asr_model,
             source_lang=args.source_lang,
@@ -557,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
             subtitle_font_size=args.subtitle_font_size,
             subtitle_margin_v=args.subtitle_margin_v,
             subtitle_outline=args.subtitle_outline,
+            subtitle_box=args.subtitle_box,
+            subtitle_position=args.subtitle_position,
             progress_json=args.progress_json,
         )
     except Exception as exc:

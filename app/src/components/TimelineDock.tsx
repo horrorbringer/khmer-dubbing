@@ -72,6 +72,10 @@ interface TimelineDockProps {
   onSubtitleFontSizeChange: (val: number) => void;
   subtitleMarginV: number;
   onSubtitleMarginVChange: (val: number) => void;
+  subtitleBox?: boolean;
+  onSubtitleBoxChange?: (val: boolean) => void;
+  subtitlePosition?: "bottom" | "top";
+  onSubtitlePositionChange?: (val: "bottom" | "top") => void;
   onSeek: (time: number) => void;
   onSelectSegment: (idx: number) => void;
   onUpdateSegmentTiming: (
@@ -329,6 +333,10 @@ export function TimelineDock({
   onSubtitleFontSizeChange,
   subtitleMarginV,
   onSubtitleMarginVChange,
+  subtitleBox = false,
+  onSubtitleBoxChange,
+  subtitlePosition = "bottom",
+  onSubtitlePositionChange,
   onSeek,
   onSelectSegment,
   onUpdateSegmentTiming,
@@ -919,6 +927,27 @@ export function TimelineDock({
                         { value: 84, label: "High" },
                       ]}
                     />
+                    {onSubtitlePositionChange && (
+                      <Select
+                        size="small"
+                        value={subtitlePosition}
+                        onChange={onSubtitlePositionChange}
+                        disabled={running}
+                        options={[
+                          { value: "bottom", label: "Bottom" },
+                          { value: "top", label: "Top" },
+                        ]}
+                      />
+                    )}
+                    {onSubtitleBoxChange && (
+                      <Checkbox
+                        checked={subtitleBox}
+                        onChange={(e) => onSubtitleBoxChange(e.target.checked)}
+                        disabled={running}
+                      >
+                        <span style={{ fontSize: 11 }}>Mask Box</span>
+                      </Checkbox>
+                    )}
                   </div>
                 )}
               </div>

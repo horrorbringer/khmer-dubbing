@@ -1,0 +1,1059 @@
+import {
+  ApiOutlined,
+  CheckCircleOutlined,
+  ClearOutlined,
+  CloudDownloadOutlined,
+  FolderOpenOutlined,
+  MoonOutlined,
+  ReloadOutlined,
+  SettingOutlined,
+  SlidersOutlined,
+  SunOutlined,
+  SyncOutlined,
+  ToolOutlined,
+  WarningOutlined,
+} from "@ant-design/icons";
+import {
+  Alert,
+  Button,
+  Descriptions,
+  Input,
+  InputNumber,
+  Modal,
+  Segmented,
+  Select,
+  Space,
+  Switch,
+  Tabs,
+  Tag,
+  Typography,
+} from "antd";
+import type { EnvStatus, LlmConfig, UpdateInfo } from "../types";
+import {
+  EDGE_VOICES,
+  LLM_PROVIDER_DEFAULTS,
+  LLM_TONE_OPTIONS,
+  SOURCE_LANGUAGES,
+} from "../types";
+import { StudioLogo } from "./Icons";
+
+export type SettingsTabKey = "general" | "paths" | "llm" | "runtime";
+
+interface SettingsModalProps {
+  open: boolean;
+  activeTab: SettingsTabKey;
+  onTabChange: (tab: SettingsTabKey) => void;
+  onClose: () => void;
+  running: boolean;
+
+  // Appearance & Workspace
+  theme: "dark" | "light";
+  onThemeChange: (theme: "dark" | "light") => void;
+  showSubtitleOverlay: boolean;
+  onShowSubtitleOverlayChange: (val: boolean) => void;
+  dockCollapsed: boolean;
+  onDockCollapsedChange: (val: boolean) => void;
+
+  // Pipeline & Export Defaults
+  asrModel: string;
+  onAsrModelChange: (val: string) => void;
+  sourceLang: string;
+  onSourceLangChange: (val: string) => void;
+  diarize: boolean;
+  onDiarizeChange: (val: boolean) => void;
+  numSpeakers: string;
+  onNumSpeakersChange: (val: string) => void;
+  translateBackend: string;
+  onTranslateBackendChange: (val: string) => void;
+  ttsBackend: string;
+  onTtsBackendChange: (val: string) => void;
+  ttsVoice: string;
+  onTtsVoiceChange: (val: string) => void;
+  fitGaps: boolean;
+  onFitGapsChange: (val: boolean) => void;
+  normalizeDub: boolean;
+  onNormalizeDubChange: (val: boolean) => void;
+  duck: boolean;
+  onDuckChange: (val: boolean) => void;
+  removeVocals: boolean;
+  onRemoveVocalsChange: (val: boolean) => void;
+  subtitleFormat: string;
+  onSubtitleFormatChange: (val: string) => void;
+  dualSubtitles: boolean;
+  onDualSubtitlesChange: (val: boolean) => void;
+  burnSubtitles: boolean;
+  onBurnSubtitlesChange: (val: boolean) => void;
+  subtitleBox: boolean;
+  onSubtitleBoxChange: (val: boolean) => void;
+  subtitlePosition: "bottom" | "top";
+  onSubtitlePositionChange: (val: "bottom" | "top") => void;
+  onResetStudioDefaults: () => void;
+
+  // Project & Paths
+  videoPath: string;
+  onVideoPathChange: (val: string) => void;
+  outputPath: string;
+  onOutputPathChange: (val: string) => void;
+  translatedJsonPath: string;
+  finishedVideo: string;
+  onPickVideo: () => void;
+  onPickOutput: () => void;
+  onLoadJson: () => void;
+  onRevealPath: (path: string) => void;
+  recentCount: number;
+  glossaryCount: number;
+  onClearRecentSessions: () => void;
+  onClearSession: () => void;
+
+  // AI LLM
+  llmConfig: LlmConfig;
+  onLlmConfigChange: (updater: (prev: LlmConfig) => LlmConfig) => void;
+
+  // Runtime & Updates
+  envStatus: EnvStatus | null;
+  setupChecking: boolean;
+  onRecheckEnv: () => void;
+  onOpenSetupWizard: () => void;
+  updateInfo: UpdateInfo | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  onCheckForUpdates: () => void;
+  onInstallUpdate: () => void;
+}
+
+const RUNTIME_MODE_LABELS: Record<EnvStatus["runtimeMode"], string> = {
+  bundled: "Bundled Standalone",
+  venv: "Local .venv",
+  appdata: "AppData Managed",
+  system: "System Python",
+};
+
+export function SettingsModal({
+  open,
+  activeTab,
+  onTabChange,
+  onClose,
+  running,
+  theme,
+  onThemeChange,
+  showSubtitleOverlay,
+  onShowSubtitleOverlayChange,
+  dockCollapsed,
+  onDockCollapsedChange,
+  asrModel,
+  onAsrModelChange,
+  sourceLang,
+  onSourceLangChange,
+  diarize,
+  onDiarizeChange,
+  numSpeakers,
+  onNumSpeakersChange,
+  translateBackend,
+  onTranslateBackendChange,
+  ttsBackend,
+  onTtsBackendChange,
+  ttsVoice,
+  onTtsVoiceChange,
+  fitGaps,
+  onFitGapsChange,
+  normalizeDub,
+  onNormalizeDubChange,
+  duck,
+  onDuckChange,
+  removeVocals,
+  onRemoveVocalsChange,
+  subtitleFormat,
+  onSubtitleFormatChange,
+  dualSubtitles,
+  onDualSubtitlesChange,
+  burnSubtitles,
+  onBurnSubtitlesChange,
+  subtitleBox,
+  onSubtitleBoxChange,
+  subtitlePosition,
+  onSubtitlePositionChange,
+  onResetStudioDefaults,
+  videoPath,
+  onVideoPathChange,
+  outputPath,
+  onOutputPathChange,
+  translatedJsonPath,
+  finishedVideo,
+  onPickVideo,
+  onPickOutput,
+  onLoadJson,
+  onRevealPath,
+  recentCount,
+  glossaryCount,
+  onClearRecentSessions,
+  onClearSession,
+  llmConfig,
+  onLlmConfigChange,
+  envStatus,
+  setupChecking,
+  onRecheckEnv,
+  onOpenSetupWizard,
+  updateInfo,
+  checkingUpdate,
+  installingUpdate,
+  onCheckForUpdates,
+  onInstallUpdate,
+}: SettingsModalProps) {
+  const providerInfo = LLM_PROVIDER_DEFAULTS[llmConfig.provider];
+  const llmKeyConfigured = Boolean(llmConfig.apiKey.trim());
+  const missingDeps =
+    envStatus &&
+    (!envStatus.pythonOk || !envStatus.ffmpegOk || !envStatus.pipelineOk);
+
+  const tabItems = [
+    {
+      key: "general",
+      label: (
+        <Space size={6}>
+          <SlidersOutlined />
+          <span>Studio &amp; Defaults</span>
+        </Space>
+      ),
+      children: (
+        <div className="settings-tab-body">
+          <div className="settings-section-card">
+            <div className="settings-section-header">
+              <Typography.Text strong style={{ fontSize: 13 }}>
+                Appearance &amp; Workspace
+              </Typography.Text>
+              <Segmented
+                size="small"
+                value={theme}
+                onChange={(val) => onThemeChange(val as "dark" | "light")}
+                options={[
+                  { value: "light", label: "Light", icon: <SunOutlined /> },
+                  { value: "dark", label: "Dark", icon: <MoonOutlined /> },
+                ]}
+              />
+            </div>
+
+            <div className="settings-toggle-list">
+              <div className="settings-toggle-row">
+                <div>
+                  <Typography.Text style={{ fontSize: 12.5, display: "block" }}>
+                    Live Subtitle Overlay
+                  </Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    Preview Khmer &amp; dual subtitles directly over the video monitor
+                  </Typography.Text>
+                </div>
+                <Switch
+                  size="small"
+                  checked={showSubtitleOverlay}
+                  onChange={onShowSubtitleOverlayChange}
+                />
+              </div>
+
+              <div className="settings-toggle-row">
+                <div>
+                  <Typography.Text style={{ fontSize: 12.5, display: "block" }}>
+                    Compact Script Mode (Collapse Timeline)
+                  </Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    Hide the bottom waveform &amp; mix dock for more script editing rows
+                  </Typography.Text>
+                </div>
+                <Switch
+                  size="small"
+                  checked={dockCollapsed}
+                  onChange={onDockCollapsedChange}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-section-card">
+            <div className="settings-section-header">
+              <Typography.Text strong style={{ fontSize: 13 }}>
+                Pipeline Engines
+              </Typography.Text>
+              <Button
+                size="small"
+                type="text"
+                icon={<ReloadOutlined />}
+                disabled={running}
+                onClick={onResetStudioDefaults}
+              >
+                Reset Defaults
+              </Button>
+            </div>
+
+            <div className="settings-grid-2">
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Whisper STT Model
+                </Typography.Text>
+                <Select
+                  size="small"
+                  value={asrModel}
+                  onChange={onAsrModelChange}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  options={[
+                    { value: "tiny", label: "Whisper Tiny (Fast)" },
+                    { value: "base", label: "Whisper Base (Balanced)" },
+                    { value: "small", label: "Whisper Small (Accurate)" },
+                  ]}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Source Language
+                </Typography.Text>
+                <Select
+                  size="small"
+                  value={sourceLang}
+                  onChange={onSourceLangChange}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  options={SOURCE_LANGUAGES.map((l) => ({
+                    value: l.id,
+                    label: l.label,
+                  }))}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Translation Engine
+                </Typography.Text>
+                <Select
+                  size="small"
+                  value={translateBackend}
+                  onChange={onTranslateBackendChange}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  options={[
+                    { value: "google", label: "Google Translate (Online)" },
+                    { value: "llm", label: "LLM Context (AI)" },
+                    { value: "mymemory", label: "MyMemory (Online)" },
+                    { value: "nllb", label: "NLLB-200 (Offline)" },
+                  ]}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Khmer TTS Engine
+                </Typography.Text>
+                <Select
+                  size="small"
+                  value={ttsBackend}
+                  onChange={onTtsBackendChange}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  options={[
+                    { value: "edge", label: "Edge Neural TTS" },
+                    { value: "gtts", label: "gTTS (Online)" },
+                    { value: "mms", label: "MMS-TTS (Offline)" },
+                  ]}
+                />
+              </div>
+
+              {ttsBackend === "edge" && (
+                <div className="settings-field">
+                  <Typography.Text className="settings-field-label">
+                    Default Khmer Voice
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={ttsVoice}
+                    onChange={onTtsVoiceChange}
+                    disabled={running}
+                    style={{ width: "100%" }}
+                    options={EDGE_VOICES.map((v) => ({
+                      value: v.id,
+                      label: v.label,
+                    }))}
+                  />
+                </div>
+              )}
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Speaker Detection (Diarize)
+                </Typography.Text>
+                <Space size={8} style={{ width: "100%" }}>
+                  <Switch
+                    size="small"
+                    checked={diarize}
+                    disabled={running}
+                    onChange={onDiarizeChange}
+                  />
+                  <InputNumber
+                    size="small"
+                    min={1}
+                    max={10}
+                    placeholder="Auto"
+                    disabled={running || !diarize}
+                    value={numSpeakers ? Number(numSpeakers) : null}
+                    onChange={(val) =>
+                      onNumSpeakersChange(val === null ? "" : String(val))
+                    }
+                    style={{ width: 92 }}
+                  />
+                </Space>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-section-card">
+            <Typography.Text
+              strong
+              style={{ fontSize: 13, display: "block", marginBottom: 8 }}
+            >
+              Audio Mix &amp; Subtitle Defaults
+            </Typography.Text>
+
+            <div className="settings-grid-2">
+              <div className="settings-toggle-chip">
+                <Typography.Text style={{ fontSize: 12 }}>
+                  Time-Fit Fast Lines
+                </Typography.Text>
+                <Switch
+                  size="small"
+                  checked={fitGaps}
+                  disabled={running}
+                  onChange={onFitGapsChange}
+                />
+              </div>
+              <div className="settings-toggle-chip">
+                <Typography.Text style={{ fontSize: 12 }}>
+                  Normalize Dub Loudness
+                </Typography.Text>
+                <Switch
+                  size="small"
+                  checked={normalizeDub}
+                  disabled={running}
+                  onChange={onNormalizeDubChange}
+                />
+              </div>
+              <div className="settings-toggle-chip">
+                <Typography.Text style={{ fontSize: 12 }}>
+                  Duck Background Audio
+                </Typography.Text>
+                <Switch
+                  size="small"
+                  checked={duck}
+                  disabled={running}
+                  onChange={onDuckChange}
+                />
+              </div>
+              <div className="settings-toggle-chip">
+                <Typography.Text style={{ fontSize: 12 }}>
+                  Remove Original Vocals
+                </Typography.Text>
+                <Switch
+                  size="small"
+                  checked={removeVocals}
+                  disabled={running}
+                  onChange={onRemoveVocalsChange}
+                />
+              </div>
+            </div>
+
+            <div className="settings-grid-2" style={{ marginTop: 10 }}>
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Subtitle Output
+                </Typography.Text>
+                <Select
+                  size="small"
+                  value={subtitleFormat}
+                  onChange={onSubtitleFormatChange}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  options={[
+                    { value: "none", label: "Off (No Subtitle File)" },
+                    { value: "srt", label: "Export .SRT" },
+                    { value: "vtt", label: "Export .VTT" },
+                    { value: "ass", label: "Export .ASS" },
+                  ]}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Subtitle Placement
+                </Typography.Text>
+                <Segmented
+                  size="small"
+                  block
+                  value={subtitlePosition}
+                  disabled={running}
+                  onChange={(val) =>
+                    onSubtitlePositionChange(val as "bottom" | "top")
+                  }
+                  options={[
+                    { value: "bottom", label: "Bottom" },
+                    { value: "top", label: "Top" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <Space wrap size={14} style={{ marginTop: 10 }}>
+              <Space size={6}>
+                <Switch
+                  size="small"
+                  checked={dualSubtitles}
+                  disabled={running}
+                  onChange={onDualSubtitlesChange}
+                />
+                <Typography.Text style={{ fontSize: 12 }}>
+                  Dual Subtitles
+                </Typography.Text>
+              </Space>
+              <Space size={6}>
+                <Switch
+                  size="small"
+                  checked={burnSubtitles}
+                  disabled={running}
+                  onChange={onBurnSubtitlesChange}
+                />
+                <Typography.Text style={{ fontSize: 12 }}>
+                  Burn-in Subtitles
+                </Typography.Text>
+              </Space>
+              <Space size={6}>
+                <Switch
+                  size="small"
+                  checked={subtitleBox}
+                  disabled={running}
+                  onChange={onSubtitleBoxChange}
+                />
+                <Typography.Text style={{ fontSize: 12 }}>
+                  Subtitle Box Backdrop
+                </Typography.Text>
+              </Space>
+            </Space>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "paths",
+      label: (
+        <Space size={6}>
+          <FolderOpenOutlined />
+          <span>Project &amp; Paths</span>
+        </Space>
+      ),
+      children: (
+        <div className="settings-tab-body">
+          <div className="settings-section-card">
+            <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Input Video
+                </Typography.Text>
+                <Space.Compact style={{ width: "100%" }}>
+                  <Input
+                    value={videoPath}
+                    onChange={(e) => onVideoPathChange(e.target.value)}
+                    placeholder="Select source video (.mp4, .mov, .mkv)..."
+                    disabled={running}
+                  />
+                  <Button onClick={onPickVideo} disabled={running}>
+                    Browse
+                  </Button>
+                  <Button
+                    disabled={!videoPath.trim()}
+                    onClick={() => onRevealPath(videoPath)}
+                  >
+                    Reveal
+                  </Button>
+                </Space.Compact>
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Output MP4 Path
+                </Typography.Text>
+                <Space.Compact style={{ width: "100%" }}>
+                  <Input
+                    value={outputPath}
+                    onChange={(e) => onOutputPathChange(e.target.value)}
+                    placeholder="Default: <video>_dubbed_km.mp4"
+                    disabled={running}
+                  />
+                  <Button onClick={onPickOutput} disabled={running}>
+                    Save As
+                  </Button>
+                  <Button
+                    disabled={running || !outputPath.trim()}
+                    onClick={() => onOutputPathChange("")}
+                    title="Reset to automatic output filename"
+                  >
+                    Auto
+                  </Button>
+                  {(finishedVideo || outputPath.trim()) && (
+                    <Button
+                      onClick={() =>
+                        onRevealPath(finishedVideo || outputPath.trim())
+                      }
+                    >
+                      Reveal
+                    </Button>
+                  )}
+                </Space.Compact>
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Active Translated JSON
+                </Typography.Text>
+                <Space.Compact style={{ width: "100%" }}>
+                  <Input
+                    readOnly
+                    value={translatedJsonPath}
+                    placeholder="Generated after M1–M2 or loaded via Load JSON"
+                  />
+                  <Button onClick={onLoadJson} disabled={running}>
+                    Load JSON
+                  </Button>
+                  <Button
+                    disabled={!translatedJsonPath.trim()}
+                    onClick={() => onRevealPath(translatedJsonPath)}
+                  >
+                    Reveal
+                  </Button>
+                </Space.Compact>
+              </div>
+            </Space>
+          </div>
+
+          <div className="settings-section-card">
+            <div className="settings-section-header">
+              <div>
+                <Typography.Text strong style={{ fontSize: 13, display: "block" }}>
+                  Local Workspace Storage
+                </Typography.Text>
+                <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                  Recent projects: {recentCount} · Glossary terms: {glossaryCount}
+                </Typography.Text>
+              </div>
+              <Space size={8}>
+                <Button
+                  size="small"
+                  icon={<ClearOutlined />}
+                  disabled={running || recentCount === 0}
+                  onClick={onClearRecentSessions}
+                >
+                  Clear Recent
+                </Button>
+                <Button
+                  size="small"
+                  danger
+                  disabled={running || (!videoPath && !translatedJsonPath)}
+                  onClick={onClearSession}
+                >
+                  New Workspace
+                </Button>
+              </Space>
+            </div>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "llm",
+      label: (
+        <Space size={6}>
+          <ApiOutlined />
+          <span>AI Translation</span>
+        </Space>
+      ),
+      children: (
+        <div className="settings-tab-body">
+          {translateBackend !== "llm" && (
+            <Alert
+              type="info"
+              showIcon
+              title={`Active translator is currently "${translateBackend}".`}
+              description="Configure your AI provider below, or switch the active translator to AI LLM now."
+              action={
+                <Button
+                  size="small"
+                  type="primary"
+                  disabled={running}
+                  onClick={() => onTranslateBackendChange("llm")}
+                >
+                  Use AI LLM
+                </Button>
+              }
+            />
+          )}
+
+          <div className="settings-section-card">
+            <div className="settings-section-header">
+              <Space size={8}>
+                <Typography.Text strong style={{ fontSize: 13 }}>
+                  Context-Aware Khmer LLM Provider
+                </Typography.Text>
+                <Tag
+                  color={
+                    !providerInfo.needsKey
+                      ? "cyan"
+                      : llmKeyConfigured
+                        ? "success"
+                        : "warning"
+                  }
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {!providerInfo.needsKey
+                    ? "Local Endpoint"
+                    : llmKeyConfigured
+                      ? "Key Configured"
+                      : "Key Required"}
+                </Tag>
+              </Space>
+              <Button
+                size="small"
+                type="text"
+                icon={<ReloadOutlined />}
+                disabled={running}
+                onClick={() =>
+                  onLlmConfigChange((prev) => ({
+                    ...prev,
+                    baseUrl: providerInfo.baseUrl,
+                    model: providerInfo.model,
+                    tone: "conversational",
+                  }))
+                }
+              >
+                Reset Provider Defaults
+              </Button>
+            </div>
+
+            <div className="settings-grid-2">
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Provider
+                </Typography.Text>
+                <Select
+                  value={llmConfig.provider}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  onChange={(nextProvider) => {
+                    const defaults = LLM_PROVIDER_DEFAULTS[nextProvider];
+                    onLlmConfigChange((prev) => ({
+                      ...prev,
+                      provider: nextProvider,
+                      baseUrl: defaults.baseUrl,
+                      model: defaults.model,
+                    }));
+                  }}
+                  options={Object.entries(LLM_PROVIDER_DEFAULTS).map(
+                    ([value, info]) => ({
+                      value,
+                      label: info.label,
+                    }),
+                  )}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Khmer Dubbing Tone
+                </Typography.Text>
+                <Select
+                  value={llmConfig.tone}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  onChange={(tone) =>
+                    onLlmConfigChange((prev) => ({ ...prev, tone }))
+                  }
+                  options={[...LLM_TONE_OPTIONS]}
+                />
+              </div>
+            </div>
+
+            <Space
+              orientation="vertical"
+              size={10}
+              style={{ width: "100%", marginTop: 10 }}
+            >
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Model Name
+                </Typography.Text>
+                <Input
+                  value={llmConfig.model}
+                  disabled={running}
+                  onChange={(e) =>
+                    onLlmConfigChange((prev) => ({
+                      ...prev,
+                      model: e.target.value,
+                    }))
+                  }
+                  placeholder={providerInfo.model}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  API Endpoint URL
+                </Typography.Text>
+                <Input
+                  value={llmConfig.baseUrl}
+                  disabled={running}
+                  onChange={(e) =>
+                    onLlmConfigChange((prev) => ({
+                      ...prev,
+                      baseUrl: e.target.value,
+                    }))
+                  }
+                  placeholder={providerInfo.baseUrl}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  API Key
+                </Typography.Text>
+                <Input.Password
+                  value={llmConfig.apiKey}
+                  disabled={running}
+                  onChange={(e) =>
+                    onLlmConfigChange((prev) => ({
+                      ...prev,
+                      apiKey: e.target.value,
+                    }))
+                  }
+                  placeholder={
+                    llmConfig.provider === "ollama"
+                      ? "Optional for local Ollama"
+                      : "Stored locally in browser storage on this machine"
+                  }
+                />
+              </div>
+            </Space>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "runtime",
+      label: (
+        <Space size={6}>
+          <ToolOutlined />
+          <span>Runtime &amp; Updates</span>
+          {missingDeps && <Tag color="error" style={{ marginInlineEnd: 0 }}>!</Tag>}
+          {!missingDeps && updateInfo?.updateAvailable && (
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+              New
+            </Tag>
+          )}
+        </Space>
+      ),
+      children: (
+        <div className="settings-tab-body">
+          <div className="settings-brand-card">
+            <Space size={12}>
+              <StudioLogo size={40} />
+              <div>
+                <Space size={6} align="center">
+                  <Typography.Text strong style={{ fontSize: 14 }}>
+                    Khmer Dub Studio
+                  </Typography.Text>
+                  <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                    v{updateInfo?.currentVersion || "0.1.1"}
+                  </Tag>
+                  <Tag style={{ marginInlineEnd: 0 }}>LOCAL</Tag>
+                </Space>
+                <Typography.Text
+                  type="secondary"
+                  style={{ fontSize: 11.5, display: "block" }}
+                >
+                  Local-first AI video transcription, Khmer translation &amp; dubbing
+                </Typography.Text>
+              </div>
+            </Space>
+            {envStatus && (
+              <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                {RUNTIME_MODE_LABELS[envStatus.runtimeMode]}
+              </Tag>
+            )}
+          </div>
+
+          <div className="settings-section-card">
+            <div className="settings-section-header">
+              <Typography.Text strong style={{ fontSize: 13 }}>
+                Runtime Environment
+              </Typography.Text>
+              <Space size={6}>
+                <Button
+                  size="small"
+                  icon={<SyncOutlined spin={setupChecking} />}
+                  disabled={setupChecking}
+                  onClick={onRecheckEnv}
+                >
+                  Re-check
+                </Button>
+                <Button
+                  size="small"
+                  type={missingDeps ? "primary" : "default"}
+                  icon={<ToolOutlined />}
+                  onClick={onOpenSetupWizard}
+                >
+                  Setup Wizard
+                </Button>
+              </Space>
+            </div>
+
+            {envStatus ? (
+              <Descriptions size="small" bordered column={1}>
+                <Descriptions.Item label="Pipeline Scripts">
+                  <Tag
+                    color={envStatus.pipelineOk ? "success" : "error"}
+                    icon={
+                      envStatus.pipelineOk ? (
+                        <CheckCircleOutlined />
+                      ) : (
+                        <WarningOutlined />
+                      )
+                    }
+                  >
+                    {envStatus.pipelineOk ? "OK" : "Missing"}
+                  </Tag>
+                </Descriptions.Item>
+                <Descriptions.Item label="Python ML Runtime">
+                  <Tag
+                    color={envStatus.pythonOk ? "success" : "error"}
+                    icon={
+                      envStatus.pythonOk ? (
+                        <CheckCircleOutlined />
+                      ) : (
+                        <WarningOutlined />
+                      )
+                    }
+                  >
+                    {envStatus.pythonOk ? "OK" : "Missing"}
+                  </Tag>
+                </Descriptions.Item>
+                <Descriptions.Item label="FFmpeg Binary">
+                  <Tag
+                    color={envStatus.ffmpegOk ? "success" : "error"}
+                    icon={
+                      envStatus.ffmpegOk ? (
+                        <CheckCircleOutlined />
+                      ) : (
+                        <WarningOutlined />
+                      )
+                    }
+                  >
+                    {envStatus.ffmpegOk ? "OK" : "Missing"}
+                  </Tag>
+                </Descriptions.Item>
+                <Descriptions.Item label="GPU / CUDA">
+                  {envStatus.cudaOk ? (
+                    <Tag color="success">
+                      CUDA Active ({envStatus.gpuName || "GPU"})
+                    </Tag>
+                  ) : envStatus.gpuName ? (
+                    <Tag color="warning">{envStatus.gpuName} (CPU mode)</Tag>
+                  ) : (
+                    <Tag color="default">CPU Mode</Tag>
+                  )}
+                </Descriptions.Item>
+                <Descriptions.Item label="Python Path">
+                  <Typography.Text
+                    code
+                    copyable
+                    style={{ fontSize: 11, wordBreak: "break-all" }}
+                  >
+                    {envStatus.pythonPath}
+                  </Typography.Text>
+                </Descriptions.Item>
+              </Descriptions>
+            ) : (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                Environment diagnostics not loaded yet. Click Re-check.
+              </Typography.Text>
+            )}
+          </div>
+
+          <div className="settings-section-card">
+            <div className="settings-section-header">
+              <Typography.Text strong style={{ fontSize: 13 }}>
+                App Updates (GitHub Releases)
+              </Typography.Text>
+              <Button
+                size="small"
+                icon={<SyncOutlined spin={checkingUpdate} />}
+                loading={checkingUpdate}
+                onClick={onCheckForUpdates}
+              >
+                Check for Updates
+              </Button>
+            </div>
+
+            <Space
+              wrap
+              size={8}
+              style={{ justifyContent: "space-between", width: "100%" }}
+            >
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                Current: v{updateInfo?.currentVersion || "0.1.1"}
+                {updateInfo
+                  ? updateInfo.updateAvailable
+                    ? ` · New: v${updateInfo.latestVersion}`
+                    : " (Latest)"
+                  : ""}
+              </Typography.Text>
+              {updateInfo?.updateAvailable && updateInfo.downloadUrl && (
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<CloudDownloadOutlined />}
+                  loading={installingUpdate}
+                  onClick={onInstallUpdate}
+                >
+                  Download &amp; Install v{updateInfo.latestVersion}
+                </Button>
+              )}
+            </Space>
+
+            {updateInfo?.updateAvailable && updateInfo.notes && (
+              <div className="settings-release-notes">{updateInfo.notes}</div>
+            )}
+          </div>
+        </div>
+      ),
+    },
+  ];
+
+  return (
+    <Modal
+      title={
+        <Space size={8}>
+          <SettingOutlined />
+          <span>Studio Settings</span>
+        </Space>
+      }
+      open={open}
+      onCancel={onClose}
+      width={680}
+      styles={{ body: { paddingTop: 6 } }}
+      footer={[
+        <Button key="close" type="primary" onClick={onClose}>
+          Done
+        </Button>,
+      ]}
+    >
+      <Tabs
+        activeKey={activeTab}
+        onChange={(key) => onTabChange(key as SettingsTabKey)}
+        size="small"
+        items={tabItems}
+      />
+    </Modal>
+  );
+}

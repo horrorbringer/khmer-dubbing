@@ -1,14 +1,39 @@
-export function StudioLogo() {
+export function StudioLogo({ size = 26 }: { size?: number }) {
   return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
       <defs>
-        <linearGradient id="kds-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#4096ff" />
-          <stop offset="1" stopColor="#1677ff" />
+        <linearGradient id="kds-grad" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#2563EB" />
+          <stop offset="45%" stopColor="#1677FF" />
+          <stop offset="100%" stopColor="#0B1B44" />
+        </linearGradient>
+        <radialGradient
+          id="kds-glow"
+          cx="0"
+          cy="0"
+          r="1"
+          gradientUnits="userSpaceOnUse"
+          gradientTransform="translate(28 22) rotate(45) scale(36)"
+        >
+          <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.32" />
+          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id="kds-gold" x1="32" y1="16" x2="32" y2="50" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FEF08A" />
+          <stop offset="45%" stopColor="#FBBF24" />
+          <stop offset="100%" stopColor="#F59E0B" />
         </linearGradient>
       </defs>
-      <rect x="2" y="2" width="20" height="20" rx="6" fill="url(#kds-grad)" />
-      <path d="M7 13V11M10 16V8M13.5 17.5V6.5M17 14V10" stroke="#ffffff" strokeWidth="1.9" strokeLinecap="round" />
+      <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#kds-grad)" />
+      <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#kds-glow)" />
+      <rect x="3" y="3" width="58" height="58" rx="13.5" stroke="#ffffff" strokeOpacity="0.22" strokeWidth="1" />
+      <path d="M20.5 17 L48.5 32 L20.5 47 Z" fill="#ffffff" fillOpacity="0.14" />
+      <rect x="15.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#ffffff" />
+      <rect x="22.625" y="21.5" width="4.25" height="23" rx="2.125" fill="#ffffff" />
+      <rect x="29.875" y="16.25" width="4.25" height="33.5" rx="2.125" fill="url(#kds-gold)" />
+      <rect x="37.125" y="21.5" width="4.25" height="23" rx="2.125" fill="#ffffff" />
+      <rect x="44.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#ffffff" />
+      <path d="M32 10.2 L33.7 12.6 L32 14.3 L30.3 12.6 Z" fill="#FDE047" />
     </svg>
   );
 }

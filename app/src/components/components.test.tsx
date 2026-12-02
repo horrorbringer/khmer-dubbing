@@ -1,0 +1,441 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { EnvStatus, LlmConfig, Segment } from "../types";
+import { StudioLogo } from "./Icons";
+import { SettingsModal } from "./SettingsModal";
+import { SetupWizardModal } from "./SetupWizardModal";
+import { TimelineDock } from "./TimelineDock";
+import { VirtualizedScriptList } from "./VirtualizedScriptList";
+
+function makeSegments(count: number): Segment[] {
+  return Array.from({ length: count }, (_, i) => ({
+    start: Number((i * 2).toFixed(1)),
+    end: Number((i * 2 + 1.5).toFixed(1)),
+    speaker: i % 2 === 0 ? "SPEAKER_00" : "SPEAKER_01",
+    source_text: `Source line ${i + 1}`,
+    km_text: `បន្ទាត់ខ្មែរ ${i + 1}`,
+  }));
+}
+
+describe("SetupWizardModal", () => {
+  it("shows missing dependency diagnostics and wires install handlers", () => {
+    const onInstallPython = vi.fn();
+    const onInstallFfmpeg = vi.fn();
+    const onInstallCuda = vi.fn();
+    const onRecheck = vi.fn();
+
+    const envStatus: EnvStatus = {
+      pythonOk: false,
+      pythonFound: true,
+      pythonPath: "D:\\project\\.venv\\Scripts\\python.exe",
+      runtimeMode: "venv",
+      ffmpegOk: false,
+      ffprobeOk: false,
+      pipelineOk: true,
+      projectRoot: "D:\\project",
+      missingPackages: ["faster_whisper", "edge_tts"],
+      setupHint: "Missing required Python packages: faster_whisper, edge_tts.",
+      gpuName: "NVIDIA GeForce RTX 4060",
+      cudaOk: false,
+    };
+
+    render(
+      <SetupWizardModal
+        open={true}
+        envStatus={envStatus}
+        checking={false}
+        installing={null}
+        setupLogs={[]}
+        setupError=""
+        onClose={vi.fn()}
+        onRecheck={onRecheck}
+        onInstallPython={onInstallPython}
+        onInstallFfmpeg={onInstallFfmpeg}
+        onInstallCuda={onInstallCuda}
+      />,
+    );
+
+    expect(screen.getByText("Missing Core Packages")).toBeInTheDocument();
+    expect(screen.getByText("ffmpeg: Missing")).toBeInTheDocument();
+    expect(screen.getByText("faster_whisper")).toBeInTheDocument();
+    expect(screen.getByText(/RTX 4060/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Install \/ Repair Python Packages/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Install FFmpeg/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Re-check/i }));
+
+    expect(onInstallPython).toHaveBeenCalledTimes(1);
+    expect(onInstallFfmpeg).toHaveBeenCalledTimes(1);
+    expect(onRecheck).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows Enable CUDA Acceleration when core python is ready on NVIDIA GPU", () => {
+    const onInstallCuda = vi.fn();
+    const envStatus: EnvStatus = {
+      pythonOk: true,
+      pythonFound: true,
+      pythonPath: "D:\\project\\.venv\\Scripts\\python.exe",
+      runtimeMode: "venv",
+      ffmpegOk: true,
+      ffprobeOk: true,
+      pipelineOk: true,
+      projectRoot: "D:\\project",
+      missingPackages: [],
+      setupHint: "Runtime ready on CPU.",
+      gpuName: "NVIDIA GeForce RTX 4060",
+      cudaOk: false,
+    };
+
+    render(
+      <SetupWizardModal
+        open={true}
+        envStatus={envStatus}
+        checking={false}
+        installing={null}
+        setupLogs={[]}
+        setupError=""
+        onClose={vi.fn()}
+        onRecheck={vi.fn()}
+        onInstallPython={vi.fn()}
+        onInstallFfmpeg={vi.fn()}
+        onInstallCuda={onInstallCuda}
+      />,
+    );
+
+    const cudaBtn = screen.getByRole("button", { name: /Enable CUDA Acceleration/i });
+    fireEvent.click(cudaBtn);
+    expect(onInstallCuda).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("VirtualizedScriptList", () => {
+  it("windows long segment lists instead of mounting every row into the DOM", () => {
+    const segments = makeSegments(120);
+    const filteredRows = segments.map((seg, idx) => ({ seg, idx }));
+
+    const { container } = render(
+      <VirtualizedScriptList
+        segments={segments}
+        filteredRows={filteredRows}
+        speakers={["SPEAKER_00", "SPEAKER_01"]}
+        speakerVoices={{ SPEAKER_00: "km-KH-SreymomNeural" }}
+        ttsVoice="km-KH-SreymomNeural"
+        previewMeta={{}}
+        activeIndex={0}
+        currentTime={0}
+        running={false}
+        retranslating={false}
+        previewingIdx={null}
+        retranslatingIdx={null}
+        ttsBackend="edge"
+        translateBackend="mymemory"
+        translatedJsonPath="D:\\out\\translated_km.json"
+        videoPath="D:\\clip.mp4"
+        currentStep={2}
+        statusLabel="Ready"
+        latestLog=""
+        onPickVideo={vi.fn()}
+        onTranscribe={vi.fn()}
+        onLoadJson={vi.fn()}
+        onOpenLogs={vi.fn()}
+        onResetFilters={vi.fn()}
+        onSelect={vi.fn()}
+        onUpdateSegment={vi.fn()}
+        onSeek={vi.fn()}
+        onSpeakerVoiceChange={vi.fn()}
+        onPreviewSegment={vi.fn()}
+        onRetranslateSegment={vi.fn()}
+        onAddAfter={vi.fn()}
+        onRemoveSegment={vi.fn()}
+      />,
+    );
+
+    const mountedRows = container.querySelectorAll(".table-row").length;
+    expect(mountedRows).toBeGreaterThan(0);
+    expect(mountedRows).toBeLessThan(35);
+    expect(screen.getByText("Source line 1")).toBeInTheDocument();
+    expect(screen.queryByText("Source line 120")).not.toBeInTheDocument();
+  });
+});
+
+describe("TimelineDock", () => {
+  it("renders waveform using HTML canvas instead of SVG rects", () => {
+    const segments = makeSegments(3);
+    const peaks = Array.from({ length: 120 }, (_, i) => ((i % 10) + 1) / 10);
+
+    const { container } = render(
+      <TimelineDock
+        segments={segments}
+        speakers={["SPEAKER_00", "SPEAKER_01"]}
+        activeIndex={0}
+        currentTime={1.0}
+        videoDuration={12}
+        waveformPeaks={peaks}
+        waveformDuration={12}
+        running={false}
+        hasVideo={true}
+        ttsBackend="edge"
+        previewMeta={{}}
+        bgVolume={0.25}
+        onBgVolumeChange={vi.fn()}
+        duck={true}
+        onDuckChange={vi.fn()}
+        removeVocals={false}
+        onRemoveVocalsChange={vi.fn()}
+        dubVolume={1}
+        onDubVolumeChange={vi.fn()}
+        normalizeDub={false}
+        onNormalizeDubChange={vi.fn()}
+        fitGaps={true}
+        onFitGapsChange={vi.fn()}
+        diarize={false}
+        onDiarizeChange={vi.fn()}
+        numSpeakers=""
+        onNumSpeakersChange={vi.fn()}
+        subtitleFormat="none"
+        onSubtitleFormatChange={vi.fn()}
+        dualSubtitles={false}
+        onDualSubtitlesChange={vi.fn()}
+        burnSubtitles={false}
+        onBurnSubtitlesChange={vi.fn()}
+        subtitleFontSize={20}
+        onSubtitleFontSizeChange={vi.fn()}
+        subtitleMarginV={28}
+        onSubtitleMarginVChange={vi.fn()}
+        subtitleBox={false}
+        onSubtitleBoxChange={vi.fn()}
+        subtitlePosition="bottom"
+        onSubtitlePositionChange={vi.fn()}
+        onSeek={vi.fn()}
+        onSelectSegment={vi.fn()}
+        onUpdateSegmentTiming={vi.fn()}
+        onSplitActive={vi.fn()}
+        onRenderDub={vi.fn()}
+        onJumpNextWarning={vi.fn()}
+        warningCount={0}
+        previewAllRunning={false}
+        onPreviewAll={vi.fn()}
+        onStopPreviewAll={vi.fn()}
+        onPreviewMix={vi.fn()}
+        collapsed={false}
+        onToggleCollapse={vi.fn()}
+        theme="dark"
+      />,
+    );
+
+    const canvas = container.querySelector("canvas.video-waveform");
+    expect(canvas).not.toBeNull();
+    expect(container.querySelector("svg.video-waveform")).toBeNull();
+  });
+});
+
+describe("SettingsModal & StudioLogo", () => {
+  it("renders branded StudioLogo SVG", () => {
+    const { container } = render(<StudioLogo size={32} />);
+    const svg = container.querySelector("svg");
+    expect(svg).not.toBeNull();
+    expect(svg).toHaveAttribute("width", "32");
+    expect(svg).toHaveAttribute("height", "32");
+  });
+
+  it("renders tabbed settings and switches sections cleanly", () => {
+    const onTabChange = vi.fn();
+    const onResetStudioDefaults = vi.fn();
+    const onTranslateBackendChange = vi.fn();
+
+    const llmConfig: LlmConfig = {
+      provider: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-flash",
+      apiKey: "",
+      tone: "conversational",
+    };
+
+    render(
+      <SettingsModal
+        open={true}
+        activeTab="general"
+        onTabChange={onTabChange}
+        onClose={vi.fn()}
+        running={false}
+        theme="light"
+        onThemeChange={vi.fn()}
+        showSubtitleOverlay={true}
+        onShowSubtitleOverlayChange={vi.fn()}
+        dockCollapsed={false}
+        onDockCollapsedChange={vi.fn()}
+        asrModel="base"
+        onAsrModelChange={vi.fn()}
+        sourceLang="auto"
+        onSourceLangChange={vi.fn()}
+        diarize={false}
+        onDiarizeChange={vi.fn()}
+        numSpeakers=""
+        onNumSpeakersChange={vi.fn()}
+        translateBackend="mymemory"
+        onTranslateBackendChange={onTranslateBackendChange}
+        ttsBackend="edge"
+        onTtsBackendChange={vi.fn()}
+        ttsVoice="km-KH-SreymomNeural"
+        onTtsVoiceChange={vi.fn()}
+        fitGaps={true}
+        onFitGapsChange={vi.fn()}
+        normalizeDub={false}
+        onNormalizeDubChange={vi.fn()}
+        duck={false}
+        onDuckChange={vi.fn()}
+        removeVocals={false}
+        onRemoveVocalsChange={vi.fn()}
+        subtitleFormat="none"
+        onSubtitleFormatChange={vi.fn()}
+        dualSubtitles={false}
+        onDualSubtitlesChange={vi.fn()}
+        burnSubtitles={false}
+        onBurnSubtitlesChange={vi.fn()}
+        subtitleBox={false}
+        onSubtitleBoxChange={vi.fn()}
+        subtitlePosition="bottom"
+        onSubtitlePositionChange={vi.fn()}
+        onResetStudioDefaults={onResetStudioDefaults}
+        videoPath="D:\\samples\\clip.mp4"
+        onVideoPathChange={vi.fn()}
+        outputPath=""
+        onOutputPathChange={vi.fn()}
+        translatedJsonPath=""
+        finishedVideo=""
+        onPickVideo={vi.fn()}
+        onPickOutput={vi.fn()}
+        onLoadJson={vi.fn()}
+        onRevealPath={vi.fn()}
+        recentCount={2}
+        glossaryCount={4}
+        onClearRecentSessions={vi.fn()}
+        onClearSession={vi.fn()}
+        llmConfig={llmConfig}
+        onLlmConfigChange={vi.fn()}
+        envStatus={null}
+        setupChecking={false}
+        onRecheckEnv={vi.fn()}
+        onOpenSetupWizard={vi.fn()}
+        updateInfo={null}
+        checkingUpdate={false}
+        installingUpdate={false}
+        onCheckForUpdates={vi.fn()}
+        onInstallUpdate={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Studio Settings")).toBeInTheDocument();
+    expect(screen.getByText("Appearance & Workspace")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Reset Defaults/i }));
+    expect(onResetStudioDefaults).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("AI Translation"));
+    expect(onTabChange).toHaveBeenCalledWith("llm");
+  }, 15000);
+
+  it("renders Runtime & Updates tab with brand card and diagnostics", () => {
+    const onRecheckEnv = vi.fn();
+    const envStatus: EnvStatus = {
+      pythonOk: true,
+      pythonFound: true,
+      pythonPath: "D:\\project\\.venv\\Scripts\\python.exe",
+      runtimeMode: "venv",
+      ffmpegOk: true,
+      ffprobeOk: true,
+      pipelineOk: true,
+      projectRoot: "D:\\project",
+      missingPackages: [],
+      setupHint: "Ready",
+      gpuName: "NVIDIA GeForce RTX 4060",
+      cudaOk: true,
+    };
+
+    render(
+      <SettingsModal
+        open={true}
+        activeTab="runtime"
+        onTabChange={vi.fn()}
+        onClose={vi.fn()}
+        running={false}
+        theme="dark"
+        onThemeChange={vi.fn()}
+        showSubtitleOverlay={true}
+        onShowSubtitleOverlayChange={vi.fn()}
+        dockCollapsed={false}
+        onDockCollapsedChange={vi.fn()}
+        asrModel="base"
+        onAsrModelChange={vi.fn()}
+        sourceLang="auto"
+        onSourceLangChange={vi.fn()}
+        diarize={false}
+        onDiarizeChange={vi.fn()}
+        numSpeakers=""
+        onNumSpeakersChange={vi.fn()}
+        translateBackend="mymemory"
+        onTranslateBackendChange={vi.fn()}
+        ttsBackend="edge"
+        onTtsBackendChange={vi.fn()}
+        ttsVoice="km-KH-SreymomNeural"
+        onTtsVoiceChange={vi.fn()}
+        fitGaps={true}
+        onFitGapsChange={vi.fn()}
+        normalizeDub={false}
+        onNormalizeDubChange={vi.fn()}
+        duck={false}
+        onDuckChange={vi.fn()}
+        removeVocals={false}
+        onRemoveVocalsChange={vi.fn()}
+        subtitleFormat="none"
+        onSubtitleFormatChange={vi.fn()}
+        dualSubtitles={false}
+        onDualSubtitlesChange={vi.fn()}
+        burnSubtitles={false}
+        onBurnSubtitlesChange={vi.fn()}
+        subtitleBox={false}
+        onSubtitleBoxChange={vi.fn()}
+        subtitlePosition="bottom"
+        onSubtitlePositionChange={vi.fn()}
+        onResetStudioDefaults={vi.fn()}
+        videoPath=""
+        onVideoPathChange={vi.fn()}
+        outputPath=""
+        onOutputPathChange={vi.fn()}
+        translatedJsonPath=""
+        finishedVideo=""
+        onPickVideo={vi.fn()}
+        onPickOutput={vi.fn()}
+        onLoadJson={vi.fn()}
+        onRevealPath={vi.fn()}
+        recentCount={0}
+        glossaryCount={0}
+        onClearRecentSessions={vi.fn()}
+        onClearSession={vi.fn()}
+        llmConfig={{
+          provider: "gemini",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+          model: "gemini-2.5-flash",
+          apiKey: "",
+          tone: "conversational",
+        }}
+        onLlmConfigChange={vi.fn()}
+        envStatus={envStatus}
+        setupChecking={false}
+        onRecheckEnv={onRecheckEnv}
+        onOpenSetupWizard={vi.fn()}
+        updateInfo={null}
+        checkingUpdate={false}
+        installingUpdate={false}
+        onCheckForUpdates={vi.fn()}
+        onInstallUpdate={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Khmer Dub Studio")).toBeInTheDocument();
+    expect(screen.getByText(/CUDA Active/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Re-check/i }));
+    expect(onRecheckEnv).toHaveBeenCalledTimes(1);
+  }, 15000);
+});

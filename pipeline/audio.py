@@ -44,6 +44,8 @@ def build_extract_audio_cmd(
         "-i",
         str(video_path),
         "-vn",
+        "-af",
+        "aresample=async=1:first_pts=0",
         "-acodec",
         "pcm_s16le",
         "-ar",

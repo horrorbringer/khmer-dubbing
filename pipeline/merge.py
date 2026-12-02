@@ -72,7 +72,7 @@ def _build_mix_filter_complex(
     if duck:
         return (
             f"[{bg_input}]volume={bg_volume:.3f}[bg];"
-            f"[1:a:0]{fg_chain},asplit=2[fg1][fg2];"
+            f"[1:a:0]{fg_chain},aresample=async=1,asplit=2[fg1][fg2];"
             "[bg][fg1]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=250[ducked];"
             "[ducked][fg2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
         )
@@ -150,6 +150,8 @@ def build_merge_cmd(
     subtitle_font_size: int = 20,
     subtitle_margin_v: int = 28,
     subtitle_outline: int = 2,
+    subtitle_box: bool = False,
+    subtitle_position: str = "bottom",
 ) -> list[str]:
     """Build the FFmpeg command to mux or mix dubbed audio into the source video."""
     if not 0.0 <= bg_volume <= 2.0:
@@ -175,16 +177,24 @@ def build_merge_cmd(
 
     if burn_subtitles and subtitle_path is not None:
         sub_filter = f"subtitles='{escape_subtitles_filter_path(subtitle_path)}'"
+        pos = (subtitle_position or "bottom").strip().lower()
         if (
             subtitle_font_size != 20
             or subtitle_margin_v != 28
             or subtitle_outline != 2
+            or subtitle_box
+            or pos == "top"
         ):
-            style = (
-                f"FontSize={max(10, int(subtitle_font_size))},"
-                f"MarginV={max(0, int(subtitle_margin_v))},"
-                f"Outline={max(0, int(subtitle_outline))}"
-            )
+            style_parts = [
+                f"FontSize={max(10, int(subtitle_font_size))}",
+                f"MarginV={max(0, int(subtitle_margin_v))}",
+                f"Outline={max(0, int(subtitle_outline))}",
+            ]
+            if subtitle_box:
+                style_parts.extend(["BorderStyle=3", "BackColour=&H26000000"])
+            if pos == "top":
+                style_parts.append("Alignment=6")
+            style = ",".join(style_parts)
             sub_filter += f":force_style='{style}'"
         video_args = [
             "-vf",
@@ -258,6 +268,8 @@ def merge_dubbed_audio(
     subtitle_font_size: int = 20,
     subtitle_margin_v: int = 28,
     subtitle_outline: int = 2,
+    subtitle_box: bool = False,
+    subtitle_position: str = "bottom",
 ) -> Path:
     """Mux or mix dubbed Khmer audio into a video file and return output path."""
     if not video_path.is_file():
@@ -289,6 +301,8 @@ def merge_dubbed_audio(
         subtitle_font_size=subtitle_font_size,
         subtitle_margin_v=subtitle_margin_v,
         subtitle_outline=subtitle_outline,
+        subtitle_box=subtitle_box,
+        subtitle_position=subtitle_position,
     )
     run_ffmpeg(cmd, f"merging '{dubbed_audio_path.name}' into '{video_path.name}'")
 

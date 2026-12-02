@@ -4,7 +4,7 @@ import {
   FolderOpenOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
-import { Button, Empty, Progress, Skeleton, Space, Steps, Typography } from "antd";
+import { Button, Empty, Progress, Space, Steps, Typography } from "antd";
 import { STAGES, getBaseName } from "../types";
 
 interface TableEmptyStateProps {
@@ -16,6 +16,7 @@ interface TableEmptyStateProps {
   onPickVideo: () => void;
   onTranscribe: () => void;
   onLoadJson: () => void;
+  onImportSubtitle?: () => void;
   onOpenLogs: () => void;
 }
 
@@ -28,6 +29,7 @@ export function TableEmptyAndLoading({
   onPickVideo,
   onTranscribe,
   onLoadJson,
+  onImportSubtitle,
   onOpenLogs,
 }: TableEmptyStateProps) {
   if (running) {
@@ -94,19 +96,6 @@ export function TableEmptyAndLoading({
             </Button>
           </div>
         </div>
-
-        <div className="skeleton-list" aria-hidden="true">
-          {[0, 1, 2].map((row) => (
-            <div key={row} className="skeleton-row">
-              <Skeleton.Input active size="small" style={{ width: 32, minWidth: 32 }} />
-              <Skeleton.Input active size="small" style={{ width: "100%" }} />
-              <Skeleton.Input active size="small" style={{ width: "100%" }} />
-              <Skeleton active title={false} paragraph={{ rows: 2, width: ["55%", "95%"] }} />
-              <Skeleton.Input active size="small" style={{ width: "100%" }} />
-              <Skeleton.Button active size="small" />
-            </div>
-          ))}
-        </div>
       </div>
     );
   }
@@ -151,6 +140,11 @@ export function TableEmptyAndLoading({
           <Button icon={<FileTextOutlined />} onClick={onLoadJson}>
             Load JSON
           </Button>
+          {onImportSubtitle && (
+            <Button icon={<FileTextOutlined />} onClick={onImportSubtitle}>
+              Import Sub (.srt/.vtt)
+            </Button>
+          )}
         </Space>
       </Empty>
 

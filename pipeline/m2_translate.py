@@ -18,6 +18,7 @@ def run_m2(
     backend: str = "mymemory",
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, object] | None = None,
+    cache_dir: Path | None = None,
 ) -> Path:
     """Read an M1 transcript JSON file and write translated Khmer segments."""
     resolved_input = transcript_path.resolve()
@@ -38,6 +39,7 @@ def run_m2(
         backend=backend,
         glossary=glossary,
         llm_config=llm_config,
+        cache_dir=cache_dir,
     )
 
     resolved_output.parent.mkdir(parents=True, exist_ok=True)

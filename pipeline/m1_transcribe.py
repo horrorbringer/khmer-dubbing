@@ -21,11 +21,23 @@ def _transcribe_and_optionally_diarize(
     num_speakers: int | None,
 ) -> dict[str, object]:
     """Run Whisper transcription and optionally assign speaker labels."""
+    size_kb = wav_path.stat().st_size / 1024.0 if wav_path.is_file() else 0.0
+    print(
+        f"[m1] Audio ready ({size_kb:.0f} KB 16 kHz WAV). Starting transcription...",
+        file=sys.stderr,
+        flush=True,
+    )
     transcript = transcribe_audio(wav_path, model_size=model_size, language=language)
     if diarize:
+        print("[m1] Running speaker diarization (sherpa-onnx)...", file=sys.stderr, flush=True)
         turns = diarize_audio(wav_path, num_speakers=num_speakers)
         transcript["segments"] = assign_speakers(transcript["segments"], turns)
         transcript["diarized"] = True
+        print(
+            f"[m1] Speaker diarization complete ({len(turns)} turn(s)).",
+            file=sys.stderr,
+            flush=True,
+        )
     return transcript
 
 
@@ -45,6 +57,12 @@ def run_m1(
         output_path.resolve()
         if output_path is not None
         else resolved_video.with_name("transcript.json")
+    )
+
+    print(
+        f"[m1] Extracting 16 kHz mono audio from {resolved_video.name}...",
+        file=sys.stderr,
+        flush=True,
     )
 
     if audio_path is not None:

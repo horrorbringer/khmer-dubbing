@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -143,10 +145,17 @@ def _synthesize_gtts(
 def _load_mms_model(repo_id: str) -> tuple[Any, Any]:
     """Load and cache a Hugging Face VITS Khmer TTS model and tokenizer."""
     from transformers import AutoTokenizer, VitsModel
+    from pipeline.device import resolve_torch_device
 
     tokenizer = AutoTokenizer.from_pretrained(repo_id)
     model = VitsModel.from_pretrained(repo_id)
     model.eval()
+    device = resolve_torch_device()
+    if device == "cuda":
+        try:
+            model = model.to("cuda")
+        except Exception:
+            model = model.to("cpu")
     return tokenizer, model
 
 
@@ -161,6 +170,11 @@ def _synthesize_mms(
 
     tokenizer, model = _load_mms_model(mms_model)
     inputs = tokenizer(text, return_tensors="pt")
+    try:
+        model_device = next(model.parameters()).device
+        inputs = {k: v.to(model_device) for k, v in inputs.items()}
+    except Exception:
+        pass
     with torch.no_grad():
         waveform = model(**inputs).waveform.squeeze().cpu().numpy()
 
@@ -249,12 +263,14 @@ def _is_matching_pcm16_mono_wav(wav_path: Path, sample_rate: int) -> bool:
 
 async def _fetch_edge_batch_async(
     jobs: list[tuple[int, str, str, int, int, Path]],
-    max_concurrency: int = 3,
-    stagger_sec: float = 0.08,
+    max_concurrency: int = 5,
+    stagger_sec: float = 0.04,
 ) -> dict[int, Path]:
     """Fetch multiple Edge TTS clips concurrently in one event loop with gentle limits."""
     sem = asyncio.Semaphore(max(1, max_concurrency))
     succeeded: dict[int, Path] = {}
+    total = len(jobs)
+    completed = 0
 
     async def _run_one(
         job_idx: int,
@@ -265,8 +281,9 @@ async def _fetch_edge_batch_async(
         pitch_hz: int,
         out_mp3: Path,
     ) -> None:
+        nonlocal completed
         if order_pos > 0 and stagger_sec > 0:
-            await asyncio.sleep(min(order_pos * stagger_sec, 0.5))
+            await asyncio.sleep(min(order_pos * stagger_sec, 0.4))
         async with sem:
             try:
                 await _edge_save_async(
@@ -281,6 +298,14 @@ async def _fetch_edge_batch_async(
             except Exception:
                 # Leave missing so _synthesize_edge runs full retry + gTTS/MMS fallback.
                 pass
+            finally:
+                completed += 1
+                if total >= 5 and (completed == 1 or completed % 10 == 0 or completed == total):
+                    print(
+                        f"[tts] Downloaded Edge audio {completed}/{total} ({len(succeeded)} ok)...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     await asyncio.gather(
         *(
@@ -299,6 +324,11 @@ def _prefetch_edge_raw_wavs(
     """Pre-download uncached Edge clips concurrently and convert them to raw WAVs."""
     if len(jobs) <= 1:
         return {}
+    print(
+        f"[tts] Prefetching {len(jobs)} uncached Edge clip(s) concurrently...",
+        file=sys.stderr,
+        flush=True,
+    )
     mp3_jobs = [
         (job_idx, text, voice, rate_pct, pitch_hz, tmp_dir / f"edge_prefetch_{job_idx}.mp3")
         for job_idx, text, voice, rate_pct, pitch_hz in jobs
@@ -308,14 +338,30 @@ def _prefetch_edge_raw_wavs(
     except Exception:
         return {}
 
+    if not mp3_map:
+        return {}
+
+    print(
+        f"[tts] Converting {len(mp3_map)} downloaded Edge clip(s) to {sample_rate} Hz WAV...",
+        file=sys.stderr,
+        flush=True,
+    )
     raw_wavs: dict[int, Path] = {}
-    for job_idx, mp3_path in mp3_map.items():
+
+    def _convert_one(item: tuple[int, Path]) -> tuple[int, Path | None]:
+        job_idx, mp3_path = item
         wav_path = tmp_dir / f"edge_prefetch_{job_idx}.wav"
         try:
             convert_to_wav(mp3_path, wav_path, sample_rate=sample_rate)
-            raw_wavs[job_idx] = wav_path
+            return job_idx, wav_path
         except Exception:
-            pass
+            return job_idx, None
+
+    workers = min(4, max(1, os.cpu_count() or 2), len(mp3_map))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for job_idx, wav_path in pool.map(_convert_one, mp3_map.items()):
+            if wav_path is not None:
+                raw_wavs[job_idx] = wav_path
     return raw_wavs
 
 
@@ -356,6 +402,17 @@ def _build_cache_paths(
     return cache_dir / f"{digest}.wav", cache_dir / f"{digest}.json"
 
 
+def _compute_effective_speed_cap(
+    max_speed: float,
+    hard_slot_limit: float | None,
+    prevent_drift: bool,
+) -> float:
+    """Compute effective speed-up cap, allowing extra headroom to prevent cross-line drift."""
+    if prevent_drift and hard_slot_limit is not None and hard_slot_limit > 0.0:
+        return max(max_speed, min(1.85, max_speed + 0.50))
+    return max_speed
+
+
 def _synthesize_fitted_segment(
     km_text: str,
     out_wav: Path,
@@ -386,9 +443,9 @@ def _synthesize_fitted_segment(
         dur = get_wav_duration(out_wav)
         return dur, dur, 1.0, slot_duration, False
 
-    effective_cap = max_speed
-    if prevent_drift and hard_slot_limit is not None and hard_slot_limit > 0.0:
-        effective_cap = max(max_speed, min(1.65, max_speed + 0.30))
+    effective_cap = _compute_effective_speed_cap(
+        max_speed, hard_slot_limit, prevent_drift
+    )
 
     cache_paths = _build_cache_paths(
         cache_dir=cache_dir,
@@ -668,6 +725,7 @@ def synthesize_segments(
 
     prepared_jobs: list[dict[str, Any]] = []
     prefetch_jobs: list[tuple[int, str, str, int, int]] = []
+    pre_cached_count = 0
     for idx, seg in enumerate(segments):
         km_text = str(seg.get("km_text", "")).strip()
         if not km_text:
@@ -699,9 +757,9 @@ def synthesize_segments(
         seg_pitch = int(round(float(seg.get("pitch", 0) or 0)))
         spoken_text = normalize_khmer_tts_text(km_text) or km_text
 
-        effective_cap = max_speed
-        if prevent_drift and hard_slot_limit is not None and hard_slot_limit > 0.0:
-            effective_cap = max(max_speed, min(1.65, max_speed + 0.30))
+        effective_cap = _compute_effective_speed_cap(
+            max_speed, hard_slot_limit, prevent_drift
+        )
 
         is_cached = False
         if cache_dir is not None:
@@ -722,6 +780,7 @@ def synthesize_segments(
             )
             if paths is not None and paths[0].is_file() and paths[1].is_file():
                 is_cached = True
+                pre_cached_count += 1
 
         if (
             backend == "edge"
@@ -747,6 +806,15 @@ def synthesize_segments(
             }
         )
 
+    total_jobs = len(prepared_jobs)
+    if total_jobs > 0:
+        print(
+            f"[tts] Prepared {total_jobs} spoken segment(s) "
+            f"({pre_cached_count} cached, {total_jobs - pre_cached_count} to synthesize).",
+            file=sys.stderr,
+            flush=True,
+        )
+
     with tempfile.TemporaryDirectory(prefix="khmer_edge_batch_") as prefetch_dir:
         prefetched_raw = (
             _prefetch_edge_raw_wavs(prefetch_jobs, Path(prefetch_dir), sample_rate)
@@ -754,7 +822,7 @@ def synthesize_segments(
             else {}
         )
 
-        for job in prepared_jobs:
+        for pos, job in enumerate(prepared_jobs, start=1):
             idx = job["idx"]
             seg_wav = segments_dir / f"seg_{idx:04d}.wav"
             raw_duration, final_seg_duration, applied_tempo, effective_slot, cached = (
@@ -779,6 +847,13 @@ def synthesize_segments(
             )
             if cached:
                 cache_hits += 1
+            if total_jobs >= 5 and (pos == 1 or pos % 10 == 0 or pos == total_jobs):
+                src_tag = "cached" if cached else f"tempo={applied_tempo:.2f}x"
+                print(
+                    f"[tts] Fitted segment {pos}/{total_jobs} ({src_tag})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             start_sec = job["start_sec"]
             max_slot = job["max_slot"]
@@ -808,6 +883,11 @@ def synthesize_segments(
                 }
             )
 
+    print(
+        f"[tts] Assembling timeline WAV ({len(timeline_entries)} clip(s))...",
+        file=sys.stderr,
+        flush=True,
+    )
     assemble_timeline_wav(
         timeline_entries,
         output_wav_path,
@@ -815,6 +895,12 @@ def synthesize_segments(
         sample_rate=sample_rate,
     )
     elapsed_sec = time.perf_counter() - started_at
+    print(
+        f"[tts] Speech synthesis finished in {elapsed_sec:.1f}s "
+        f"({len(segment_reports)} segment(s), {cache_hits} cache hit(s)).",
+        file=sys.stderr,
+        flush=True,
+    )
 
     return {
         "backend": backend,

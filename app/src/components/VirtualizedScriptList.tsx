@@ -48,6 +48,7 @@ interface VirtualizedScriptListProps {
   onPickVideo: () => void;
   onTranscribe: () => void;
   onLoadJson: () => void;
+  onImportSubtitle?: () => void;
   onOpenLogs: () => void;
   onResetFilters: () => void;
   onSelect: (idx: number) => void;
@@ -109,6 +110,7 @@ export const VirtualizedScriptList = forwardRef<
     onPickVideo,
     onTranscribe,
     onLoadJson,
+    onImportSubtitle,
     onOpenLogs,
     onResetFilters,
     onSelect,
@@ -260,6 +262,7 @@ export const VirtualizedScriptList = forwardRef<
           onPickVideo={onPickVideo}
           onTranscribe={onTranscribe}
           onLoadJson={onLoadJson}
+          onImportSubtitle={onImportSubtitle}
           onOpenLogs={onOpenLogs}
         />
       ) : filteredRows.length === 0 ? (

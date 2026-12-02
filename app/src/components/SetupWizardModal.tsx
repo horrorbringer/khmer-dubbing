@@ -2,6 +2,7 @@ import {
   CheckCircleOutlined,
   CloudDownloadOutlined,
   SyncOutlined,
+  ThunderboltOutlined,
   ToolOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
@@ -20,13 +21,14 @@ interface SetupWizardModalProps {
   open: boolean;
   envStatus: EnvStatus | null;
   checking: boolean;
-  installing: "python" | "ffmpeg" | null;
+  installing: "python" | "ffmpeg" | "cuda" | null;
   setupLogs: string[];
   setupError: string;
   onClose: () => void;
   onRecheck: () => void;
   onInstallPython: () => void;
   onInstallFfmpeg: () => void;
+  onInstallCuda: () => void;
 }
 
 const RUNTIME_LABELS: Record<EnvStatus["runtimeMode"], string> = {
@@ -50,6 +52,7 @@ export function SetupWizardModal({
   onRecheck,
   onInstallPython,
   onInstallFfmpeg,
+  onInstallCuda,
 }: SetupWizardModalProps) {
   const busy = checking || installing !== null;
   const missingCore =
@@ -62,6 +65,13 @@ export function SetupWizardModal({
     envStatus?.pipelineOk &&
       (!envStatus.pythonOk || hasMissingPkgs) &&
       envStatus.runtimeMode !== "bundled",
+  );
+  const canEnableCuda = Boolean(
+    envStatus?.pipelineOk &&
+      envStatus?.pythonOk &&
+      envStatus?.gpuName &&
+      !envStatus?.cudaOk &&
+      envStatus?.runtimeMode !== "bundled",
   );
 
   return (
@@ -112,6 +122,16 @@ export function SetupWizardModal({
                   : "Install / Repair Python Packages"}
               </Button>
             )}
+            {canEnableCuda && (
+              <Button
+                icon={<ThunderboltOutlined />}
+                loading={installing === "cuda"}
+                disabled={busy}
+                onClick={onInstallCuda}
+              >
+                Enable CUDA Acceleration
+              </Button>
+            )}
           </Space>
           <Button
             type={missingCore ? "default" : "primary"}
@@ -158,6 +178,19 @@ export function SetupWizardModal({
                     ? "Missing Core Packages"
                     : "Python Not Found"}
               </Tag>
+            </Descriptions.Item>
+            <Descriptions.Item label="GPU / CUDA Acceleration">
+              {envStatus.cudaOk ? (
+                <Tag color="success">
+                  CUDA Active ({envStatus.gpuName || "NVIDIA GPU"})
+                </Tag>
+              ) : envStatus.gpuName ? (
+                <Tag color="warning">
+                  {envStatus.gpuName} detected (running CPU mode)
+                </Tag>
+              ) : (
+                <Tag color="default">CPU Mode (No NVIDIA GPU detected)</Tag>
+              )}
             </Descriptions.Item>
             <Descriptions.Item label="FFmpeg / FFprobe">
               <Space size={6}>

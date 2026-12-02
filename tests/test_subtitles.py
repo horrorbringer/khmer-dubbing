@@ -76,3 +76,69 @@ def test_subtitles_cli_writes_file_and_validates_format(
     content = out_srt.read_text(encoding="utf-8")
     assert "សាកល្បង។\nTest." in content
     assert "Wrote SRT subtitles" in capsys.readouterr().out
+
+
+def test_parse_srt_vtt_and_ass_files(tmp_path: Path) -> None:
+    from pipeline import import_sub, merge
+
+    srt = tmp_path / "sample.srt"
+    srt.write_text(
+        "1\n00:00:01,250 --> 00:00:03,500\n<i>[SPEAKER_01]: Hello there!</i>\nSecond line\n\n"
+        "2\n00:00:04,000 --> 00:00:06,100\nGeneral Kenobi.\n",
+        encoding="utf-8",
+    )
+    srt_cues = subtitles.parse_subtitle_file(srt)
+    assert len(srt_cues) == 2
+    assert srt_cues[0] == {
+        "start": 1.25,
+        "end": 3.5,
+        "speaker": "SPEAKER_01",
+        "text": "Hello there! Second line",
+    }
+
+    vtt = tmp_path / "sample.vtt"
+    vtt.write_text(
+        "WEBVTT\n\nNOTE ignore comment\n\n00:05.500 --> 00:07.000\nWebVTT line.\n",
+        encoding="utf-8",
+    )
+    vtt_cues = subtitles.parse_subtitle_file(vtt)
+    assert vtt_cues == [
+        {"start": 5.5, "end": 7.0, "speaker": "SPEAKER_00", "text": "WebVTT line."}
+    ]
+
+    ass = tmp_path / "sample.ass"
+    ass.write_text(
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:02.10,0:00:04.05,Default,Hero,0,0,0,,{\\an8}First\\Nline!\n",
+        encoding="utf-8",
+    )
+    ass_cues = subtitles.parse_subtitle_file(ass)
+    assert ass_cues == [
+        {"start": 2.1, "end": 4.05, "speaker": "Hero", "text": "First line!"}
+    ]
+
+    # Auto-detect Khmer subtitles skips M2 translation completely.
+    km_srt = tmp_path / "khmer.srt"
+    km_srt.write_text(
+        "1\n00:00:00,000 --> 00:00:02,000\nសួស្តីពិភពលោក\n",
+        encoding="utf-8",
+    )
+    km_out = tmp_path / "km_translated.json"
+    res = import_sub.import_subtitle_to_json(km_srt, km_out)
+    assert res["mode"] == "khmer"
+    assert res["backend"] == "imported_khmer_subtitle"
+    assert res["segments"][0]["km_text"] == "សួស្តីពិភពលោក"
+
+    # Burn style includes opaque mask box and top alignment flags cleanly.
+    cmd = merge.build_merge_cmd(
+        video_path=Path("in.mp4"),
+        dubbed_audio_path=Path("dub.wav"),
+        output_video_path=Path("out.mp4"),
+        subtitle_path=Path("km.srt"),
+        burn_subtitles=True,
+        subtitle_box=True,
+        subtitle_position="top",
+    )
+    vf_arg = cmd[cmd.index("-vf") + 1]
+    assert "BorderStyle=3" in vf_arg
+    assert "Alignment=6" in vf_arg

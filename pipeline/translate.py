@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any
 
@@ -99,8 +101,14 @@ def _with_rate_limit(
                 return str(fn(text) or "").strip()
             except Exception as exc:
                 msg = str(exc).lower()
-                is_rate_limit = "too many requests" in msg or "429" in msg
-                if is_rate_limit and attempt < retries:
+                is_transient = (
+                    "too many requests" in msg
+                    or "429" in msg
+                    or "timed out" in msg
+                    or "timeout" in msg
+                    or isinstance(exc, TimeoutError)
+                )
+                if is_transient and attempt < retries:
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 raise
@@ -311,10 +319,64 @@ def _extract_llm_error(resp: Any) -> str:
     return (resp.text or f"HTTP {resp.status_code}").strip()[:300]
 
 
-def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> str:
-    """Call Gemini REST or OpenAI-compatible / Ollama chat completions via httpx."""
+_TRANSIENT_LLM_STATUS_CODES = {429, 500, 502, 503, 504}
+DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
+
+
+def _retry_delay_seconds(attempt: int, resp: Any | None = None) -> float:
+    """Compute bounded exponential backoff, honoring numeric Retry-After when present."""
+    if resp is not None:
+        headers = getattr(resp, "headers", None)
+        if headers:
+            raw_after = headers.get("retry-after") or headers.get("Retry-After")
+            if raw_after is not None:
+                try:
+                    return max(0.5, min(15.0, float(str(raw_after).strip())))
+                except ValueError:
+                    pass
+    return min(12.0, 2.0 * (2**attempt))
+
+
+def _post_llm_with_retries(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout_seconds: float = 120.0,
+    retries: int = 3,
+) -> Any:
+    """POST to an LLM endpoint with retries on timeouts and transient errors."""
     import httpx
 
+    timeout = httpx.Timeout(timeout_seconds, connect=20.0)
+    for attempt in range(retries + 1):
+        try:
+            resp = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            if attempt < retries:
+                print(
+                    f"[translate] LLM request retry {attempt + 1}/{retries} ({exc})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise RuntimeError(f"LLM request failed after retries: {exc}") from exc
+
+        if resp.status_code in _TRANSIENT_LLM_STATUS_CODES and attempt < retries:
+            print(
+                f"[translate] LLM HTTP {resp.status_code}; retry {attempt + 1}/{retries}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(_retry_delay_seconds(attempt, resp=resp))
+            continue
+        return resp
+
+    raise RuntimeError("LLM request failed without a response.")  # pragma: no cover
+
+
+def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> str:
+    """Call Gemini REST or OpenAI-compatible / Ollama chat completions via httpx."""
     if cfg["provider"] == "gemini":
         url = f"{cfg['base_url']}/models/{cfg['model']}:generateContent"
         headers = {
@@ -329,9 +391,31 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
                 "temperature": 0.2,
             },
         }
-        resp = httpx.post(url, headers=headers, json=payload, timeout=60.0)
+        resp = _post_llm_with_retries(url, headers=headers, payload=payload, timeout_seconds=120.0)
+        if (
+            resp.status_code in {429, 503}
+            and cfg["model"] != DEFAULT_GEMINI_FALLBACK_MODEL
+        ):
+            print(
+                f"[translate] Gemini model '{cfg['model']}' overloaded (HTTP {resp.status_code}); "
+                f"trying fallback model '{DEFAULT_GEMINI_FALLBACK_MODEL}'...",
+                file=sys.stderr,
+                flush=True,
+            )
+            fallback_url = f"{cfg['base_url']}/models/{DEFAULT_GEMINI_FALLBACK_MODEL}:generateContent"
+            resp = _post_llm_with_retries(
+                fallback_url, headers=headers, payload=payload, timeout_seconds=120.0, retries=1
+            )
         if resp.status_code >= 400:
-            raise RuntimeError(f"Gemini LLM error ({resp.status_code}): {_extract_llm_error(resp)}")
+            hint = (
+                " Try again shortly, switch Gemini model in Settings -> AI LLM Translation, "
+                "or switch Translate to Google Translate / NLLB-200."
+                if resp.status_code in {429, 503}
+                else ""
+            )
+            raise RuntimeError(
+                f"Gemini LLM error ({resp.status_code}): {_extract_llm_error(resp)}{hint}"
+            )
         data = resp.json()
         candidates = data.get("candidates") or []
         parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
@@ -352,7 +436,7 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
             {"role": "user", "content": user_prompt},
         ],
     }
-    resp = httpx.post(url, headers=headers, json=payload, timeout=90.0)
+    resp = _post_llm_with_retries(url, headers=headers, payload=payload, timeout_seconds=120.0)
     if resp.status_code >= 400:
         raise RuntimeError(f"LLM API error ({resp.status_code}): {_extract_llm_error(resp)}")
     data = resp.json()
@@ -395,24 +479,54 @@ def _parse_llm_translations(raw_text: str, expected_len: int) -> list[str]:
     return out
 
 
+_THAI_SCRIPT_RE = re.compile(r"[\u0E00-\u0E7F]")
+LLM_CACHE_VERSION = "v2_khmer_guard"
+
+
+def _has_thai_script(texts: list[str]) -> bool:
+    """Return True if any translated line contains Thai Unicode script."""
+    return any(bool(_THAI_SCRIPT_RE.search(item)) for item in texts if item)
+
+
+def _is_khmer_target(target_lang: str) -> bool:
+    return target_lang.strip().lower() in {"km", "khmer"}
+
+
 def _translate_batch_with_llm(
     batch_entries: list[dict[str, Any]],
     prev_context: list[dict[str, Any]],
     source_lang: str,
     target_lang: str,
     cfg: dict[str, Any],
+    strict_khmer_retry: bool = False,
 ) -> list[str]:
     tone_desc = LLM_TONE_INSTRUCTIONS[cfg["tone"]]
     src_label = "auto-detected source language" if source_lang == "auto" else source_lang
+    khmer_target = _is_khmer_target(target_lang)
+    target_desc = (
+        "Khmer language (ភាសាខ្មែរ, language code 'km') written strictly in Khmer Unicode script (U+1780–U+17FF)"
+        if khmer_target
+        else f"natural spoken language code '{target_lang}'"
+    )
+    khmer_rule = (
+        "\n5. CRITICAL: Write strictly in Cambodian Khmer (ភាសាខ្មែរ). NEVER use Thai script (ภาษาไทย), Lao, Burmese, or Chinese characters."
+        if khmer_target
+        else ""
+    )
+    retry_note = (
+        "\nCORRECTION: Your previous response leaked Thai script. Rewrite every line purely in Cambodian Khmer script (ភាសាខ្មែរ) with zero Thai characters."
+        if strict_khmer_retry and khmer_target
+        else ""
+    )
     system_prompt = (
-        f"You are an expert video dubbing translator translating {src_label} into "
-        f"natural spoken language code '{target_lang}' (Khmer when 'km').\n"
+        f"You are an expert video dubbing translator translating {src_label} into {target_desc}.\n"
         f"Style requirement: {tone_desc}\n"
         "Rules:\n"
         "1. Translate ONLY the requested target lines in exact order.\n"
         "2. Keep any placeholder tokens like GLOSS0TERM, GLOSS1TERM completely unchanged inside the translated sentence.\n"
         "3. Keep spoken length practical for voice-over dubbing slots.\n"
         '4. Reply ONLY with valid JSON: {"translations": ["line 1", "line 2", ...]} matching the exact number of input lines.'
+        f"{khmer_rule}{retry_note}"
     )
 
     lines_payload = [
@@ -434,21 +548,91 @@ def _translate_batch_with_llm(
             for ctx in prev_context
         ]
 
-    raw = _call_llm_chat(system_prompt, json.dumps(user_payload, ensure_ascii=False), cfg)
     try:
-        return _parse_llm_translations(raw, expected_len=len(batch_entries))
+        raw = _call_llm_chat(system_prompt, json.dumps(user_payload, ensure_ascii=False), cfg)
+    except Exception as exc:
+        msg = str(exc).lower()
+        is_timeout = "timed out" in msg or "timeout" in msg or "timeout" in type(exc).__name__.lower()
+        if is_timeout and len(batch_entries) > 1:
+            print(
+                f"[translate] Batch of {len(batch_entries)} line(s) timed out; splitting into smaller batches...",
+                file=sys.stderr,
+                flush=True,
+            )
+            mid = len(batch_entries) // 2
+            left = _translate_batch_with_llm(
+                batch_entries[:mid], prev_context, source_lang, target_lang, cfg
+            )
+            right_context = (
+                list(prev_context)
+                + [
+                    {
+                        "speaker": entry["speaker"],
+                        "source_text": entry["prepared_text"],
+                        "km_text": km,
+                    }
+                    for entry, km in zip(batch_entries[:mid], left)
+                ]
+            )[-2:]
+            right = _translate_batch_with_llm(
+                batch_entries[mid:], right_context, source_lang, target_lang, cfg
+            )
+            return left + right
+        raise
+
+    try:
+        parsed_lines = _parse_llm_translations(raw, expected_len=len(batch_entries))
     except Exception:
         if len(batch_entries) == 1:
             stripped = raw.strip()
             if not stripped.startswith("{") and not stripped.startswith("["):
-                return [stripped]
-            raise
-        single_results: list[str] = []
-        for entry in batch_entries:
-            single_results.extend(
-                _translate_batch_with_llm([entry], prev_context, source_lang, target_lang, cfg)
+                parsed_lines = [stripped]
+            else:
+                raise
+        else:
+            single_results: list[str] = []
+            for entry in batch_entries:
+                single_results.extend(
+                    _translate_batch_with_llm([entry], prev_context, source_lang, target_lang, cfg)
+                )
+            return single_results
+
+    if khmer_target and _has_thai_script(parsed_lines):
+        if not strict_khmer_retry:
+            print(
+                f"[translate] Detected Thai script in {cfg['model']} output; retrying strictly in Khmer (ភាសាខ្មែរ)...",
+                file=sys.stderr,
+                flush=True,
             )
-        return single_results
+            return _translate_batch_with_llm(
+                batch_entries,
+                prev_context,
+                source_lang,
+                target_lang,
+                cfg,
+                strict_khmer_retry=True,
+            )
+        if cfg["provider"] == "gemini" and cfg["model"] != DEFAULT_GEMINI_FALLBACK_MODEL:
+            print(
+                f"[translate] Model '{cfg['model']}' still produced Thai script; retrying batch with '{DEFAULT_GEMINI_FALLBACK_MODEL}'...",
+                file=sys.stderr,
+                flush=True,
+            )
+            fallback_cfg = {**cfg, "model": DEFAULT_GEMINI_FALLBACK_MODEL}
+            return _translate_batch_with_llm(
+                batch_entries,
+                prev_context,
+                source_lang,
+                target_lang,
+                fallback_cfg,
+                strict_khmer_retry=True,
+            )
+        raise RuntimeError(
+            f"LLM ({cfg['model']}) returned Thai script instead of Khmer. "
+            "Switch Gemini model to gemini-2.5-flash in Settings -> AI LLM Translation, or use Google Translate."
+        )
+
+    return parsed_lines
 
 
 def _llm_translate_factory(
@@ -478,6 +662,46 @@ def _llm_translate_factory(
     return _translate
 
 
+def _llm_batch_cache_path(
+    cache_dir: Path,
+    cfg: dict[str, Any],
+    source_lang: str,
+    target_lang: str,
+    chunk: list[dict[str, Any]],
+    prev_context: list[dict[str, Any]],
+) -> Path:
+    """Compute a deterministic cache file path for one LLM translation batch."""
+    key_payload = {
+        "v": LLM_CACHE_VERSION,
+        "provider": cfg["provider"],
+        "base_url": cfg["base_url"],
+        "model": cfg["model"],
+        "tone": cfg["tone"],
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "lines": [
+            {
+                "speaker": entry["speaker"],
+                "slot_seconds": entry["slot_seconds"],
+                "text": entry["prepared_text"],
+            }
+            for entry in chunk
+        ],
+        "context": [
+            {
+                "source_text": str(ctx.get("source_text") or ctx.get("text") or "").strip(),
+                "km_text": str(ctx.get("km_text") or "").strip(),
+            }
+            for ctx in prev_context
+        ],
+    }
+    digest = hashlib.sha256(
+        json.dumps(key_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / f"{digest}.json"
+
+
 def _translate_indices_llm(
     segments: list[dict[str, Any]],
     target_indices: list[int],
@@ -485,6 +709,7 @@ def _translate_indices_llm(
     target_lang: str,
     glossary: dict[str, str] | None,
     llm_config: dict[str, Any] | None,
+    cache_dir: Path | None = None,
 ) -> dict[int, str]:
     """Translate requested segment indices in context-aware batches via LLM."""
     cfg = _resolve_llm_config(llm_config)
@@ -516,8 +741,19 @@ def _translate_indices_llm(
         )
 
     batch_size = cfg["batch_size"]
-    for start_pos in range(0, len(prepared_rows), batch_size):
+    total_rows = len(prepared_rows)
+    total_batches = max(1, (total_rows + batch_size - 1) // batch_size)
+    if total_rows:
+        print(
+            f"[translate] Translating {total_rows} segment(s) with {cfg['provider']}/{cfg['model']} "
+            f"({total_batches} batch(es), batch_size={batch_size})...",
+            file=sys.stderr,
+            flush=True,
+        )
+    khmer_target = _is_khmer_target(target_lang)
+    for start_pos in range(0, total_rows, batch_size):
         chunk = prepared_rows[start_pos : start_pos + batch_size]
+        batch_num = (start_pos // batch_size) + 1
         first_idx = chunk[0]["idx"]
         prev_context = [
             {
@@ -526,13 +762,57 @@ def _translate_indices_llm(
             }
             for c_idx in range(max(0, first_idx - 2), first_idx)
         ]
-        translated_texts = _translate_batch_with_llm(
-            batch_entries=chunk,
-            prev_context=prev_context,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            cfg=cfg,
+
+        cache_file = (
+            _llm_batch_cache_path(
+                cache_dir=cache_dir,
+                cfg=cfg,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                chunk=chunk,
+                prev_context=prev_context,
+            )
+            if cache_dir is not None
+            else None
         )
+        translated_texts: list[str] | None = None
+        from_cache = False
+        if cache_file is not None and cache_file.is_file():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if (
+                    isinstance(cached, list)
+                    and len(cached) == len(chunk)
+                    and all(isinstance(x, str) for x in cached)
+                    and not (khmer_target and _has_thai_script(cached))
+                ):
+                    translated_texts = cached
+                    from_cache = True
+            except Exception:
+                translated_texts = None
+
+        if translated_texts is None:
+            print(
+                f"[translate] LLM batch {batch_num}/{total_batches} ({len(chunk)} line(s))...",
+                file=sys.stderr,
+                flush=True,
+            )
+            translated_texts = _translate_batch_with_llm(
+                batch_entries=chunk,
+                prev_context=prev_context,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                cfg=cfg,
+            )
+            if cache_file is not None:
+                try:
+                    cache_file.write_text(
+                        json.dumps(translated_texts, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+
         for entry, raw_km in zip(chunk, translated_texts):
             km_text = (
                 _restore_glossary(raw_km, entry["replacements"])
@@ -541,6 +821,23 @@ def _translate_indices_llm(
             )
             results[entry["idx"]] = km_text
 
+        first_line_num = start_pos + 1
+        last_line_num = start_pos + len(chunk)
+        preview = (results.get(chunk[0]["idx"], "") or "").replace("\n", " ")[:48]
+        tag = " [cached]" if from_cache else ""
+        print(
+            f"[translate] Batch {batch_num}/{total_batches} done{tag} "
+            f"(lines {first_line_num}-{last_line_num}) -> {preview}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if total_rows:
+        print(
+            f"[translate] Translation finished: {total_rows}/{total_rows} segment(s) ready.",
+            file=sys.stderr,
+            flush=True,
+        )
     return results
 
 
@@ -647,6 +944,7 @@ def translate_segments(
     translator_fn: Callable[[str], str] | None = None,
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, Any] | None = None,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Translate transcript segments while preserving start, end, and speaker."""
     if backend == "llm" and translator_fn is None:
@@ -658,6 +956,7 @@ def translate_segments(
             target_lang=target_lang,
             glossary=glossary,
             llm_config=llm_config,
+            cache_dir=cache_dir,
         )
         return [
             {
@@ -700,8 +999,13 @@ def translate_segments(
         target_lang=target_lang,
     )
 
+    print(
+        f"[translate] Translating {len(segments)} segment(s) via {backend} ({source_lang} -> {target_lang})...",
+        file=sys.stderr,
+        flush=True,
+    )
     translated: list[dict[str, Any]] = []
-    for seg in segments:
+    for idx, seg in enumerate(segments):
         source_text = str(seg.get("text", "")).strip()
         km_text = _translate_line(source_text, translate, glossary=glossary)
         translated.append(
@@ -713,6 +1017,12 @@ def translate_segments(
                 "km_text": km_text,
             }
         )
+        if len(segments) >= 5 and ((idx + 1) % 5 == 0 or idx + 1 == len(segments)):
+            print(
+                f"[translate] Translated {idx + 1}/{len(segments)} segment(s)...",
+                file=sys.stderr,
+                flush=True,
+            )
     return translated
 
 
@@ -809,6 +1119,7 @@ def translate_transcript_data(
     translator_fn: Callable[[str], str] | None = None,
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, Any] | None = None,
+    cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Translate a loaded M1 transcript payload into an M2 Khmer payload."""
     if "segments" not in transcript_data or not isinstance(
@@ -825,6 +1136,7 @@ def translate_transcript_data(
         translator_fn=translator_fn,
         glossary=glossary,
         llm_config=llm_config,
+        cache_dir=cache_dir,
     )
 
     return {

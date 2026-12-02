@@ -90,6 +90,11 @@ def run_m3(
         if segments_dir is not None
         else resolved_output.parent / f"tts_segments_{backend}"
     )
+    print(
+        f"[tts] Synthesizing {len(segments)} segment(s) with {backend} (voice={voice})...",
+        file=sys.stderr,
+        flush=True,
+    )
     report = synthesize_segments(
         segments=segments,
         output_wav_path=resolved_output,

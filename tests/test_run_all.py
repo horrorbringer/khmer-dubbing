@@ -258,3 +258,82 @@ def test_run_pipeline_remove_vocals_passes_bg_audio_to_m4(
     assert code == 0
     assert captured["separated_video"] == video.resolve()
     assert captured["bg_audio_path"] is not None
+
+
+def test_run_pipeline_caches_stage1_transcript_when_stage2_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "cached_ep.mp4"
+    video.write_bytes(b"video-bytes")
+    out_json = tmp_path / "translated.json"
+
+    m1_calls = 0
+
+    def fake_m1(video_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        nonlocal m1_calls
+        m1_calls += 1
+        output_path.write_text(
+            json.dumps(
+                {
+                    "language": "zh",
+                    "duration": 2.0,
+                    "segments": [
+                        {
+                            "start": 0.0,
+                            "end": 1.5,
+                            "speaker": "SPEAKER_00",
+                            "text": "你好",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return output_path
+
+    def flaky_m2(transcript_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        raise RuntimeError("Gemini LLM error (503): high demand")
+
+    monkeypatch.setattr(run_all, "run_m1", fake_m1)
+    monkeypatch.setattr(run_all, "run_m2", flaky_m2)
+
+    assert (
+        run_all.main(
+            [str(video), "--mode", "prepare", "--translated-json", str(out_json)]
+        )
+        == 1
+    )
+    assert m1_calls == 1
+
+    def ok_m2(transcript_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        data = json.loads(transcript_path.read_text(encoding="utf-8"))
+        assert data["segments"][0]["text"] == "你好"
+        output_path.write_text(
+            json.dumps(
+                {
+                    "duration": 2.0,
+                    "segments": [
+                        {
+                            "start": 0.0,
+                            "end": 1.5,
+                            "speaker": "SPEAKER_00",
+                            "source_text": "你好",
+                            "km_text": "សួស្តី",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return output_path
+
+    monkeypatch.setattr(run_all, "run_m2", ok_m2)
+    assert (
+        run_all.main(
+            [str(video), "--mode", "prepare", "--translated-json", str(out_json)]
+        )
+        == 0
+    )
+    assert m1_calls == 1
+    assert out_json.is_file()

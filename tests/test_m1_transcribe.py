@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import wave
 from pathlib import Path
@@ -185,3 +186,88 @@ def test_m1_cli_end_to_end_with_mock_asr(
 
     stdout = capsys.readouterr().out
     assert "Wrote 1 segment(s)" in stdout
+
+
+def test_transcribe_snaps_timestamps_to_word_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = tmp_path / "speech.wav"
+    audio.write_pcm16_mono_wav(
+        np.zeros(int(16000 * 2.5), dtype=np.int16), wav_path, sample_rate=16000
+    )
+
+    captured_kwargs: dict[str, object] = {}
+
+    class FakeModel:
+        def transcribe(
+            self,
+            _audio: object,
+            language: str | None = None,
+            vad_filter: bool = True,
+            beam_size: int = 5,
+            word_timestamps: bool = False,
+        ):
+            captured_kwargs.update(
+                {
+                    "language": language,
+                    "vad_filter": vad_filter,
+                    "beam_size": beam_size,
+                    "word_timestamps": word_timestamps,
+                }
+            )
+            segs = [
+                SimpleNamespace(
+                    start=0.0,
+                    end=2.2,
+                    text=" Hello world ",
+                    words=[
+                        SimpleNamespace(start=0.45, end=0.90),
+                        SimpleNamespace(start=0.95, end=1.42),
+                    ],
+                )
+            ]
+            info = SimpleNamespace(language="en", language_probability=0.99, duration=2.5)
+            return iter(segs), info
+
+    monkeypatch.setattr(transcribe, "_create_whisper_model", lambda **_kw: FakeModel())
+
+    result = transcribe.transcribe_audio(wav_path)
+    assert captured_kwargs["word_timestamps"] is True
+    assert result["segments"][0]["start"] == 0.45
+    assert result["segments"][0]["end"] == 1.42
+
+
+def test_extract_audio_preserves_delayed_audio_offset(tmp_path: Path) -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+
+    delayed_video = tmp_path / "delayed.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:d=1.6",
+            "-f",
+            "lavfi",
+            "-itsoffset",
+            "0.4",
+            "-i",
+            "sine=f=440:d=1.2",
+            "-shortest",
+            str(delayed_video),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    out_wav = audio.extract_audio(delayed_video, tmp_path / "out.wav", sample_rate=16000)
+    samples = audio.load_pcm16_mono_wav(out_wav, expected_rate=16000)
+    import numpy as np
+
+    active = np.flatnonzero(np.abs(samples) > 0.01)
+    assert active.size > 0
+    first_sound_sec = float(active[0]) / 16000.0
+    assert 0.35 <= first_sound_sec <= 0.50
