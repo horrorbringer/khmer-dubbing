@@ -121,6 +121,20 @@ pub struct MixPreviewResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub release_url: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub asset_size: u64,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct StagePayload {
     step: u32,
     total: u32,
@@ -1159,6 +1173,166 @@ fn list_folder_videos(folder_path: String) -> Result<Vec<FolderVideoItem>, Strin
 }
 
 #[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+
+        let mut cmd = Command::new(&python);
+        cmd.args([
+            "-u",
+            "-m",
+            "pipeline.updater",
+            "check",
+            "--current-version",
+            &current_ver,
+            "--json",
+        ])
+        .current_dir(&root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root)
+        .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run update check ({python}): {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Update check exited with status {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid update check JSON: {e}"))?;
+
+        Ok(UpdateInfo {
+            update_available: parsed
+                .get("update_available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            current_version: parsed
+                .get("current_version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or(current_ver),
+            latest_version: parsed
+                .get("latest_version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default(),
+            tag_name: parsed
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default(),
+            release_url: parsed
+                .get("release_url")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default(),
+            download_url: parsed
+                .get("download_url")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default(),
+            asset_name: parsed
+                .get("asset_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default(),
+            asset_size: parsed
+                .get("asset_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            notes: parsed
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Update check task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    app: AppHandle,
+    url: String,
+    filename: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let mut args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.updater".to_string(),
+            "download".to_string(),
+            "--url".to_string(),
+            url,
+            "--json".to_string(),
+        ];
+        if let Some(fname) = filename.filter(|s| !s.trim().is_empty()) {
+            args.push("--filename".to_string());
+            args.push(fname);
+        }
+
+        let mut cmd = Command::new(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONPATH", &root)
+            .env("PATH", &augmented_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to download update ({python}): {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Update download exited with status {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid download JSON: {e}"))?;
+        let installer_path = parsed
+            .get("installer_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Updater did not return installer_path".to_string())?
+            .to_string();
+
+        Command::new(&installer_path)
+            .spawn()
+            .map_err(|e| format!("Failed to launch update installer '{installer_path}': {e}"))?;
+
+        Ok(installer_path)
+    })
+    .await
+    .map_err(|e| format!("Update download task panicked: {e}"))?
+}
+
+#[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -1191,6 +1365,8 @@ pub fn run() {
             retranslate_segments,
             extract_waveform,
             list_folder_videos,
+            check_for_updates,
+            download_and_launch_update,
             reveal_in_explorer
         ])
         .run(tauri::generate_context!())

@@ -92,6 +92,18 @@ export interface MixPreviewResult {
   ttsBackend: string;
 }
 
+export interface UpdateInfo {
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  releaseUrl: string;
+  downloadUrl: string;
+  assetName: string;
+  assetSize: number;
+  notes: string;
+}
+
 export interface StudioSession {
   id: string;
   name: string;

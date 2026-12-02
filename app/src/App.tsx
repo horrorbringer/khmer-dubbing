@@ -5,6 +5,7 @@ import {
   CaretRightOutlined,
   CheckCircleOutlined,
   ClearOutlined,
+  CloudDownloadOutlined,
   CloudUploadOutlined,
   CodeOutlined,
   CopyOutlined,
@@ -78,6 +79,7 @@ import type {
   Segment,
   StageEvent,
   StudioSession,
+  UpdateInfo,
   WaveformResult,
 } from "./types";
 import {
@@ -160,6 +162,9 @@ export default function App() {
   const [showBatchDrawer, setShowBatchDrawer] = useState(false);
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [showSpeakerBar, setShowSpeakerBar] = useState(false);
   const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>(() => {
     try {
@@ -383,6 +388,10 @@ export default function App() {
   useEffect(() => {
     void invoke<EnvStatus>("check_environment")
       .then((status) => setEnvStatus(status))
+      .catch(() => {});
+
+    void invoke<UpdateInfo>("check_for_updates")
+      .then((info) => setUpdateInfo(info))
       .catch(() => {});
 
     try {
@@ -1058,6 +1067,42 @@ export default function App() {
   async function handleRevealPath(path: string) {
     if (!path) return;
     await invoke("reveal_in_explorer", { path });
+  }
+
+  async function handleCheckForUpdates() {
+    setCheckingUpdate(true);
+    setErrorMsg("");
+    try {
+      const info = await invoke<UpdateInfo>("check_for_updates");
+      setUpdateInfo(info);
+      setStatusLabel(
+        info.updateAvailable
+          ? `Update available: v${info.latestVersion}`
+          : `Up to date (v${info.currentVersion})`,
+      );
+    } catch (err) {
+      setErrorMsg(`Update check failed: ${String(err)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo?.downloadUrl || installingUpdate) return;
+    setInstallingUpdate(true);
+    setErrorMsg("");
+    setStatusLabel(`Downloading v${updateInfo.latestVersion} installer...`);
+    try {
+      await invoke<string>("download_and_launch_update", {
+        url: updateInfo.downloadUrl,
+        filename: updateInfo.assetName || null,
+      });
+      setStatusLabel(`Launched installer v${updateInfo.latestVersion}`);
+    } catch (err) {
+      setErrorMsg(`Update install failed: ${String(err)}`);
+    } finally {
+      setInstallingUpdate(false);
+    }
   }
 
   function handleAutoFitWarnings() {
@@ -1832,6 +1877,19 @@ export default function App() {
                 aria-label="Settings"
               />
             </Tooltip>
+
+            {updateInfo?.updateAvailable && (
+              <Tooltip title={`New GitHub release v${updateInfo.latestVersion} available`}>
+                <Button
+                  icon={<CloudDownloadOutlined />}
+                  type="primary"
+                  ghost
+                  onClick={() => setShowSettingsModal(true)}
+                >
+                  v{updateInfo.latestVersion}
+                </Button>
+              </Tooltip>
+            )}
 
             <Tooltip
               title={
@@ -3132,6 +3190,57 @@ export default function App() {
                     : "Stored locally on this machine"
                 }
               />
+            </div>
+
+            <div
+              style={{
+                borderTop: "1px solid var(--border)",
+                paddingTop: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <Space style={{ justifyContent: "space-between", width: "100%" }}>
+                <Typography.Text strong style={{ fontSize: 13 }}>
+                  App Updates (GitHub Releases)
+                </Typography.Text>
+                <Button
+                  size="small"
+                  icon={<SyncOutlined />}
+                  loading={checkingUpdate}
+                  onClick={() => void handleCheckForUpdates()}
+                >
+                  Check for Updates
+                </Button>
+              </Space>
+
+              <Space wrap size={8} style={{ justifyContent: "space-between", width: "100%" }}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  Current: v{updateInfo?.currentVersion || "0.1.0"}
+                  {updateInfo
+                    ? updateInfo.updateAvailable
+                      ? ` · New: v${updateInfo.latestVersion}`
+                      : " (Latest)"
+                    : ""}
+                </Typography.Text>
+                {updateInfo?.updateAvailable && updateInfo.downloadUrl && (
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<CloudDownloadOutlined />}
+                    loading={installingUpdate}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    Download &amp; Install v{updateInfo.latestVersion}
+                  </Button>
+                )}
+              </Space>
+              {updateInfo?.updateAvailable && updateInfo.notes && (
+                <Typography.Text type="secondary" style={{ fontSize: 11, whiteSpace: "pre-wrap" }}>
+                  {updateInfo.notes}
+                </Typography.Text>
+              )}
             </div>
           </Space>
         </Modal>
