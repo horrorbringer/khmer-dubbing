@@ -92,6 +92,7 @@ import type {
   WaveformResult,
 } from "./types";
 import {
+  DEFAULT_STUDIO_TOOL_SETTINGS,
   EDGE_VOICES,
   EDGE_VOICE_BY_GENDER,
   LLM_PROVIDER_DEFAULTS,
@@ -103,32 +104,45 @@ import {
   getBaseName,
   getSegmentWarning,
   getSpeakerPalette,
+  loadStudioToolDefaults,
+  saveStudioToolDefaults,
   splitTextNearRatio,
 } from "./types";
 
 export default function App() {
+  const initialToolDefaults = useMemo(() => loadStudioToolDefaults(), []);
   const [videoPath, setVideoPath] = useState("");
   const [outputPath, setOutputPath] = useState("");
-  const [asrModel, setAsrModel] = useState("base");
-  const [sourceLang, setSourceLang] = useState("auto");
-  const [diarize, setDiarize] = useState(false);
-  const [numSpeakers, setNumSpeakers] = useState("");
-  const [translateBackend, setTranslateBackend] = useState("mymemory");
-  const [ttsBackend, setTtsBackend] = useState("edge");
-  const [ttsVoice, setTtsVoice] = useState<string>(EDGE_VOICES[0].id);
-  const [bgVolume, setBgVolume] = useState(0);
-  const [duck, setDuck] = useState(false);
-  const [removeVocals, setRemoveVocals] = useState(false);
-  const [dubVolume, setDubVolume] = useState(1.0);
-  const [normalizeDub, setNormalizeDub] = useState(false);
-  const [fitGaps, setFitGaps] = useState(true);
-  const [subtitleFormat, setSubtitleFormat] = useState("none");
-  const [dualSubtitles, setDualSubtitles] = useState(false);
-  const [burnSubtitles, setBurnSubtitles] = useState(false);
-  const [subtitleFontSize, setSubtitleFontSize] = useState(20);
-  const [subtitleMarginV, setSubtitleMarginV] = useState(28);
-  const [subtitleBox, setSubtitleBox] = useState(false);
-  const [subtitlePosition, setSubtitlePosition] = useState<"bottom" | "top">("bottom");
+  const [asrModel, setAsrModel] = useState(initialToolDefaults.asrModel);
+  const [sourceLang, setSourceLang] = useState(initialToolDefaults.sourceLang);
+  const [diarize, setDiarize] = useState(initialToolDefaults.diarize);
+  const [numSpeakers, setNumSpeakers] = useState(initialToolDefaults.numSpeakers);
+  const [translateBackend, setTranslateBackend] = useState(
+    initialToolDefaults.translateBackend,
+  );
+  const [ttsBackend, setTtsBackend] = useState(initialToolDefaults.ttsBackend);
+  const [ttsVoice, setTtsVoice] = useState<string>(initialToolDefaults.ttsVoice);
+  const [bgVolume, setBgVolume] = useState(initialToolDefaults.bgVolume);
+  const [duck, setDuck] = useState(initialToolDefaults.duck);
+  const [removeVocals, setRemoveVocals] = useState(initialToolDefaults.removeVocals);
+  const [dubVolume, setDubVolume] = useState(initialToolDefaults.dubVolume);
+  const [normalizeDub, setNormalizeDub] = useState(initialToolDefaults.normalizeDub);
+  const [fitGaps, setFitGaps] = useState(initialToolDefaults.fitGaps);
+  const [subtitleFormat, setSubtitleFormat] = useState(
+    initialToolDefaults.subtitleFormat,
+  );
+  const [dualSubtitles, setDualSubtitles] = useState(initialToolDefaults.dualSubtitles);
+  const [burnSubtitles, setBurnSubtitles] = useState(initialToolDefaults.burnSubtitles);
+  const [subtitleFontSize, setSubtitleFontSize] = useState(
+    initialToolDefaults.subtitleFontSize,
+  );
+  const [subtitleMarginV, setSubtitleMarginV] = useState(
+    initialToolDefaults.subtitleMarginV,
+  );
+  const [subtitleBox, setSubtitleBox] = useState(initialToolDefaults.subtitleBox);
+  const [subtitlePosition, setSubtitlePosition] = useState<"bottom" | "top">(
+    initialToolDefaults.subtitlePosition,
+  );
 
   const [translatedJsonPath, setTranslatedJsonPath] = useState("");
   const [segments, setSegments] = useState<Segment[]>([]);
@@ -241,7 +255,9 @@ export default function App() {
   const [dockHeight, setDockHeight] = useState(() =>
     Math.min(228, Math.max(196, Math.round(window.innerHeight * 0.28))),
   );
-  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [dockCollapsed, setDockCollapsed] = useState(
+    initialToolDefaults.dockCollapsed,
+  );
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
       return localStorage.getItem("khmer-dub-theme") === "dark" ? "dark" : "light";
@@ -258,7 +274,9 @@ export default function App() {
   const [waveformDuration, setWaveformDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
-  const [showSubtitleOverlay, setShowSubtitleOverlay] = useState(true);
+  const [showSubtitleOverlay, setShowSubtitleOverlay] = useState(
+    initialToolDefaults.showSubtitleOverlay,
+  );
   const [videoNaturalSize, setVideoNaturalSize] = useState({ w: 0, h: 0 });
   const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
 
@@ -394,6 +412,56 @@ export default function App() {
       // ignore storage errors
     }
   }, [llmConfig]);
+
+  useEffect(() => {
+    saveStudioToolDefaults({
+      asrModel,
+      sourceLang,
+      diarize,
+      numSpeakers,
+      translateBackend,
+      ttsBackend,
+      ttsVoice,
+      bgVolume,
+      duck,
+      removeVocals,
+      dubVolume,
+      normalizeDub,
+      fitGaps,
+      subtitleFormat,
+      dualSubtitles,
+      burnSubtitles,
+      subtitleFontSize,
+      subtitleMarginV,
+      subtitleBox,
+      subtitlePosition,
+      showSubtitleOverlay,
+      dockCollapsed,
+    });
+  }, [
+    asrModel,
+    sourceLang,
+    diarize,
+    numSpeakers,
+    translateBackend,
+    ttsBackend,
+    ttsVoice,
+    bgVolume,
+    duck,
+    removeVocals,
+    dubVolume,
+    normalizeDub,
+    fitGaps,
+    subtitleFormat,
+    dualSubtitles,
+    burnSubtitles,
+    subtitleFontSize,
+    subtitleMarginV,
+    subtitleBox,
+    subtitlePosition,
+    showSubtitleOverlay,
+    dockCollapsed,
+  ]);
 
   const resolvedLlmPayload = useMemo(
     () =>
@@ -1331,25 +1399,59 @@ export default function App() {
     setStatusLabel("Cleared recent projects");
   }
 
+  function handleSaveStudioDefaults() {
+    saveStudioToolDefaults({
+      asrModel,
+      sourceLang,
+      diarize,
+      numSpeakers,
+      translateBackend,
+      ttsBackend,
+      ttsVoice,
+      bgVolume,
+      duck,
+      removeVocals,
+      dubVolume,
+      normalizeDub,
+      fitGaps,
+      subtitleFormat,
+      dualSubtitles,
+      burnSubtitles,
+      subtitleFontSize,
+      subtitleMarginV,
+      subtitleBox,
+      subtitlePosition,
+      showSubtitleOverlay,
+      dockCollapsed,
+    });
+    setStatusLabel("Saved default video & tool settings");
+  }
+
   function handleResetStudioDefaults() {
-    setAsrModel("base");
-    setSourceLang("auto");
-    setDiarize(false);
-    setNumSpeakers("");
-    setTranslateBackend("mymemory");
-    setTtsBackend("edge");
-    setTtsVoice(EDGE_VOICES[0].id);
-    setFitGaps(true);
-    setNormalizeDub(false);
-    setDuck(false);
-    setRemoveVocals(false);
-    setSubtitleFormat("none");
-    setDualSubtitles(false);
-    setBurnSubtitles(false);
-    setSubtitleBox(false);
-    setSubtitlePosition("bottom");
-    setShowSubtitleOverlay(true);
-    setDockCollapsed(false);
+    const d = DEFAULT_STUDIO_TOOL_SETTINGS;
+    setAsrModel(d.asrModel);
+    setSourceLang(d.sourceLang);
+    setDiarize(d.diarize);
+    setNumSpeakers(d.numSpeakers);
+    setTranslateBackend(d.translateBackend);
+    setTtsBackend(d.ttsBackend);
+    setTtsVoice(d.ttsVoice);
+    setBgVolume(d.bgVolume);
+    setDuck(d.duck);
+    setRemoveVocals(d.removeVocals);
+    setDubVolume(d.dubVolume);
+    setNormalizeDub(d.normalizeDub);
+    setFitGaps(d.fitGaps);
+    setSubtitleFormat(d.subtitleFormat);
+    setDualSubtitles(d.dualSubtitles);
+    setBurnSubtitles(d.burnSubtitles);
+    setSubtitleFontSize(d.subtitleFontSize);
+    setSubtitleMarginV(d.subtitleMarginV);
+    setSubtitleBox(d.subtitleBox);
+    setSubtitlePosition(d.subtitlePosition);
+    setShowSubtitleOverlay(d.showSubtitleOverlay);
+    setDockCollapsed(d.dockCollapsed);
+    saveStudioToolDefaults(d);
     setStatusLabel("Reset studio defaults");
   }
 
@@ -3129,6 +3231,8 @@ export default function App() {
                 collapsed={dockCollapsed}
                 onToggleCollapse={() => setDockCollapsed((v) => !v)}
                 theme={theme}
+                onSaveToolDefaults={handleSaveStudioDefaults}
+                onResetToolDefaults={handleResetStudioDefaults}
               />
             </Splitter.Panel>
           </Splitter>
@@ -3227,6 +3331,15 @@ export default function App() {
           onSubtitleBoxChange={setSubtitleBox}
           subtitlePosition={subtitlePosition}
           onSubtitlePositionChange={setSubtitlePosition}
+          bgVolume={bgVolume}
+          onBgVolumeChange={setBgVolume}
+          dubVolume={dubVolume}
+          onDubVolumeChange={setDubVolume}
+          subtitleFontSize={subtitleFontSize}
+          onSubtitleFontSizeChange={setSubtitleFontSize}
+          subtitleMarginV={subtitleMarginV}
+          onSubtitleMarginVChange={setSubtitleMarginV}
+          onSaveStudioDefaults={handleSaveStudioDefaults}
           onResetStudioDefaults={handleResetStudioDefaults}
           videoPath={videoPath}
           onVideoPathChange={setVideoPath}

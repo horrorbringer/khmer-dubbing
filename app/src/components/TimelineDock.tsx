@@ -6,6 +6,8 @@ import {
   FileTextOutlined,
   PauseCircleOutlined,
   PlaySquareOutlined,
+  ReloadOutlined,
+  SaveOutlined,
   ScissorOutlined,
   SoundOutlined,
   TeamOutlined,
@@ -97,6 +99,8 @@ interface TimelineDockProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   theme: "dark" | "light";
+  onSaveToolDefaults?: () => void;
+  onResetToolDefaults?: () => void;
 }
 
 interface DraggingClipState {
@@ -353,6 +357,8 @@ export function TimelineDock({
   collapsed,
   onToggleCollapse,
   theme,
+  onSaveToolDefaults,
+  onResetToolDefaults,
 }: TimelineDockProps) {
   const [pxPerSec, setPxPerSec] = useState(56);
   const [draggingState, setDraggingState] = useState<DraggingClipState | null>(null);
@@ -689,19 +695,45 @@ export function TimelineDock({
         <aside className="tools-panel">
           <div className="tools-header">
             <span className="tools-title">STUDIO MIX &amp; TOOLS</span>
-            {activeToolsCount > 0 && (
-              <Tag
-                color="blue"
-                style={{
-                  marginInlineEnd: 0,
-                  fontSize: 10,
-                  lineHeight: "16px",
-                  paddingInline: 5,
-                }}
-              >
-                {activeToolsCount} on
-              </Tag>
-            )}
+            <Space size={4} style={{ marginLeft: "auto" }}>
+              {activeToolsCount > 0 && (
+                <Tag
+                  color="blue"
+                  style={{
+                    marginInlineEnd: 0,
+                    fontSize: 10,
+                    lineHeight: "16px",
+                    paddingInline: 5,
+                  }}
+                >
+                  {activeToolsCount} on
+                </Tag>
+              )}
+              {onSaveToolDefaults && (
+                <Tooltip title="Save current video & tool settings as default">
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<SaveOutlined />}
+                    disabled={running}
+                    onClick={onSaveToolDefaults}
+                    aria-label="Save tool defaults"
+                  />
+                </Tooltip>
+              )}
+              {onResetToolDefaults && (
+                <Tooltip title="Reset video & tool settings to factory defaults">
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<ReloadOutlined />}
+                    disabled={running}
+                    onClick={onResetToolDefaults}
+                    aria-label="Reset tool defaults"
+                  />
+                </Tooltip>
+              )}
+            </Space>
           </div>
 
           {!collapsed && (

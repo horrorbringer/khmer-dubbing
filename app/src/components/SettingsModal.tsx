@@ -6,6 +6,7 @@ import {
   FolderOpenOutlined,
   MoonOutlined,
   ReloadOutlined,
+  SaveOutlined,
   SettingOutlined,
   SlidersOutlined,
   SunOutlined,
@@ -87,6 +88,15 @@ interface SettingsModalProps {
   onSubtitleBoxChange: (val: boolean) => void;
   subtitlePosition: "bottom" | "top";
   onSubtitlePositionChange: (val: "bottom" | "top") => void;
+  bgVolume?: number;
+  onBgVolumeChange?: (val: number) => void;
+  dubVolume?: number;
+  onDubVolumeChange?: (val: number) => void;
+  subtitleFontSize?: number;
+  onSubtitleFontSizeChange?: (val: number) => void;
+  subtitleMarginV?: number;
+  onSubtitleMarginVChange?: (val: number) => void;
+  onSaveStudioDefaults?: () => void;
   onResetStudioDefaults: () => void;
 
   // Project & Paths
@@ -172,6 +182,15 @@ export function SettingsModal({
   onSubtitleBoxChange,
   subtitlePosition,
   onSubtitlePositionChange,
+  bgVolume = 0,
+  onBgVolumeChange,
+  dubVolume = 1.0,
+  onDubVolumeChange,
+  subtitleFontSize = 20,
+  onSubtitleFontSizeChange,
+  subtitleMarginV = 28,
+  onSubtitleMarginVChange,
+  onSaveStudioDefaults,
   onResetStudioDefaults,
   videoPath,
   onVideoPathChange,
@@ -272,15 +291,28 @@ export function SettingsModal({
               <Typography.Text strong style={{ fontSize: 13 }}>
                 Pipeline Engines
               </Typography.Text>
-              <Button
-                size="small"
-                type="text"
-                icon={<ReloadOutlined />}
-                disabled={running}
-                onClick={onResetStudioDefaults}
-              >
-                Reset Defaults
-              </Button>
+              <Space size={4}>
+                {onSaveStudioDefaults && (
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<SaveOutlined />}
+                    disabled={running}
+                    onClick={onSaveStudioDefaults}
+                  >
+                    Save as Default
+                  </Button>
+                )}
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<ReloadOutlined />}
+                  disabled={running}
+                  onClick={onResetStudioDefaults}
+                >
+                  Reset Defaults
+                </Button>
+              </Space>
             </div>
 
             <div className="settings-grid-2">
@@ -496,6 +528,94 @@ export function SettingsModal({
                   ]}
                 />
               </div>
+
+              {onBgVolumeChange && (
+                <div className="settings-field">
+                  <Typography.Text className="settings-field-label">
+                    Original Audio Mix
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={Math.round(bgVolume * 100)}
+                    onChange={(val) => onBgVolumeChange(Number(val) / 100)}
+                    disabled={running}
+                    style={{ width: "100%" }}
+                    options={[
+                      { value: 0, label: "0% (Mute Original)" },
+                      { value: 10, label: "10% (Subtle)" },
+                      { value: 15, label: "15% (Balanced)" },
+                      { value: 25, label: "25% (Music Bed)" },
+                      { value: 35, label: "35% (Loud BG)" },
+                      { value: 50, label: "50% (Half Volume)" },
+                    ]}
+                  />
+                </div>
+              )}
+
+              {onDubVolumeChange && (
+                <div className="settings-field">
+                  <Typography.Text className="settings-field-label">
+                    Dub Voice Gain
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={Number(dubVolume.toFixed(1))}
+                    onChange={(val) => onDubVolumeChange(Number(val))}
+                    disabled={running}
+                    style={{ width: "100%" }}
+                    options={[
+                      { value: 0.8, label: "0.8x (Softer)" },
+                      { value: 1.0, label: "1.0x (Standard)" },
+                      { value: 1.2, label: "1.2x (Clear)" },
+                      { value: 1.4, label: "1.4x (Boosted)" },
+                      { value: 1.6, label: "1.6x (Strong)" },
+                    ]}
+                  />
+                </div>
+              )}
+
+              {onSubtitleFontSizeChange && (
+                <div className="settings-field">
+                  <Typography.Text className="settings-field-label">
+                    Burn Subtitle Font Size
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={subtitleFontSize}
+                    onChange={onSubtitleFontSizeChange}
+                    disabled={running}
+                    style={{ width: "100%" }}
+                    options={[
+                      { value: 16, label: "16 px (Compact)" },
+                      { value: 20, label: "20 px (Default)" },
+                      { value: 24, label: "24 px (Medium)" },
+                      { value: 28, label: "28 px (Large)" },
+                      { value: 34, label: "34 px (Extra Large)" },
+                    ]}
+                  />
+                </div>
+              )}
+
+              {onSubtitleMarginVChange && (
+                <div className="settings-field">
+                  <Typography.Text className="settings-field-label">
+                    Burn Subtitle Margin
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={subtitleMarginV}
+                    onChange={onSubtitleMarginVChange}
+                    disabled={running}
+                    style={{ width: "100%" }}
+                    options={[
+                      { value: 16, label: "Low (16 px)" },
+                      { value: 28, label: "Standard (28 px)" },
+                      { value: 52, label: "Mid (52 px)" },
+                      { value: 84, label: "High (84 px)" },
+                    ]}
+                  />
+                </div>
+              )}
             </div>
 
             <Space wrap size={14} style={{ marginTop: 10 }}>
@@ -864,7 +984,7 @@ export function SettingsModal({
                     Khmer Dub Studio
                   </Typography.Text>
                   <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                    v{updateInfo?.currentVersion || "0.1.1"}
+                    v{updateInfo?.currentVersion || "0.1.2"}
                   </Tag>
                   <Tag style={{ marginInlineEnd: 0 }}>LOCAL</Tag>
                 </Space>
@@ -1001,7 +1121,7 @@ export function SettingsModal({
               style={{ justifyContent: "space-between", width: "100%" }}
             >
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                Current: v{updateInfo?.currentVersion || "0.1.1"}
+                Current: v{updateInfo?.currentVersion || "0.1.2"}
                 {updateInfo
                   ? updateInfo.updateAvailable
                     ? ` · New: v${updateInfo.latestVersion}`

@@ -1,6 +1,12 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { EnvStatus, LlmConfig, Segment } from "../types";
+import {
+  DEFAULT_STUDIO_TOOL_SETTINGS,
+  STUDIO_DEFAULTS_STORAGE_KEY,
+  loadStudioToolDefaults,
+  saveStudioToolDefaults,
+} from "../types";
 import { StudioLogo } from "./Icons";
 import { SettingsModal } from "./SettingsModal";
 import { SetupWizardModal } from "./SetupWizardModal";
@@ -437,5 +443,128 @@ describe("SettingsModal & StudioLogo", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Re-check/i }));
     expect(onRecheckEnv).toHaveBeenCalledTimes(1);
+  }, 15000);
+
+  it("persists video/tool defaults and wires Save as Default", () => {
+    localStorage.removeItem(STUDIO_DEFAULTS_STORAGE_KEY);
+    expect(loadStudioToolDefaults()).toEqual(DEFAULT_STUDIO_TOOL_SETTINGS);
+
+    saveStudioToolDefaults({
+      ...DEFAULT_STUDIO_TOOL_SETTINGS,
+      asrModel: "small",
+      translateBackend: "llm",
+      bgVolume: 0.25,
+      duck: true,
+      removeVocals: true,
+      dubVolume: 1.2,
+      burnSubtitles: true,
+      subtitleFontSize: 28,
+      subtitleMarginV: 52,
+    });
+    const restored = loadStudioToolDefaults();
+    expect(restored.asrModel).toBe("small");
+    expect(restored.translateBackend).toBe("llm");
+    expect(restored.bgVolume).toBe(0.25);
+    expect(restored.duck).toBe(true);
+    expect(restored.burnSubtitles).toBe(true);
+    expect(restored.subtitleFontSize).toBe(28);
+    expect(restored.subtitleMarginV).toBe(52);
+
+    const onSaveStudioDefaults = vi.fn();
+    render(
+      <SettingsModal
+        open={true}
+        activeTab="general"
+        onTabChange={vi.fn()}
+        onClose={vi.fn()}
+        running={false}
+        theme="light"
+        onThemeChange={vi.fn()}
+        showSubtitleOverlay={true}
+        onShowSubtitleOverlayChange={vi.fn()}
+        dockCollapsed={false}
+        onDockCollapsedChange={vi.fn()}
+        asrModel="small"
+        onAsrModelChange={vi.fn()}
+        sourceLang="auto"
+        onSourceLangChange={vi.fn()}
+        diarize={true}
+        onDiarizeChange={vi.fn()}
+        numSpeakers=""
+        onNumSpeakersChange={vi.fn()}
+        translateBackend="llm"
+        onTranslateBackendChange={vi.fn()}
+        ttsBackend="edge"
+        onTtsBackendChange={vi.fn()}
+        ttsVoice="km-KH-PisethNeural"
+        onTtsVoiceChange={vi.fn()}
+        fitGaps={true}
+        onFitGapsChange={vi.fn()}
+        normalizeDub={true}
+        onNormalizeDubChange={vi.fn()}
+        duck={true}
+        onDuckChange={vi.fn()}
+        removeVocals={true}
+        onRemoveVocalsChange={vi.fn()}
+        subtitleFormat="srt"
+        onSubtitleFormatChange={vi.fn()}
+        dualSubtitles={false}
+        onDualSubtitlesChange={vi.fn()}
+        burnSubtitles={true}
+        onBurnSubtitlesChange={vi.fn()}
+        subtitleBox={false}
+        onSubtitleBoxChange={vi.fn()}
+        subtitlePosition="bottom"
+        onSubtitlePositionChange={vi.fn()}
+        bgVolume={0.25}
+        onBgVolumeChange={vi.fn()}
+        dubVolume={1.2}
+        onDubVolumeChange={vi.fn()}
+        subtitleFontSize={28}
+        onSubtitleFontSizeChange={vi.fn()}
+        subtitleMarginV={52}
+        onSubtitleMarginVChange={vi.fn()}
+        onSaveStudioDefaults={onSaveStudioDefaults}
+        onResetStudioDefaults={vi.fn()}
+        videoPath=""
+        onVideoPathChange={vi.fn()}
+        outputPath=""
+        onOutputPathChange={vi.fn()}
+        translatedJsonPath=""
+        finishedVideo=""
+        onPickVideo={vi.fn()}
+        onPickOutput={vi.fn()}
+        onLoadJson={vi.fn()}
+        onRevealPath={vi.fn()}
+        recentCount={0}
+        glossaryCount={0}
+        onClearRecentSessions={vi.fn()}
+        onClearSession={vi.fn()}
+        llmConfig={{
+          provider: "gemini",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+          model: "gemini-2.5-flash",
+          apiKey: "",
+          tone: "conversational",
+        }}
+        onLlmConfigChange={vi.fn()}
+        envStatus={null}
+        setupChecking={false}
+        onRecheckEnv={vi.fn()}
+        onOpenSetupWizard={vi.fn()}
+        updateInfo={null}
+        checkingUpdate={false}
+        installingUpdate={false}
+        onCheckForUpdates={vi.fn()}
+        onInstallUpdate={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Original Audio Mix")).toBeInTheDocument();
+    expect(screen.getByText("Dub Voice Gain")).toBeInTheDocument();
+    expect(screen.getByText("Burn Subtitle Font Size")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Save as Default/i }));
+    expect(onSaveStudioDefaults).toHaveBeenCalledTimes(1);
+    localStorage.removeItem(STUDIO_DEFAULTS_STORAGE_KEY);
   }, 15000);
 });

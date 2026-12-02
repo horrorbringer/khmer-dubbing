@@ -366,3 +366,163 @@ export interface GlossaryEntry {
   source: string;
   target: string;
 }
+
+export interface StudioToolDefaults {
+  asrModel: string;
+  sourceLang: string;
+  diarize: boolean;
+  numSpeakers: string;
+  translateBackend: string;
+  ttsBackend: string;
+  ttsVoice: string;
+  bgVolume: number;
+  duck: boolean;
+  removeVocals: boolean;
+  dubVolume: number;
+  normalizeDub: boolean;
+  fitGaps: boolean;
+  subtitleFormat: string;
+  dualSubtitles: boolean;
+  burnSubtitles: boolean;
+  subtitleFontSize: number;
+  subtitleMarginV: number;
+  subtitleBox: boolean;
+  subtitlePosition: "bottom" | "top";
+  showSubtitleOverlay: boolean;
+  dockCollapsed: boolean;
+}
+
+export const STUDIO_DEFAULTS_STORAGE_KEY = "khmer-dub-studio-defaults";
+
+export const DEFAULT_STUDIO_TOOL_SETTINGS: StudioToolDefaults = {
+  asrModel: "base",
+  sourceLang: "auto",
+  diarize: false,
+  numSpeakers: "",
+  translateBackend: "mymemory",
+  ttsBackend: "edge",
+  ttsVoice: EDGE_VOICES[0].id,
+  bgVolume: 0,
+  duck: false,
+  removeVocals: false,
+  dubVolume: 1.0,
+  normalizeDub: false,
+  fitGaps: true,
+  subtitleFormat: "none",
+  dualSubtitles: false,
+  burnSubtitles: false,
+  subtitleFontSize: 20,
+  subtitleMarginV: 28,
+  subtitleBox: false,
+  subtitlePosition: "bottom",
+  showSubtitleOverlay: true,
+  dockCollapsed: false,
+};
+
+export function loadStudioToolDefaults(): StudioToolDefaults {
+  try {
+    const raw = localStorage.getItem(STUDIO_DEFAULTS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_STUDIO_TOOL_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<StudioToolDefaults>;
+    return {
+      asrModel:
+        typeof parsed.asrModel === "string" && parsed.asrModel
+          ? parsed.asrModel
+          : DEFAULT_STUDIO_TOOL_SETTINGS.asrModel,
+      sourceLang:
+        typeof parsed.sourceLang === "string" && parsed.sourceLang
+          ? parsed.sourceLang
+          : DEFAULT_STUDIO_TOOL_SETTINGS.sourceLang,
+      diarize:
+        typeof parsed.diarize === "boolean"
+          ? parsed.diarize
+          : DEFAULT_STUDIO_TOOL_SETTINGS.diarize,
+      numSpeakers:
+        typeof parsed.numSpeakers === "string"
+          ? parsed.numSpeakers
+          : DEFAULT_STUDIO_TOOL_SETTINGS.numSpeakers,
+      translateBackend:
+        typeof parsed.translateBackend === "string" && parsed.translateBackend
+          ? parsed.translateBackend
+          : DEFAULT_STUDIO_TOOL_SETTINGS.translateBackend,
+      ttsBackend:
+        typeof parsed.ttsBackend === "string" && parsed.ttsBackend
+          ? parsed.ttsBackend
+          : DEFAULT_STUDIO_TOOL_SETTINGS.ttsBackend,
+      ttsVoice:
+        typeof parsed.ttsVoice === "string" && parsed.ttsVoice
+          ? parsed.ttsVoice
+          : DEFAULT_STUDIO_TOOL_SETTINGS.ttsVoice,
+      bgVolume:
+        typeof parsed.bgVolume === "number" && Number.isFinite(parsed.bgVolume)
+          ? Math.max(0, Math.min(2, parsed.bgVolume))
+          : DEFAULT_STUDIO_TOOL_SETTINGS.bgVolume,
+      duck:
+        typeof parsed.duck === "boolean"
+          ? parsed.duck
+          : DEFAULT_STUDIO_TOOL_SETTINGS.duck,
+      removeVocals:
+        typeof parsed.removeVocals === "boolean"
+          ? parsed.removeVocals
+          : DEFAULT_STUDIO_TOOL_SETTINGS.removeVocals,
+      dubVolume:
+        typeof parsed.dubVolume === "number" && Number.isFinite(parsed.dubVolume)
+          ? Math.max(0.1, Math.min(3, parsed.dubVolume))
+          : DEFAULT_STUDIO_TOOL_SETTINGS.dubVolume,
+      normalizeDub:
+        typeof parsed.normalizeDub === "boolean"
+          ? parsed.normalizeDub
+          : DEFAULT_STUDIO_TOOL_SETTINGS.normalizeDub,
+      fitGaps:
+        typeof parsed.fitGaps === "boolean"
+          ? parsed.fitGaps
+          : DEFAULT_STUDIO_TOOL_SETTINGS.fitGaps,
+      subtitleFormat:
+        typeof parsed.subtitleFormat === "string" && parsed.subtitleFormat
+          ? parsed.subtitleFormat
+          : DEFAULT_STUDIO_TOOL_SETTINGS.subtitleFormat,
+      dualSubtitles:
+        typeof parsed.dualSubtitles === "boolean"
+          ? parsed.dualSubtitles
+          : DEFAULT_STUDIO_TOOL_SETTINGS.dualSubtitles,
+      burnSubtitles:
+        typeof parsed.burnSubtitles === "boolean"
+          ? parsed.burnSubtitles
+          : DEFAULT_STUDIO_TOOL_SETTINGS.burnSubtitles,
+      subtitleFontSize:
+        typeof parsed.subtitleFontSize === "number" &&
+        Number.isFinite(parsed.subtitleFontSize)
+          ? Math.max(10, Math.min(48, parsed.subtitleFontSize))
+          : DEFAULT_STUDIO_TOOL_SETTINGS.subtitleFontSize,
+      subtitleMarginV:
+        typeof parsed.subtitleMarginV === "number" &&
+        Number.isFinite(parsed.subtitleMarginV)
+          ? Math.max(0, Math.min(160, parsed.subtitleMarginV))
+          : DEFAULT_STUDIO_TOOL_SETTINGS.subtitleMarginV,
+      subtitleBox:
+        typeof parsed.subtitleBox === "boolean"
+          ? parsed.subtitleBox
+          : DEFAULT_STUDIO_TOOL_SETTINGS.subtitleBox,
+      subtitlePosition:
+        parsed.subtitlePosition === "top" ? "top" : "bottom",
+      showSubtitleOverlay:
+        typeof parsed.showSubtitleOverlay === "boolean"
+          ? parsed.showSubtitleOverlay
+          : DEFAULT_STUDIO_TOOL_SETTINGS.showSubtitleOverlay,
+      dockCollapsed:
+        typeof parsed.dockCollapsed === "boolean"
+          ? parsed.dockCollapsed
+          : DEFAULT_STUDIO_TOOL_SETTINGS.dockCollapsed,
+    };
+  } catch {
+    return { ...DEFAULT_STUDIO_TOOL_SETTINGS };
+  }
+}
+
+export function saveStudioToolDefaults(defaults: StudioToolDefaults): void {
+  try {
+    localStorage.setItem(STUDIO_DEFAULTS_STORAGE_KEY, JSON.stringify(defaults));
+  } catch {
+    // ignore storage errors
+  }
+}

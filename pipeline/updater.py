@@ -38,7 +38,7 @@ def _select_windows_installer_asset(assets: list[dict[str, Any]]) -> dict[str, A
 
 def check_latest_release(
     repo: str = DEFAULT_GITHUB_REPO,
-    current_version: str = "0.1.1",
+    current_version: str = "0.1.2",
 ) -> dict[str, Any]:
     """Query GitHub Releases latest endpoint and compare against current_version."""
     import httpx
@@ -122,7 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     check_p = sub.add_parser("check", help="Check latest GitHub release.")
     check_p.add_argument("--repo", default=DEFAULT_GITHUB_REPO)
-    check_p.add_argument("--current-version", default="0.1.1")
+    check_p.add_argument("--current-version", default="0.1.2")
     check_p.add_argument("--json", action="store_true")
 
     dl_p = sub.add_parser("download", help="Download installer .exe.")
