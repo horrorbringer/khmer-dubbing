@@ -109,12 +109,12 @@ export function TableEmptyAndLoading({
             <Typography.Text strong style={{ fontSize: 15 }}>
               {videoPath
                 ? `Ready to transcribe: ${getBaseName(videoPath)}`
-                : "No transcript segments loaded yet"}
+                : "Start a new dubbing project"}
             </Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
               {videoPath
-                ? "Run Transcribe (M1–M2) to extract dialogue and translate it into editable Khmer dub lines."
-                : "Choose a video file and click Transcribe (M1–M2), or load an existing translated JSON."}
+                ? "Create a transcript, review the Khmer lines, then export the dubbed video."
+                : "Open a video, or bring in an existing transcript or subtitle file."}
             </Typography.Text>
           </Space>
         }
@@ -126,7 +126,7 @@ export function TableEmptyAndLoading({
               icon={<ThunderboltOutlined />}
               onClick={onTranscribe}
             >
-              Transcribe &amp; Translate (M1–M2)
+              Create Transcript
             </Button>
           ) : (
             <Button
@@ -142,18 +142,18 @@ export function TableEmptyAndLoading({
           </Button>
           {onImportSubtitle && (
             <Button icon={<FileTextOutlined />} onClick={onImportSubtitle}>
-              Import Sub (.srt/.vtt)
+              Import Subtitles
             </Button>
           )}
         </Space>
       </Empty>
 
       <div className="empty-flow-hints">
-        <span>1. Open Video</span>
+        <span>1. Open a video</span>
         <i>→</i>
-        <span>2. Transcribe &amp; Edit Khmer</span>
+        <span>2. Transcribe &amp; edit Khmer</span>
         <i>→</i>
-        <span>3. Render Dub</span>
+        <span>3. Export the dub</span>
       </div>
     </div>
   );

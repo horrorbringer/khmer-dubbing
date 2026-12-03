@@ -546,3 +546,202 @@ def test_synthesize_segments_differentiates_shared_edge_voices(
         ("km-KH-PisethNeural", 9, 4),
         ("km-KH-PisethNeural", -12, 5),
     ]
+
+
+def test_edge_voice_presets_resolve_base_voice_and_prosody(tmp_path: Path) -> None:
+    seen: list[tuple[str, int, int]] = []
+
+    def fake_synth(
+        _text: str,
+        wav_path: Path,
+        sample_rate: int = 24000,
+        voice: str = "",
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+        **_kwargs: object,
+    ) -> Path:
+        seen.append((voice, pitch_hz, rate_pct))
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate, 300, dtype=np.int16), wav_path, sample_rate=sample_rate
+        )
+
+    assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:narrator") == (
+        "km-KH-PisethNeural",
+        -10,
+        -4,
+    )
+    assert tts.resolve_edge_voice_preset(
+        "km-KH-SreymomNeural:bright", pitch_hz=3, rate_pct=-2
+    ) == ("km-KH-SreymomNeural", 17, 3)
+
+    segments = [
+        {
+            "start": 0.0,
+            "end": 1.2,
+            "speaker": "SPEAKER_00",
+            "km_text": "សួស្តី",
+        },
+        {
+            "start": 1.3,
+            "end": 2.5,
+            "speaker": "SPEAKER_01",
+            "km_text": "បាទ",
+            "pitch": 2,
+            "rate": -1,
+        },
+    ]
+    tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dub_presets.wav",
+        segments_dir=tmp_path / "segs_presets",
+        backend="edge",
+        voice="km-KH-SreymomNeural:soft",
+        speaker_voices={"SPEAKER_01": "km-KH-PisethNeural:narrator"},
+        synthesizer_fn=fake_synth,
+    )
+    assert seen == [
+        ("km-KH-SreymomNeural", -8, -4),
+        ("km-KH-PisethNeural", -8, -5),
+    ]
+
+
+def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
+    presets = tts.EDGE_VOICE_PRESETS
+    assert len(presets) >= 10  # 4 originals + at least 6 new presets
+    assert set(presets) >= {
+        # Original IDs must stay intact for saved sessions and shared links.
+        "km-KH-SreymomNeural:bright",
+        "km-KH-SreymomNeural:soft",
+        "km-KH-PisethNeural:narrator",
+        "km-KH-PisethNeural:energetic",
+    }
+    assert len(set(presets.values())) == len(presets)
+
+    for virtual_id, (base_voice, pitch_hz, rate_pct) in presets.items():
+        assert virtual_id.startswith(f"{base_voice}:")
+        assert base_voice in {"km-KH-SreymomNeural", "km-KH-PisethNeural"}
+        # Stay inside natural-sounding Edge TTS bounds.
+        assert -40 <= pitch_hz <= 40, virtual_id
+        assert -25 <= rate_pct <= 25, virtual_id
+        assert tts.resolve_edge_voice_preset(virtual_id) == (
+            base_voice,
+            pitch_hz,
+            rate_pct,
+        )
+        # Deltas must be valid signed strings accepted by edge-tts.
+        assert tts._format_edge_delta(pitch_hz, "Hz") == f"{pitch_hz:+d}Hz"
+        assert tts._format_edge_delta(rate_pct, "%") == f"{rate_pct:+d}%"
+
+    # Unknown IDs still pass through untouched (plain Edge voice names).
+    assert tts.resolve_edge_voice_preset("km-KH-PisethNeural", 3, -2) == (
+        "km-KH-PisethNeural",
+        3,
+        -2,
+    )
+
+
+def test_edge_raw_cache_persists_partial_batch_and_skips_refetch_on_resume_or_refit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = tmp_path / "tts_cache"
+    downloaded_texts: list[str] = []
+    fail_third = True
+
+    async def fake_edge_save(
+        text: str,
+        _voice: str,
+        out_mp3: Path,
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+    ) -> None:
+        downloaded_texts.append(text)
+        if fail_third and text == "អរគុណ":
+            raise RuntimeError("simulated interruption on 3rd line")
+        out_mp3.write_bytes(b"fake-mp3-data")
+
+    def fake_convert(
+        _src_audio: Path,
+        out_wav: Path,
+        sample_rate: int = 24000,
+        tempo: float = 1.0,
+    ) -> Path:
+        dur_samples = max(1200, int(round((sample_rate * 1.4) / max(tempo, 0.5))))
+        return audio.write_pcm16_mono_wav(
+            np.full(dur_samples, 400, dtype=np.int16),
+            out_wav,
+            sample_rate=sample_rate,
+        )
+
+    monkeypatch.setattr(tts, "_edge_save_async", fake_edge_save)
+    monkeypatch.setattr(tts, "convert_to_wav", fake_convert)
+
+    segments = [
+        {"start": 0.0, "end": 1.0, "km_text": "សួស្តី"},
+        {"start": 1.5, "end": 2.5, "km_text": "បាទ"},
+        {"start": 3.0, "end": 4.0, "km_text": "អរគុណ"},
+        {"start": 4.5, "end": 5.5, "km_text": "សួស្តី"},
+    ]
+
+    # Run partial prefetch directly (3 unique lines -> 2 succeed, 3rd fails mid-batch)
+    prefetch_tmp = tmp_path / "prefetch_tmp"
+    prefetch_tmp.mkdir(parents=True, exist_ok=True)
+    jobs = [
+        (
+            idx,
+            seg["km_text"],
+            tts.DEFAULT_EDGE_VOICE,
+            0,
+            0,
+            tts._build_raw_cache_path(
+                cache_dir,
+                seg["km_text"],
+                "edge",
+                tts.DEFAULT_EDGE_VOICE,
+                tts.DEFAULT_MMS_MODEL,
+                0,
+                0,
+                24000,
+            ),
+        )
+        for idx, seg in enumerate(segments)
+    ]
+    result_map = tts._prefetch_edge_raw_wavs(jobs, prefetch_tmp, 24000)
+
+    # First, second, and duplicate fourth line point to persisted raw WAVs; failed 3rd is absent.
+    assert sorted(result_map.keys()) == [0, 1, 3]
+    raw_files = list((cache_dir / "raw").glob("*.wav"))
+    assert len(raw_files) == 2
+    assert not list((cache_dir / "raw").glob("*.part.wav"))
+    assert downloaded_texts.count("សួស្តី") == 1  # deduplicated within batch
+
+    # Resume full synthesize_segments: lines 0, 1, 3 skip Edge download completely; only "អរគុណ" downloads.
+    downloaded_texts.clear()
+    fail_third = False
+    report = tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dub_resumed.wav",
+        segments_dir=tmp_path / "segs_resumed",
+        total_duration=6.0,
+        backend="edge",
+        max_speed=1.35,
+        fit_gaps=False,
+        cache_dir=cache_dir,
+    )
+    assert report["segment_count"] == 4
+    assert downloaded_texts == ["អរគុណ"]
+    assert len(list((cache_dir / "raw").glob("*.wav"))) == 3
+
+    # Changing fit_gaps/max_speed misses fitted cache, yet uses raw cache with ZERO Edge calls.
+    downloaded_texts.clear()
+    refit_report = tts.synthesize_segments(
+        segments=segments,
+        output_wav_path=tmp_path / "dub_refit.wav",
+        segments_dir=tmp_path / "segs_refit",
+        total_duration=6.0,
+        backend="edge",
+        max_speed=1.20,
+        fit_gaps=True,
+        cache_dir=cache_dir,
+    )
+    assert refit_report["segment_count"] == 4
+    assert downloaded_texts == []

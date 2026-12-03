@@ -47,6 +47,11 @@ def test_run_pipeline_emits_progress_json_and_calls_m1_to_m4(
     monkeypatch.setattr(run_all, "run_m2", fake_m2)
     monkeypatch.setattr(run_all, "run_m3", fake_m3)
     monkeypatch.setattr(run_all, "run_m4", fake_m4)
+    monkeypatch.setattr(
+        run_all,
+        "collect_render_qc",
+        lambda **_kwargs: {"status": "pass", "summary": "stub", "checks": []},
+    )
 
     code = run_all.main([str(video), "-o", str(out_video), "--progress-json"])
     assert code == 0
@@ -56,6 +61,7 @@ def test_run_pipeline_emits_progress_json_and_calls_m1_to_m4(
     events = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert [e["event"] for e in events] == ["stage", "stage", "stage", "stage", "done"]
     assert events[-1]["output_video"] == str(out_video.resolve())
+    assert events[-1]["qc"]["status"] == "pass"
 
 
 def test_run_pipeline_missing_video(
@@ -149,6 +155,11 @@ def test_run_pipeline_prepare_and_render_modes(
 
     monkeypatch.setattr(run_all, "run_m3", fake_m3)
     monkeypatch.setattr(run_all, "run_m4", fake_m4)
+    monkeypatch.setattr(
+        run_all,
+        "collect_render_qc",
+        lambda **_kwargs: {"status": "pass", "summary": "stub", "checks": []},
+    )
 
     assert (
         run_all.main(
@@ -240,6 +251,11 @@ def test_run_pipeline_remove_vocals_passes_bg_audio_to_m4(
         run_all, "extract_instrumental_from_video", fake_extract_instrumental
     )
     monkeypatch.setattr(run_all, "run_m4", fake_m4)
+    monkeypatch.setattr(
+        run_all,
+        "collect_render_qc",
+        lambda **_kwargs: {"status": "pass", "summary": "stub", "checks": []},
+    )
 
     code = run_all.main(
         [
@@ -337,3 +353,87 @@ def test_run_pipeline_caches_stage1_transcript_when_stage2_fails(
     )
     assert m1_calls == 1
     assert out_json.is_file()
+
+
+def test_run_pipeline_forwards_asr_backend_and_isolates_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "cloud_ep.mp4"
+    video.write_bytes(b"video-bytes")
+    out_json = tmp_path / "translated.json"
+
+    captured_m1_calls: list[dict[str, object]] = []
+
+    def fake_m1(video_path: Path, output_path: Path, **kwargs: object) -> Path:
+        captured_m1_calls.append(kwargs)
+        output_path.write_text(
+            json.dumps(
+                {
+                    "language": "en",
+                    "duration": 1.5,
+                    "backend": kwargs.get("asr_backend"),
+                    "model": kwargs.get("model_size"),
+                    "segments": [
+                        {
+                            "start": 0.0,
+                            "end": 1.5,
+                            "speaker": "SPEAKER_00",
+                            "text": "Hello cloud",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return output_path
+
+    def fake_m2(transcript_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        output_path.write_text(
+            json.dumps(
+                {
+                    "duration": 1.5,
+                    "segments": [
+                        {
+                            "start": 0.0,
+                            "end": 1.5,
+                            "speaker": "SPEAKER_00",
+                            "source_text": "Hello cloud",
+                            "km_text": "សួស្តី",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return output_path
+
+    monkeypatch.setattr(run_all, "run_m1", fake_m1)
+    monkeypatch.setattr(run_all, "run_m2", fake_m2)
+
+    local_cache = run_all._get_asr_cache_path(
+        video.resolve(), None, None, False, None, asr_backend="local"
+    )
+    groq_cache = run_all._get_asr_cache_path(
+        video.resolve(), None, None, False, None, asr_backend="groq"
+    )
+    assert local_cache != groq_cache
+
+    code = run_all.main(
+        [
+            str(video),
+            "--mode",
+            "prepare",
+            "--translated-json",
+            str(out_json),
+            "--asr-backend",
+            "groq",
+            "--asr-base-url",
+            "https://proxy.example/v1",
+        ]
+    )
+    assert code == 0
+    assert len(captured_m1_calls) == 1
+    assert captured_m1_calls[0]["asr_backend"] == "groq"
+    assert captured_m1_calls[0]["model_size"] == "whisper-large-v3-turbo"
+    assert captured_m1_calls[0]["asr_base_url"] == "https://proxy.example/v1"

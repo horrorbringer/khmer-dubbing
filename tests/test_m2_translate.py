@@ -63,6 +63,39 @@ def test_nllb_backend_token_format(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fn("Hello") == "សួស្តី"
 
 
+def test_translate_segments_nllb_translates_every_segment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    segments = [
+        {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "Hello"},
+        {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01", "text": "World"},
+    ]
+    seen: dict[str, list[int]] = {}
+
+    def fake_nllb(
+        *,
+        segments: list[dict[str, object]],
+        target_indices: list[int],
+        source_lang: str,
+        target_lang: str,
+        glossary: dict[str, str] | None = None,
+    ) -> dict[int, str]:
+        seen["targets"] = list(target_indices)
+        return {0: "សួស្តី", 1: "ពិភពលោក"}
+
+    monkeypatch.setattr(translate, "_translate_indices_nllb", fake_nllb)
+
+    result = translate.translate_segments(
+        segments,
+        source_lang="en",
+        target_lang="km",
+        backend="nllb",
+    )
+
+    assert seen["targets"] == [0, 1]
+    assert [row["km_text"] for row in result] == ["សួស្តី", "ពិភពលោក"]
+
+
 def test_translate_segments_preserves_timestamps_and_skips_empty() -> None:
     calls: list[str] = []
 
@@ -231,6 +264,73 @@ def test_retranslate_segments_partial_and_glossary() -> None:
     )
     assert all_updated[0]["source_text"] == "Hi there"
     assert all_updated[0]["km_text"] == "KM:Hi there"
+
+
+def test_retranslate_preserves_per_line_settings() -> None:
+    def fake_translate(text: str) -> str:
+        return f"KM:{text}"
+
+    segments = [
+        {
+            "start": 0.0,
+            "end": 1.5,
+            "speaker": "SPEAKER_00",
+            "source_text": "Hello",
+            "km_text": "OLD_0",
+            "rate": 12,
+            "pitch": -30,
+        },
+        {
+            "start": 1.5,
+            "end": 3.0,
+            "speaker": "SPEAKER_01",
+            "source_text": "Goodbye",
+            "km_text": "OLD_1",
+            "rate": -5,
+            "pitch": 20,
+        },
+    ]
+
+    updated = translate.retranslate_segments(segments, translator_fn=fake_translate)
+    assert [seg["km_text"] for seg in updated] == ["KM:Hello", "KM:Goodbye"]
+    assert updated[0]["rate"] == 12
+    assert updated[0]["pitch"] == -30
+    assert updated[1]["rate"] == -5
+    assert updated[1]["pitch"] == 20
+
+    partial = translate.retranslate_segments(
+        segments, translator_fn=fake_translate, indices=[0]
+    )
+    assert partial[0]["km_text"] == "KM:Hello"
+    assert partial[1]["km_text"] == "OLD_1"
+    assert partial[1]["rate"] == -5
+    assert partial[1]["pitch"] == 20
+
+
+def test_retranslate_keeps_going_when_one_line_fails() -> None:
+    calls: list[str] = []
+
+    def flaky_translate(text: str) -> str:
+        calls.append(text)
+        if text == "boom":
+            raise RuntimeError("network down")
+        return f"KM:{text}"
+
+    segments = [
+        {"start": 0.0, "end": 1.0, "source_text": "one", "km_text": "OLD_1"},
+        {"start": 1.0, "end": 2.0, "source_text": "boom", "km_text": "OLD_2"},
+        {"start": 2.0, "end": 3.0, "source_text": "three", "km_text": "OLD_3"},
+    ]
+
+    updated = translate.retranslate_segments(segments, translator_fn=flaky_translate)
+    assert [seg["km_text"] for seg in updated] == ["KM:one", "OLD_2", "KM:three"]
+    assert calls == ["one", "boom", "three"]
+
+    def always_fail(_text: str) -> str:
+        raise RuntimeError("all down")
+
+    with pytest.raises(RuntimeError, match="all down"):
+        translate.retranslate_segments(segments, translator_fn=always_fail)
 
 
 def test_retranslate_cli_writes_selected_indices(

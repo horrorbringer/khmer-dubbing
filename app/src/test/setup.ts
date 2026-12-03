@@ -32,6 +32,7 @@ if (typeof HTMLCanvasElement !== "undefined") {
       beginPath: () => {},
       roundRect: () => {},
       fill: () => {},
+      setTransform: () => {},
       fillStyle: "",
     }) as unknown as CanvasRenderingContext2D) as unknown as HTMLCanvasElement["getContext"];
 }

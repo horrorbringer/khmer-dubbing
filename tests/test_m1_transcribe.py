@@ -271,3 +271,297 @@ def test_extract_audio_preserves_delayed_audio_offset(tmp_path: Path) -> None:
     assert active.size > 0
     first_sound_sec = float(active[0]) / 16000.0
     assert 0.35 <= first_sound_sec <= 0.50
+
+
+def test_transcribe_groq_posts_verbose_json_and_normalizes_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    wav_path = tmp_path / "clip.wav"
+    audio.write_pcm16_mono_wav(
+        np.zeros(16000 * 2, dtype=np.int16), wav_path, sample_rate=16000
+    )
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_123")
+    monkeypatch.delenv("KHMER_DUB_ASR_CONFIG", raising=False)
+
+    captured: dict[str, object] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, object]:
+            return {
+                "language": "english",
+                "duration": 2.0,
+                "segments": [
+                    {"start": 0.1, "end": 1.2, "text": "  Hello from Groq. "},
+                    {"start": 1.3, "end": 1.9, "text": "   "},
+                ],
+            }
+
+    def fake_post(url: str, **kwargs: object) -> FakeResponse:
+        captured["url"] = url
+        captured["headers"] = kwargs.get("headers")
+        captured["data"] = kwargs.get("data")
+        files = kwargs.get("files") or {}
+        if isinstance(files, dict) and "file" in files:
+            fname, fh, mime = files["file"]
+            captured["file"] = (fname, len(fh.read()), mime)
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    result = transcribe.transcribe_audio(wav_path, backend="groq", language="en")
+    assert captured["url"] == "https://api.groq.com/openai/v1/audio/transcriptions"
+    assert captured["headers"] == {"Authorization": "Bearer gsk_test_123"}
+    assert captured["data"] == {
+        "model": "whisper-large-v3-turbo",
+        "response_format": "verbose_json",
+        "timestamp_granularities[]": "segment",
+        "language": "en",
+    }
+    assert captured["file"][0] == "clip.wav"
+    assert captured["file"][2] == "audio/wav"
+    assert result["backend"] == "groq"
+    assert result["model"] == "whisper-large-v3-turbo"
+    assert result["language"] == "en"
+    assert result["segments"] == [
+        {"start": 0.1, "end": 1.2, "speaker": "SPEAKER_00", "text": "Hello from Groq."}
+    ]
+
+
+def test_transcribe_openai_respects_custom_base_url_and_requires_key_for_official(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    wav_path = tmp_path / "clip.wav"
+    audio.write_pcm16_mono_wav(
+        np.zeros(16000, dtype=np.int16), wav_path, sample_rate=16000
+    )
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("KHMER_DUB_ASR_CONFIG", raising=False)
+    monkeypatch.delenv("KHMER_DUB_ASR_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="OpenAI ASR requires an API key"):
+        transcribe.transcribe_audio(wav_path, backend="openai")
+
+    captured: dict[str, object] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, object]:
+            return {
+                "language": "chinese",
+                "duration": 1.0,
+                "text": "你好",
+            }
+
+    def fake_post(url: str, **kwargs: object) -> FakeResponse:
+        captured["url"] = url
+        captured["data"] = kwargs.get("data")
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    result = transcribe.transcribe_audio(
+        wav_path,
+        backend="openai",
+        model_size="custom-whisper-v3",
+        base_url="http://localhost:8080/v1/",
+    )
+    assert captured["url"] == "http://localhost:8080/v1/audio/transcriptions"
+    assert captured["data"]["model"] == "custom-whisper-v3"
+    assert result["backend"] == "openai"
+    assert result["model"] == "custom-whisper-v3"
+    assert result["language"] == "zh"
+    assert result["segments"] == [
+        {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "你好"}
+    ]
+
+
+def test_transcribe_gemini_reuses_llm_config_key_and_parses_structured_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    wav_path = tmp_path / "clip.wav"
+    audio.write_pcm16_mono_wav(
+        np.zeros(16000 * 3, dtype=np.int16), wav_path, sample_rate=16000
+    )
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("KHMER_DUB_ASR_CONFIG", raising=False)
+    monkeypatch.delenv("KHMER_DUB_ASR_API_KEY", raising=False)
+    monkeypatch.setenv(
+        "KHMER_DUB_LLM_CONFIG",
+        json.dumps({"provider": "gemini", "api_key": "gem-shared-key"}),
+    )
+
+    captured: dict[str, object] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, object]:
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "language": "en",
+                                            "segments": [
+                                                {
+                                                    "start": 0.25,
+                                                    "end": 1.8,
+                                                    "text": "First Gemini line.",
+                                                },
+                                                {
+                                                    "start": 2.0,
+                                                    "end": 4.5,
+                                                    "text": "Clamped end.",
+                                                },
+                                            ],
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    def fake_post(url: str, **kwargs: object) -> FakeResponse:
+        captured["url"] = url
+        captured["headers"] = kwargs.get("headers")
+        captured["json"] = kwargs.get("json")
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    result = transcribe.transcribe_audio(wav_path, backend="gemini")
+    assert (
+        captured["url"]
+        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    )
+    assert captured["headers"] == {
+        "x-goog-api-key": "gem-shared-key",
+        "Content-Type": "application/json",
+    }
+    payload = captured["json"]
+    assert payload["generationConfig"]["responseMimeType"] == "application/json"
+    inline_part = payload["contents"][0]["parts"][1]["inlineData"]
+    assert inline_part["mimeType"] == "audio/wav"
+    assert len(inline_part["data"]) > 0
+    assert result["backend"] == "gemini"
+    assert result["model"] == "gemini-2.5-flash"
+    assert result["language"] == "en"
+    assert result["duration"] == 3.0
+    assert result["segments"] == [
+        {
+            "start": 0.25,
+            "end": 1.8,
+            "speaker": "SPEAKER_00",
+            "text": "First Gemini line.",
+        },
+        {
+            "start": 2.0,
+            "end": 3.0,
+            "speaker": "SPEAKER_00",
+            "text": "Clamped end.",
+        },
+    ]
+
+
+def test_transcribe_cloud_compresses_oversized_audio_to_mp3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    wav_path = tmp_path / "big.wav"
+    audio.write_pcm16_mono_wav(
+        np.zeros(16000, dtype=np.int16), wav_path, sample_rate=16000
+    )
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_compress")
+    monkeypatch.setattr(transcribe, "MAX_CLOUD_UPLOAD_BYTES", 1024)
+
+    ffmpeg_cmds: list[list[str]] = []
+
+    def fake_run_ffmpeg(cmd: list[str], _label: str) -> None:
+        ffmpeg_cmds.append(cmd)
+        out_mp3 = Path(cmd[-1])
+        out_mp3.write_bytes(b"ID3" + b"\x00" * 100)
+
+    captured_upload: dict[str, object] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, object]:
+            return {
+                "language": "en",
+                "duration": 1.0,
+                "segments": [{"start": 0.0, "end": 1.0, "text": "Compressed OK."}],
+            }
+
+    def fake_post(url: str, **kwargs: object) -> FakeResponse:
+        files = kwargs.get("files") or {}
+        fname, fh, mime = files["file"]
+        captured_upload["name"] = fname
+        captured_upload["size"] = len(fh.read())
+        captured_upload["mime"] = mime
+        return FakeResponse()
+
+    monkeypatch.setattr(transcribe, "run_ffmpeg", fake_run_ffmpeg)
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    result = transcribe.transcribe_audio(wav_path, backend="groq")
+    assert len(ffmpeg_cmds) == 1
+    assert "libmp3lame" in ffmpeg_cmds[0]
+    assert captured_upload["name"].endswith(".mp3")
+    assert captured_upload["mime"] == "audio/mpeg"
+    assert captured_upload["size"] == 103
+    assert result["segments"][0]["text"] == "Compressed OK."
+
+
+def test_m1_cli_cloud_asr_preserves_diarize_and_gender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    video = tmp_path / "clip.mp4"
+    out_json = tmp_path / "transcript.json"
+    _make_sample_video(video, duration_sec=1.0)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_diarize")
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict[str, object]:
+            return {
+                "language": "en",
+                "duration": 1.0,
+                "segments": [{"start": 0.0, "end": 1.0, "text": "Hello speaker."}],
+            }
+
+    monkeypatch.setattr(httpx, "post", lambda *_args, **_kwargs: FakeResponse())
+    monkeypatch.setattr(
+        m1_transcribe,
+        "diarize_audio",
+        lambda *_args, **_kwargs: [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_01"}],
+    )
+
+    code = m1_transcribe.main(
+        [str(video), "-o", str(out_json), "--asr-backend", "groq", "--diarize"]
+    )
+    assert code == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["backend"] == "groq"
+    assert payload["model"] == "whisper-large-v3-turbo"
+    assert payload["diarized"] is True
+    assert payload["segments"][0]["speaker"] == "SPEAKER_01"
+    assert payload["speaker_genders"]["SPEAKER_01"] == "female"

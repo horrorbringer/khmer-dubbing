@@ -15,12 +15,41 @@ export interface Segment {
   pitch?: number;
 }
 
+export interface RenderQcCheck {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+}
+
+export interface RenderQcMetrics {
+  outputExists?: boolean;
+  fileSizeMb?: number;
+  sourceDuration?: number | null;
+  outputDuration?: number | null;
+  durationDelta?: number | null;
+  videoStreams?: number | null;
+  audioStreams?: number | null;
+  integratedLufs?: number | null;
+  peakDb?: number | null;
+  maxDriftSec?: number | null;
+}
+
+export interface RenderQc {
+  status: "pass" | "warn" | "fail";
+  summary: string;
+  checks: RenderQcCheck[];
+  metrics?: RenderQcMetrics;
+}
+
 export interface PipelineResult {
   outputVideo: string | null;
   translatedJson: string | null;
   subtitlesPath: string | null;
   segments: Segment[] | null;
   speakerGenders?: Record<string, string> | null;
+  speakerPitches?: Record<string, number> | null;
+  qc?: RenderQc | null;
 }
 
 export interface EnvStatus {
@@ -81,6 +110,133 @@ export interface WaveformResult {
   duration: number;
   bins: number;
   peaks: number[];
+}
+
+export type AsrBackend = "local" | "groq" | "openai" | "gemini";
+
+export type CloudAsrBackend = Exclude<AsrBackend, "local">;
+
+export interface AsrProviderConfig {
+  model: string;
+  baseUrl: string;
+  apiKey: string;
+}
+
+export type AsrCloudConfigs = Record<CloudAsrBackend, AsrProviderConfig>;
+
+export const ASR_BACKEND_OPTIONS = [
+  { value: "local", label: "Local Whisper (Offline)" },
+  { value: "groq", label: "Groq Whisper (Cloud)" },
+  { value: "openai", label: "OpenAI Whisper (Cloud)" },
+  { value: "gemini", label: "Google Gemini (Cloud)" },
+] as const;
+
+/** Local faster-whisper sizes offered in the UI, with download size and speed guide. */
+export const ASR_LOCAL_MODELS = [
+  {
+    value: "tiny",
+    label: "Tiny · fastest (75 MB)",
+    hint: "≈8× realtime on 4 CPU threads. Rough accuracy — quick drafts only.",
+  },
+  {
+    value: "base",
+    label: "Base · balanced (145 MB)",
+    hint: "≈4× realtime. Fast, but weak on Khmer speech.",
+  },
+  {
+    value: "small",
+    label: "Small · accurate (480 MB)",
+    hint: "≈2× realtime. Best local accuracy that comfortably fits this laptop.",
+  },
+  {
+    value: "medium",
+    label: "Medium · slow (1.5 GB)",
+    hint: "≈4× slower than Small. Better Khmer accuracy, but long waits on CPU.",
+  },
+] as const;
+
+export const ASR_LOCAL_MODEL_OPTIONS = ASR_LOCAL_MODELS.map((model) => ({
+  value: model.value,
+  label: model.label,
+  title: model.hint,
+}));
+
+export const ASR_CLOUD_DEFAULTS: Record<
+  CloudAsrBackend,
+  { label: string; baseUrl: string; model: string; needsKey: boolean; envVar: string }
+> = {
+  groq: {
+    label: "Groq Whisper",
+    baseUrl: "https://api.groq.com/openai/v1",
+    model: "whisper-large-v3-turbo",
+    needsKey: true,
+    envVar: "GROQ_API_KEY",
+  },
+  openai: {
+    label: "OpenAI / Compatible ASR",
+    baseUrl: "https://api.openai.com/v1",
+    model: "whisper-1",
+    needsKey: true,
+    envVar: "OPENAI_API_KEY",
+  },
+  gemini: {
+    label: "Google Gemini ASR",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    model: "gemini-2.5-flash",
+    needsKey: true,
+    envVar: "GEMINI_API_KEY",
+  },
+};
+
+export const ASR_CLOUD_STORAGE_KEY = "khmer-dub-asr-config";
+
+export function createDefaultAsrCloudConfigs(): AsrCloudConfigs {
+  return {
+    groq: {
+      model: ASR_CLOUD_DEFAULTS.groq.model,
+      baseUrl: ASR_CLOUD_DEFAULTS.groq.baseUrl,
+      apiKey: "",
+    },
+    openai: {
+      model: ASR_CLOUD_DEFAULTS.openai.model,
+      baseUrl: ASR_CLOUD_DEFAULTS.openai.baseUrl,
+      apiKey: "",
+    },
+    gemini: {
+      model: ASR_CLOUD_DEFAULTS.gemini.model,
+      baseUrl: ASR_CLOUD_DEFAULTS.gemini.baseUrl,
+      apiKey: "",
+    },
+  };
+}
+
+export function loadAsrCloudConfigs(): AsrCloudConfigs {
+  const defaults = createDefaultAsrCloudConfigs();
+  try {
+    const raw = localStorage.getItem(ASR_CLOUD_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<
+      Record<CloudAsrBackend, Partial<AsrProviderConfig>>
+    >;
+    (["groq", "openai", "gemini"] as const).forEach((backend) => {
+      const item = parsed?.[backend];
+      if (!item || typeof item !== "object") return;
+      defaults[backend] = {
+        model:
+          typeof item.model === "string" && item.model.trim()
+            ? item.model
+            : ASR_CLOUD_DEFAULTS[backend].model,
+        baseUrl:
+          typeof item.baseUrl === "string" && item.baseUrl.trim()
+            ? item.baseUrl
+            : ASR_CLOUD_DEFAULTS[backend].baseUrl,
+        apiKey: typeof item.apiKey === "string" ? item.apiKey : "",
+      };
+    });
+    return defaults;
+  } catch {
+    return defaults;
+  }
 }
 
 export interface LlmConfig {
@@ -144,6 +300,7 @@ export interface StudioSession {
   outputPath: string;
   translatedJsonPath: string;
   finishedVideo: string;
+  asrBackend?: AsrBackend;
   asrModel: string;
   sourceLang: string;
   diarize: boolean;
@@ -189,6 +346,20 @@ export const STAGES = [
 export const EDGE_VOICES = [
   { id: "km-KH-SreymomNeural", label: "Sreymom (Female)" },
   { id: "km-KH-PisethNeural", label: "Piseth (Male)" },
+  { id: "km-KH-SreymomNeural:bright", label: "Sreymom Bright (Young Female)" },
+  { id: "km-KH-SreymomNeural:soft", label: "Sreymom Soft (Warm Female)" },
+  { id: "km-KH-SreymomNeural:cheerful", label: "Sreymom Cheerful (Upbeat Female)" },
+  { id: "km-KH-SreymomNeural:calm", label: "Sreymom Calm (Relaxed Female)" },
+  { id: "km-KH-SreymomNeural:newsreader", label: "Sreymom Newsreader (Clear Female)" },
+  { id: "km-KH-SreymomNeural:storyteller", label: "Sreymom Storyteller (Gentle Female)" },
+  { id: "km-KH-SreymomNeural:documentary", label: "Sreymom Documentary (Serious Female)" },
+  { id: "km-KH-PisethNeural:narrator", label: "Piseth Narrator (Deep Male)" },
+  { id: "km-KH-PisethNeural:energetic", label: "Piseth Energetic (Upbeat Male)" },
+  { id: "km-KH-PisethNeural:deep", label: "Piseth Deep (Low Male)" },
+  { id: "km-KH-PisethNeural:youthful", label: "Piseth Youthful (Young Male)" },
+  { id: "km-KH-PisethNeural:calm", label: "Piseth Calm (Relaxed Male)" },
+  { id: "km-KH-PisethNeural:newsreader", label: "Piseth Newsreader (Clear Male)" },
+  { id: "km-KH-PisethNeural:storyteller", label: "Piseth Storyteller (Warm Male)" },
 ] as const;
 
 export const EDGE_VOICE_BY_GENDER: Record<string, string> = {
@@ -196,15 +367,167 @@ export const EDGE_VOICE_BY_GENDER: Record<string, string> = {
   female: "km-KH-SreymomNeural",
 };
 
+interface GenderRoutingProfile {
+  base: string;
+  centerHz: number;
+  deepHz: number;
+  highHz: number;
+  deepPreset: string;
+  highPreset: string;
+  extremeHighPreset?: string;
+  palette: readonly string[];
+  ranks: Record<number, readonly number[]>;
+}
+
+const GENDER_ROUTING_PROFILES: Record<"male" | "female", GenderRoutingProfile> = {
+  male: {
+    base: "km-KH-PisethNeural",
+    centerHz: 120,
+    deepHz: 112,
+    highHz: 135,
+    deepPreset: "km-KH-PisethNeural:deep",
+    highPreset: "km-KH-PisethNeural:youthful",
+    palette: [
+      "km-KH-PisethNeural:deep",
+      "km-KH-PisethNeural:storyteller",
+      "km-KH-PisethNeural:narrator",
+      "km-KH-PisethNeural",
+      "km-KH-PisethNeural:newsreader",
+      "km-KH-PisethNeural:energetic",
+      "km-KH-PisethNeural:youthful",
+    ],
+    ranks: {
+      3: [0, 3, 6],
+      4: [0, 2, 3, 6],
+      5: [0, 2, 3, 5, 6],
+      6: [0, 1, 2, 3, 5, 6],
+    },
+  },
+  female: {
+    base: "km-KH-SreymomNeural",
+    centerHz: 210,
+    deepHz: 198,
+    highHz: 225,
+    deepPreset: "km-KH-SreymomNeural:soft",
+    highPreset: "km-KH-SreymomNeural:bright",
+    extremeHighPreset: "km-KH-SreymomNeural:cheerful",
+    palette: [
+      "km-KH-SreymomNeural:storyteller",
+      "km-KH-SreymomNeural:soft",
+      "km-KH-SreymomNeural:calm",
+      "km-KH-SreymomNeural",
+      "km-KH-SreymomNeural:newsreader",
+      "km-KH-SreymomNeural:bright",
+      "km-KH-SreymomNeural:cheerful",
+    ],
+    ranks: {
+      3: [1, 3, 5],
+      4: [0, 1, 3, 5],
+      5: [0, 1, 3, 5, 6],
+      6: [0, 1, 2, 3, 5, 6],
+    },
+  },
+};
+
+function selectPitchRankedPresets(
+  gender: "male" | "female",
+  rankedSpeakers: Array<[string, number | null]>,
+): string[] {
+  const profile = GENDER_ROUTING_PROFILES[gender];
+  const count = rankedSpeakers.length;
+  if (count <= 0) return [];
+  if (count === 1) return [profile.base];
+  if (count === 2) {
+    const p0 = rankedSpeakers[0][1];
+    const p1 = rankedSpeakers[1][1];
+    if (p0 !== null && p1 !== null) {
+      const isDeep = p0 < profile.deepHz;
+      const isHigh = p1 >= profile.highHz;
+      if (isDeep && isHigh) {
+        return [
+          profile.deepPreset,
+          profile.extremeHighPreset ?? profile.highPreset,
+        ];
+      }
+      if (isDeep) {
+        return [profile.deepPreset, profile.base];
+      }
+    }
+    return [profile.base, profile.highPreset];
+  }
+  const indices = profile.ranks[count];
+  if (indices) {
+    return indices.map((idx) => profile.palette[idx]);
+  }
+  return Array.from(
+    { length: count },
+    (_, idx) => profile.palette[idx % profile.palette.length],
+  );
+}
+
+/**
+ * Resolve default Edge voices per speaker using detected gender and pitch-ranked
+ * presets so multi-speaker same-gender voices sound distinct out of the box.
+ */
+export function resolveSpeakerVoicesFromGenders(
+  speakerGenders?: Record<string, string> | null,
+  speakerPitches?: Record<string, number> | null,
+): Record<string, string> {
+  const resolved: Record<string, string> = {};
+  if (!speakerGenders) return resolved;
+
+  const grouped: Record<"male" | "female", Array<[string, number | null]>> = {
+    male: [],
+    female: [],
+  };
+
+  for (const [speaker, rawGender] of Object.entries(speakerGenders)) {
+    const gender = String(rawGender || "").trim().toLowerCase();
+    if (gender !== "male" && gender !== "female") continue;
+    const rawPitch = speakerPitches?.[speaker];
+    const pitch =
+      typeof rawPitch === "number" && Number.isFinite(rawPitch)
+        ? rawPitch
+        : null;
+    grouped[gender].push([speaker, pitch]);
+  }
+
+  for (const gender of ["male", "female"] as const) {
+    const entries = grouped[gender];
+    if (entries.length === 0) continue;
+    const centerHz = GENDER_ROUTING_PROFILES[gender].centerHz;
+    const ranked = [...entries].sort((a, b) => {
+      const pa = a[1] ?? centerHz;
+      const pb = b[1] ?? centerHz;
+      if (pa !== pb) return pa - pb;
+      return a[0].localeCompare(b[0]);
+    });
+    const presets = selectPitchRankedPresets(gender, ranked);
+    ranked.forEach(([spk], idx) => {
+      resolved[spk] = presets[idx];
+    });
+  }
+
+  return resolved;
+}
+
 export const SOURCE_LANGUAGES = [
   { id: "auto", label: "Auto-detect" },
   { id: "en", label: "English (en)" },
   { id: "zh", label: "Chinese (zh)" },
+  { id: "km", label: "Khmer (km)" },
+  { id: "th", label: "Thai (th)" },
   { id: "ja", label: "Japanese (ja)" },
   { id: "ko", label: "Korean (ko)" },
-  { id: "th", label: "Thai (th)" },
   { id: "vi", label: "Vietnamese (vi)" },
+  { id: "id", label: "Indonesian (id)" },
+  { id: "ms", label: "Malay (ms)" },
+  { id: "hi", label: "Hindi (hi)" },
   { id: "fr", label: "French (fr)" },
+  { id: "de", label: "German (de)" },
+  { id: "es", label: "Spanish (es)" },
+  { id: "ru", label: "Russian (ru)" },
+  { id: "ar", label: "Arabic (ar)" },
 ] as const;
 
 export const SPEAKER_PALETTE = [
@@ -368,6 +691,7 @@ export interface GlossaryEntry {
 }
 
 export interface StudioToolDefaults {
+  asrBackend: AsrBackend;
   asrModel: string;
   sourceLang: string;
   diarize: boolean;
@@ -395,8 +719,9 @@ export interface StudioToolDefaults {
 export const STUDIO_DEFAULTS_STORAGE_KEY = "khmer-dub-studio-defaults";
 
 export const DEFAULT_STUDIO_TOOL_SETTINGS: StudioToolDefaults = {
+  asrBackend: "local",
   asrModel: "base",
-  sourceLang: "auto",
+  sourceLang: "zh",
   diarize: false,
   numSpeakers: "",
   translateBackend: "mymemory",
@@ -424,7 +749,15 @@ export function loadStudioToolDefaults(): StudioToolDefaults {
     const raw = localStorage.getItem(STUDIO_DEFAULTS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_STUDIO_TOOL_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<StudioToolDefaults>;
+    const asrBackend: AsrBackend =
+      parsed.asrBackend === "groq" ||
+      parsed.asrBackend === "openai" ||
+      parsed.asrBackend === "gemini" ||
+      parsed.asrBackend === "local"
+        ? parsed.asrBackend
+        : DEFAULT_STUDIO_TOOL_SETTINGS.asrBackend;
     return {
+      asrBackend,
       asrModel:
         typeof parsed.asrModel === "string" && parsed.asrModel
           ? parsed.asrModel

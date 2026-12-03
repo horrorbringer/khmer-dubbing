@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 import tempfile
@@ -15,24 +16,48 @@ from pipeline.diarize import (
     detect_speaker_pitches,
     diarize_audio,
 )
-from pipeline.transcribe import transcribe_audio
+from pipeline.transcribe import (
+    ASR_BACKENDS,
+    normalize_asr_backend,
+    resolve_asr_model,
+    transcribe_audio,
+)
 
 
 def _transcribe_and_optionally_diarize(
     wav_path: Path,
-    model_size: str,
+    model_size: str | None,
     language: str | None,
     diarize: bool,
     num_speakers: int | None,
+    asr_backend: str = "local",
+    asr_base_url: str | None = None,
 ) -> dict[str, object]:
-    """Run Whisper transcription and optionally assign speaker labels."""
+    """Run ASR transcription and optionally assign speaker labels."""
+    resolved_backend = normalize_asr_backend(asr_backend)
+    resolved_model = resolve_asr_model(resolved_backend, model_size)
     size_kb = wav_path.stat().st_size / 1024.0 if wav_path.is_file() else 0.0
     print(
-        f"[m1] Audio ready ({size_kb:.0f} KB 16 kHz WAV). Starting transcription...",
+        f"[m1] Audio ready ({size_kb:.0f} KB 16 kHz WAV). "
+        f"Starting {resolved_backend} transcription ({resolved_model})...",
         file=sys.stderr,
         flush=True,
     )
-    transcript = transcribe_audio(wav_path, model_size=model_size, language=language)
+
+    transcribe_kwargs: dict[str, object] = {
+        "model_size": resolved_model,
+        "language": language,
+    }
+    try:
+        sig_params = inspect.signature(transcribe_audio).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+    if "backend" in sig_params or resolved_backend != "local":
+        transcribe_kwargs["backend"] = resolved_backend
+    if ("base_url" in sig_params and asr_base_url) or asr_base_url is not None:
+        transcribe_kwargs["base_url"] = asr_base_url
+
+    transcript = transcribe_audio(wav_path, **transcribe_kwargs)  # type: ignore[arg-type]
     if diarize:
         print("[m1] Running speaker diarization (sherpa-onnx)...", file=sys.stderr, flush=True)
         turns = diarize_audio(wav_path, num_speakers=num_speakers)
@@ -53,6 +78,8 @@ def _transcribe_and_optionally_diarize(
         gender = classify_gender_from_pitch(pitch_hz)
         if gender is not None:
             speaker_genders[spk] = gender
+    if pitches:
+        transcript["speaker_pitches"] = pitches
     if speaker_genders:
         transcript["speaker_genders"] = speaker_genders
         summary = ", ".join(
@@ -71,11 +98,13 @@ def run_m1(
     video_path: Path,
     output_path: Path | None = None,
     audio_path: Path | None = None,
-    model_size: str = "base",
+    model_size: str | None = None,
     language: str | None = None,
     keep_audio: bool = False,
     diarize: bool = False,
     num_speakers: int | None = None,
+    asr_backend: str = "local",
+    asr_base_url: str | None = None,
 ) -> Path:
     """Extract audio from a video file and write transcript.json."""
     resolved_video = video_path.resolve()
@@ -91,34 +120,27 @@ def run_m1(
         flush=True,
     )
 
+    def _run_on_wav(wav_path: Path) -> dict[str, object]:
+        return _transcribe_and_optionally_diarize(
+            wav_path,
+            model_size=model_size,
+            language=language,
+            diarize=diarize,
+            num_speakers=num_speakers,
+            asr_backend=asr_backend,
+            asr_base_url=asr_base_url,
+        )
+
     if audio_path is not None:
         wav_path = extract_audio(resolved_video, audio_path.resolve())
-        transcript = _transcribe_and_optionally_diarize(
-            wav_path,
-            model_size=model_size,
-            language=language,
-            diarize=diarize,
-            num_speakers=num_speakers,
-        )
+        transcript = _run_on_wav(wav_path)
     elif keep_audio:
         wav_path = extract_audio(resolved_video, resolved_video.with_suffix(".wav"))
-        transcript = _transcribe_and_optionally_diarize(
-            wav_path,
-            model_size=model_size,
-            language=language,
-            diarize=diarize,
-            num_speakers=num_speakers,
-        )
+        transcript = _run_on_wav(wav_path)
     else:
         with tempfile.TemporaryDirectory(prefix="khmer_dub_m1_") as tmp_dir:
             wav_path = extract_audio(resolved_video, Path(tmp_dir) / "audio.wav")
-            transcript = _transcribe_and_optionally_diarize(
-                wav_path,
-                model_size=model_size,
-                language=language,
-                diarize=diarize,
-                num_speakers=num_speakers,
-            )
+            transcript = _run_on_wav(wav_path)
 
     payload = {
         "source_video": str(resolved_video),
@@ -153,9 +175,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional path to save the extracted 16 kHz mono WAV file.",
     )
     parser.add_argument(
+        "--asr-backend",
+        default="local",
+        choices=list(ASR_BACKENDS),
+        help="ASR backend: local (faster-whisper), groq, openai, or gemini. Default: local.",
+    )
+    parser.add_argument(
         "--model",
-        default="base",
-        help="faster-whisper model size (e.g. tiny, base, small). Default: base.",
+        default=None,
+        help="ASR model name/size (default: base for local, whisper-large-v3-turbo for groq, whisper-1 for openai, gemini-2.5-flash for gemini).",
+    )
+    parser.add_argument(
+        "--asr-base-url",
+        default=None,
+        help="Optional base URL override for cloud ASR backends.",
     )
     parser.add_argument(
         "--language",
@@ -195,6 +228,8 @@ def main(argv: list[str] | None = None) -> int:
             keep_audio=args.keep_audio,
             diarize=args.diarize,
             num_speakers=args.num_speakers,
+            asr_backend=args.asr_backend,
+            asr_base_url=args.asr_base_url,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

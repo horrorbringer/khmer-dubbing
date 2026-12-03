@@ -2,15 +2,21 @@ import {
   AimOutlined,
   CaretRightOutlined,
   DeleteOutlined,
+  MergeCellsOutlined,
+  MoreOutlined,
   PlusOutlined,
+  ReloadOutlined,
+  ScissorOutlined,
   SlidersOutlined,
   TranslationOutlined,
 } from "@ant-design/icons";
 import {
   Badge,
   Button,
+  Dropdown,
   Input,
   InputNumber,
+  type MenuProps,
   Popover,
   Select,
   Slider,
@@ -49,6 +55,7 @@ export interface ScriptRowProps {
   translateBackend: string;
   canRetranslate: boolean;
   canDelete: boolean;
+  canMergeNext?: boolean;
   registerRowRef: (idx: number, el: HTMLDivElement | null) => void;
   onSelect: (idx: number) => void;
   onUpdateSegment: (
@@ -60,6 +67,8 @@ export interface ScriptRowProps {
   onSpeakerVoiceChange: (speaker: string, voice: string) => void;
   onPreviewSegment: (idx: number) => void;
   onRetranslateSegment: (idx: number) => void;
+  onSplitSegment?: (idx: number) => void;
+  onMergeWithNext?: (idx: number) => void;
   onAddAfter: (idx: number) => void;
   onRemoveSegment: (idx: number) => void;
 }
@@ -85,6 +94,7 @@ export const ScriptRow = memo(function ScriptRow({
   translateBackend,
   canRetranslate,
   canDelete,
+  canMergeNext = false,
   registerRowRef,
   onSelect,
   onUpdateSegment,
@@ -92,6 +102,8 @@ export const ScriptRow = memo(function ScriptRow({
   onSpeakerVoiceChange,
   onPreviewSegment,
   onRetranslateSegment,
+  onSplitSegment,
+  onMergeWithNext,
   onAddAfter,
   onRemoveSegment,
 }: ScriptRowProps) {
@@ -130,12 +142,108 @@ export const ScriptRow = memo(function ScriptRow({
   const pitch = Math.round(seg.pitch ?? 0);
   const hasTuning = rate !== 0 || pitch !== 0;
 
+  const rowMenuItems: MenuProps["items"] = useMemo(
+    () => [
+      {
+        key: "preview",
+        icon: <CaretRightOutlined />,
+        label: "Preview Khmer TTS",
+        disabled: running || retranslating || !seg.km_text.trim(),
+        onClick: () => onPreviewSegment(idx),
+      },
+      {
+        key: "retranslate",
+        icon: <TranslationOutlined />,
+        label: `Re-translate Line (${translateBackend})`,
+        disabled:
+          running || retranslating || !canRetranslate || !seg.source_text.trim(),
+        onClick: () => onRetranslateSegment(idx),
+      },
+      {
+        key: "seek",
+        icon: <AimOutlined />,
+        label: `Seek Playhead (${seg.start.toFixed(1)}s)`,
+        onClick: () => onSeek(seg.start),
+      },
+      { type: "divider" },
+      {
+        key: "add",
+        icon: <PlusOutlined />,
+        label: "Insert Line Below",
+        disabled: running || retranslating,
+        onClick: () => onAddAfter(idx),
+      },
+      ...(onSplitSegment
+        ? [
+            {
+              key: "split",
+              icon: <ScissorOutlined />,
+              label: "Split Line",
+              disabled: running || retranslating || slotDur < 0.4,
+              onClick: () => onSplitSegment(idx),
+            },
+          ]
+        : []),
+      ...(onMergeWithNext
+        ? [
+            {
+              key: "merge",
+              icon: <MergeCellsOutlined />,
+              label: "Merge with Next",
+              disabled: running || retranslating || !canMergeNext,
+              onClick: () => onMergeWithNext(idx),
+            },
+          ]
+        : []),
+      {
+        key: "reset-tuning",
+        icon: <ReloadOutlined />,
+        label: "Reset Rate / Pitch",
+        disabled: running || retranslating || !hasTuning,
+        onClick: () => onUpdateSegment(idx, { rate: 0, pitch: 0 }),
+      },
+      { type: "divider" },
+      {
+        key: "delete",
+        icon: <DeleteOutlined />,
+        label: "Delete Line",
+        danger: true,
+        disabled: running || retranslating || !canDelete,
+        onClick: () => onRemoveSegment(idx),
+      },
+    ],
+    [
+      idx,
+      running,
+      retranslating,
+      seg.km_text,
+      seg.source_text,
+      seg.start,
+      translateBackend,
+      canRetranslate,
+      slotDur,
+      canMergeNext,
+      hasTuning,
+      canDelete,
+      onPreviewSegment,
+      onRetranslateSegment,
+      onSeek,
+      onAddAfter,
+      onSplitSegment,
+      onMergeWithNext,
+      onUpdateSegment,
+      onRemoveSegment,
+    ],
+  );
+
   return (
-    <div
-      ref={attachRef}
-      className={`table-row ${isActive ? "row-selected" : ""} ${isPlayingAtPlayhead ? "row-playing" : ""}`}
-      onClick={() => onSelect(idx)}
-    >
+    <Dropdown trigger={["contextMenu"]} menu={{ items: rowMenuItems }}>
+      <div
+        ref={attachRef}
+        className={`table-row ${isActive ? "row-selected" : ""} ${isPlayingAtPlayhead ? "row-playing" : ""}`}
+        onClick={() => onSelect(idx)}
+        onContextMenu={() => onSelect(idx)}
+      >
       <div className="col-idx">
         <Badge
           status={warning ? "warning" : preview ? "success" : "default"}
@@ -252,6 +360,7 @@ export const ScriptRow = memo(function ScriptRow({
               onChange={(val) => onSpeakerVoiceChange(speakerKey, val)}
               disabled={running}
               style={{ width: "100%" }}
+              popupMatchSelectWidth={false}
               options={EDGE_VOICE_OPTIONS}
             />
           ) : (
@@ -362,50 +471,27 @@ export const ScriptRow = memo(function ScriptRow({
                 e.stopPropagation();
                 onPreviewSegment(idx);
               }}
+              aria-label={`Preview line ${idx + 1}`}
             />
           </Tooltip>
-          <Tooltip title={`Re-translate line (${translateBackend})`}>
+          <Dropdown
+            trigger={["click"]}
+            placement="bottomRight"
+            menu={{ items: rowMenuItems }}
+          >
             <Button
               size="small"
-              icon={<TranslationOutlined />}
+              icon={<MoreOutlined />}
               loading={isRetranslateLoading}
-              disabled={
-                running ||
-                retranslating ||
-                !canRetranslate ||
-                !seg.source_text.trim()
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                onRetranslateSegment(idx);
-              }}
-            />
-          </Tooltip>
-          <Tooltip title="Insert line below">
-            <Button
-              size="small"
-              icon={<PlusOutlined />}
               disabled={running || retranslating}
-              onClick={(e) => {
-                e.stopPropagation();
-                onAddAfter(idx);
-              }}
+              onClick={(e) => e.stopPropagation()}
+              aria-label={`Line ${idx + 1} actions`}
+              title="Line actions (or right-click row)"
             />
-          </Tooltip>
-          <Tooltip title="Delete line">
-            <Button
-              size="small"
-              danger
-              icon={<DeleteOutlined />}
-              disabled={running || retranslating || !canDelete}
-              onClick={(e) => {
-                e.stopPropagation();
-                onRemoveSegment(idx);
-              }}
-            />
-          </Tooltip>
+          </Dropdown>
         </Space>
       </div>
-    </div>
+      </div>
+    </Dropdown>
   );
 });

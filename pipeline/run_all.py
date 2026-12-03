@@ -16,7 +16,9 @@ from pipeline.m2_translate import run_m2
 from pipeline.m3_tts import run_m3
 from pipeline.m4_merge import run_m4
 from pipeline.merge import has_audio_stream
+from pipeline.qc import collect_render_qc
 from pipeline.subtitles import export_subtitles
+from pipeline.transcribe import ASR_BACKENDS, resolve_asr_model
 from pipeline.translate import BACKENDS as TRANSLATE_BACKENDS
 from pipeline.tts import (
     DEFAULT_EDGE_VOICE,
@@ -49,24 +51,29 @@ def _emit_event(
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
 
 
-ASR_CACHE_VERSION = "v3_gender"
+ASR_CACHE_VERSION = "v4_pitch"
 
 
 def _get_asr_cache_path(
     resolved_video: Path,
-    asr_model: str,
+    asr_model: str | None,
     source_lang: str | None,
     diarize: bool,
     num_speakers: int | None,
+    asr_backend: str = "local",
+    asr_base_url: str | None = None,
 ) -> Path:
-    """Return persistent cache path for raw Stage 1 Whisper/diarized transcript JSON."""
+    """Return persistent cache path for raw Stage 1 ASR/diarized transcript JSON."""
     stat = resolved_video.stat()
+    resolved_model = resolve_asr_model(asr_backend, asr_model)
     payload = {
         "v": ASR_CACHE_VERSION,
         "video": str(resolved_video),
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
-        "asr_model": asr_model,
+        "asr_backend": asr_backend,
+        "asr_model": resolved_model,
+        "asr_base_url": (asr_base_url or "").strip().rstrip("/"),
         "source_lang": source_lang or "auto",
         "diarize": bool(diarize),
         "num_speakers": num_speakers,
@@ -83,7 +90,7 @@ def _run_prepare(
     resolved_video: Path,
     staging_dir: Path,
     translated_out: Path,
-    asr_model: str,
+    asr_model: str | None,
     source_lang: str | None,
     translate_backend: str,
     diarize: bool,
@@ -91,25 +98,31 @@ def _run_prepare(
     glossary: dict[str, str] | None,
     progress_json: bool,
     llm_config: dict[str, object] | None = None,
+    asr_backend: str = "local",
+    asr_base_url: str | None = None,
 ) -> Path:
     transcript_json = staging_dir / "transcript.json"
+    resolved_asr_model = resolve_asr_model(asr_backend, asr_model)
     asr_cache_path = _get_asr_cache_path(
         resolved_video=resolved_video,
-        asr_model=asr_model,
+        asr_model=resolved_asr_model,
         source_lang=source_lang,
         diarize=diarize,
         num_speakers=num_speakers,
+        asr_backend=asr_backend,
+        asr_base_url=asr_base_url,
     )
 
+    backend_tag = "" if asr_backend == "local" else f" ({asr_backend})"
     _emit_event(
         progress_json,
         "stage",
         step=1,
         total=4,
         id="m1",
-        label="Extracting audio, transcribing & diarizing..."
+        label=f"Extracting audio, transcribing{backend_tag} & diarizing..."
         if diarize
-        else "Extracting audio & transcribing speech...",
+        else f"Extracting audio & transcribing speech{backend_tag}...",
     )
 
     used_cache = False
@@ -122,7 +135,7 @@ def _run_prepare(
                 shutil.copy2(asr_cache_path, transcript_json)
                 used_cache = True
                 print(
-                    f"[m1] Using cached transcript ({len(cached_payload['segments'])} segment(s)) — skipping Whisper ASR.",
+                    f"[m1] Using cached transcript ({len(cached_payload['segments'])} segment(s)) — skipping {asr_backend} ASR.",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -133,10 +146,12 @@ def _run_prepare(
         run_m1(
             video_path=resolved_video,
             output_path=transcript_json,
-            model_size=asr_model,
+            model_size=resolved_asr_model,
             language=source_lang,
             diarize=diarize,
             num_speakers=num_speakers,
+            asr_backend=asr_backend,
+            asr_base_url=asr_base_url,
         )
         try:
             shutil.copy2(transcript_json, asr_cache_path)
@@ -286,8 +301,45 @@ def _run_render(
         "done",
         output_video=str(final_video),
         subtitles_path=str(exported_sub_path) if exported_sub_path else None,
+        qc=_run_render_qc(
+            output_video=final_video,
+            source_video=resolved_video,
+            reports=reports,
+            subtitles_path=exported_sub_path,
+        ),
     )
     return final_video
+
+
+def _run_render_qc(
+    *,
+    output_video: Path,
+    source_video: Path,
+    reports: list[dict[str, object]],
+    subtitles_path: Path | None,
+) -> dict[str, object]:
+    """Inspect the finished render without ever failing the pipeline."""
+    try:
+        report = reports[0] if reports else {}
+        max_drift = report.get("max_drift_sec")
+        qc = collect_render_qc(
+            output_video=output_video,
+            source_video=source_video,
+            max_drift_sec=float(max_drift) if max_drift is not None else None,
+            subtitles_path=subtitles_path,
+            subtitles_expected=subtitles_path is not None,
+        )
+        summary = str(qc.get("summary", "")).strip()
+        print(f"[qc] {qc.get('status')}: {summary}".rstrip(), file=sys.stderr, flush=True)
+        return qc
+    except Exception as exc:  # noqa: BLE001 - QC must not break a finished render
+        print(f"[qc] skipped: {exc}", file=sys.stderr, flush=True)
+        return {
+            "status": "warn",
+            "summary": "Render check unavailable",
+            "checks": [],
+            "metrics": {},
+        }
 
 
 def run_pipeline(
@@ -297,7 +349,9 @@ def run_pipeline(
     translated_json_path: Path | None = None,
     subtitle_input: Path | None = None,
     mode: str = "full",
-    asr_model: str = "base",
+    asr_backend: str = "local",
+    asr_model: str | None = None,
+    asr_base_url: str | None = None,
     source_lang: str | None = None,
     diarize: bool = False,
     num_speakers: int | None = None,
@@ -376,6 +430,8 @@ def run_pipeline(
                     glossary=glossary,
                     progress_json=progress_json,
                     llm_config=llm_config,
+                    asr_backend=asr_backend,
+                    asr_base_url=asr_base_url,
                 )
             payload = json.loads(target_translated.read_text(encoding="utf-8"))
             _emit_event(
@@ -384,6 +440,7 @@ def run_pipeline(
                 translated_json=str(target_translated),
                 segments=payload.get("segments", []),
                 speaker_genders=payload.get("speaker_genders", {}),
+                speaker_pitches=payload.get("speaker_pitches", {}),
             )
             return target_translated
 
@@ -457,6 +514,8 @@ def run_pipeline(
                 glossary=glossary,
                 progress_json=progress_json,
                 llm_config=llm_config,
+                asr_backend=asr_backend,
+                asr_base_url=asr_base_url,
             )
         return _run_render(
             resolved_video=resolved_video,
@@ -526,7 +585,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional directory to keep intermediate JSON/WAV files.",
     )
-    parser.add_argument("--asr-model", default="base", help="Whisper model size. Default: base.")
+    parser.add_argument(
+        "--asr-backend",
+        default="local",
+        choices=list(ASR_BACKENDS),
+        help="ASR backend: local (faster-whisper), groq, openai, or gemini. Default: local.",
+    )
+    parser.add_argument(
+        "--asr-model",
+        default=None,
+        help="ASR model name/size (default: base for local, whisper-large-v3-turbo for groq, whisper-1 for openai, gemini-2.5-flash for gemini).",
+    )
+    parser.add_argument(
+        "--asr-base-url",
+        default=None,
+        help="Optional base URL override for cloud ASR backends.",
+    )
     parser.add_argument("--source-lang", default=None, help="Optional source language code.")
     parser.add_argument("--diarize", action="store_true", help="Enable local speaker diarization.")
     parser.add_argument("--num-speakers", type=int, default=None, help="Optional speaker count for diarization.")
@@ -666,7 +740,9 @@ def main(argv: list[str] | None = None) -> int:
             translated_json_path=args.translated_json,
             subtitle_input=args.subtitle_input,
             mode=args.mode,
+            asr_backend=args.asr_backend,
             asr_model=args.asr_model,
+            asr_base_url=args.asr_base_url,
             source_lang=args.source_lang,
             diarize=args.diarize,
             num_speakers=args.num_speakers,

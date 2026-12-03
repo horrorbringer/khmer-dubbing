@@ -30,6 +30,10 @@ fn default_sub_position() -> String {
     "bottom".to_string()
 }
 
+fn default_asr_backend() -> String {
+    "local".to_string()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DubbingOptions {
@@ -37,7 +41,13 @@ pub struct DubbingOptions {
     pub output_path: Option<String>,
     pub mode: Option<String>,
     pub translated_json_path: Option<String>,
+    #[serde(default = "default_asr_backend")]
+    pub asr_backend: String,
     pub asr_model: String,
+    #[serde(default)]
+    pub asr_base_url: Option<String>,
+    #[serde(default)]
+    pub asr_config: Option<serde_json::Value>,
     pub source_lang: Option<String>,
     pub diarize: bool,
     pub num_speakers: Option<u32>,
@@ -80,6 +90,8 @@ pub struct PipelineResult {
     pub subtitles_path: Option<String>,
     pub segments: Option<serde_json::Value>,
     pub speaker_genders: Option<serde_json::Value>,
+    pub speaker_pitches: Option<serde_json::Value>,
+    pub qc: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -372,6 +384,11 @@ fn build_augmented_path(extra_dir: Option<&Path>) -> std::ffi::OsString {
 
 fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     let mode = options.mode.as_deref().unwrap_or("full");
+    let asr_backend = if options.asr_backend.trim().is_empty() {
+        "local".to_string()
+    } else {
+        options.asr_backend.trim().to_string()
+    };
     let mut args = vec![
         "-u".to_string(),
         "-m".to_string(),
@@ -379,8 +396,8 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         options.video_path.clone(),
         "--mode".to_string(),
         mode.to_string(),
-        "--asr-model".to_string(),
-        options.asr_model.clone(),
+        "--asr-backend".to_string(),
+        asr_backend,
         "--translate-backend".to_string(),
         options.translate_backend.clone(),
         "--tts-backend".to_string(),
@@ -391,6 +408,17 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         format!("{:.2}", options.bg_volume),
         "--progress-json".to_string(),
     ];
+
+    if !options.asr_model.trim().is_empty() {
+        args.push("--asr-model".to_string());
+        args.push(options.asr_model.trim().to_string());
+    }
+    if let Some(base_url) = &options.asr_base_url {
+        if !base_url.trim().is_empty() {
+            args.push("--asr-base-url".to_string());
+            args.push(base_url.trim().to_string());
+        }
+    }
 
     if let Some(out) = &options.output_path {
         if !out.trim().is_empty() {
@@ -500,6 +528,11 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
             .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
         cmd.env("KHMER_DUB_LLM_CONFIG", serialized);
     }
+    if let Some(asr_cfg) = &options.asr_config {
+        let serialized = serde_json::to_string(asr_cfg)
+            .map_err(|e| format!("Failed to serialize ASR config: {e}"))?;
+        cmd.env("KHMER_DUB_ASR_CONFIG", serialized);
+    }
 
     let mut child = cmd
         .spawn()
@@ -523,6 +556,8 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
     let mut subtitles_path: Option<String> = None;
     let mut segments: Option<serde_json::Value> = None;
     let mut speaker_genders: Option<serde_json::Value> = None;
+    let mut speaker_pitches: Option<serde_json::Value> = None;
+    let mut qc: Option<serde_json::Value> = None;
 
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -544,6 +579,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
                         .map(str::to_string);
                     segments = val.get("segments").cloned();
                     speaker_genders = val.get("speaker_genders").cloned();
+                    speaker_pitches = val.get("speaker_pitches").cloned();
                     continue;
                 }
                 Some("done") => {
@@ -555,6 +591,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
                         .get("subtitles_path")
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
+                    qc = val.get("qc").cloned();
                     continue;
                 }
                 _ => {}
@@ -605,6 +642,8 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
         subtitles_path,
         segments,
         speaker_genders,
+        speaker_pitches,
+        qc,
     })
 }
 
@@ -1465,7 +1504,9 @@ async fn retranslate_segments(
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
             .env("PYTHONPATH", &root)
-            .env("PATH", &augmented_path);
+            .env("PATH", &augmented_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(llm_cfg) = llm_config {
             let serialized = serde_json::to_string(&llm_cfg)
                 .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
@@ -1474,21 +1515,61 @@ async fn retranslate_segments(
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let out = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("Failed to run re-translate ({python}): {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                format!("Re-translate exited with status {}", out.status)
+        let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
+        let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
+
+        let app_log = app.clone();
+        let stderr_handle = std::thread::spawn(move || -> Vec<String> {
+            let mut lines = Vec::new();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = app_log.emit("pipeline-log", &line);
+                lines.push(line);
+            }
+            lines
+        });
+
+        let mut parsed: Option<serde_json::Value> = None;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                parsed = Some(val);
             } else {
-                err
+                let _ = app.emit("pipeline-log", &line);
+            }
+        }
+
+        let stderr_lines = stderr_handle.join().unwrap_or_default();
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed waiting for re-translate process: {e}"))?;
+        if !status.success() {
+            let tail = if let Some(err_idx) = stderr_lines
+                .iter()
+                .rposition(|line| line.trim_start().starts_with("Error:"))
+            {
+                stderr_lines[err_idx..].join("\n")
+            } else {
+                stderr_lines
+                    .into_iter()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return Err(if tail.is_empty() {
+                format!("Re-translate exited with status {status}")
+            } else {
+                tail
             });
         }
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
-            .map_err(|e| format!("Invalid re-translate JSON: {e}"))?;
+        let parsed = parsed
+            .ok_or_else(|| "Re-translate produced no JSON output".to_string())?;
 
         Ok(RetranslateResult {
             translated_json: parsed

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -11,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 import wave
 from collections.abc import Callable
 from functools import lru_cache
@@ -33,20 +33,168 @@ EDGE_VOICE_BY_GENDER: dict[str, str] = {
     "male": "km-KH-PisethNeural",
     "female": "km-KH-SreymomNeural",
 }
+_GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
+    "male": {
+        "base": "km-KH-PisethNeural",
+        "center_hz": 120.0,
+        "deep_hz": 112.0,
+        "high_hz": 135.0,
+        "deep_preset": "km-KH-PisethNeural:deep",
+        "high_preset": "km-KH-PisethNeural:youthful",
+        "palette": [
+            "km-KH-PisethNeural:deep",
+            "km-KH-PisethNeural:storyteller",
+            "km-KH-PisethNeural:narrator",
+            "km-KH-PisethNeural",
+            "km-KH-PisethNeural:newsreader",
+            "km-KH-PisethNeural:energetic",
+            "km-KH-PisethNeural:youthful",
+        ],
+        "ranks": {
+            3: [0, 3, 6],
+            4: [0, 2, 3, 6],
+            5: [0, 2, 3, 5, 6],
+            6: [0, 1, 2, 3, 5, 6],
+        },
+    },
+    "female": {
+        "base": "km-KH-SreymomNeural",
+        "center_hz": 210.0,
+        "deep_hz": 198.0,
+        "high_hz": 225.0,
+        "deep_preset": "km-KH-SreymomNeural:soft",
+        "high_preset": "km-KH-SreymomNeural:bright",
+        "extreme_high_preset": "km-KH-SreymomNeural:cheerful",
+        "palette": [
+            "km-KH-SreymomNeural:storyteller",
+            "km-KH-SreymomNeural:soft",
+            "km-KH-SreymomNeural:calm",
+            "km-KH-SreymomNeural",
+            "km-KH-SreymomNeural:newsreader",
+            "km-KH-SreymomNeural:bright",
+            "km-KH-SreymomNeural:cheerful",
+        ],
+        "ranks": {
+            3: [1, 3, 5],
+            4: [0, 1, 3, 5],
+            5: [0, 1, 3, 5, 6],
+            6: [0, 1, 2, 3, 5, 6],
+        },
+    },
+}
+# Edge TTS accepts roughly -100..+100Hz pitch and -100..+100% rate deltas, but
+# anything beyond ~40Hz / ~25% starts to sound robotic or chipmunked. Every
+# preset below stays well inside those natural-sounding bounds.
+EDGE_VOICE_PRESETS: dict[str, tuple[str, int, int]] = {
+    # -- original presets (IDs kept stable for saved sessions) --
+    "km-KH-SreymomNeural:bright": ("km-KH-SreymomNeural", 14, 5),
+    "km-KH-SreymomNeural:soft": ("km-KH-SreymomNeural", -8, -4),
+    "km-KH-PisethNeural:narrator": ("km-KH-PisethNeural", -10, -4),
+    "km-KH-PisethNeural:energetic": ("km-KH-PisethNeural", 10, 6),
+    # -- additional female character / style presets --
+    "km-KH-SreymomNeural:cheerful": ("km-KH-SreymomNeural", 16, 10),
+    "km-KH-SreymomNeural:calm": ("km-KH-SreymomNeural", -6, -12),
+    "km-KH-SreymomNeural:newsreader": ("km-KH-SreymomNeural", 2, 4),
+    "km-KH-SreymomNeural:storyteller": ("km-KH-SreymomNeural", -10, -8),
+    "km-KH-SreymomNeural:documentary": ("km-KH-SreymomNeural", -8, -10),
+    # -- additional male character / style presets --
+    "km-KH-PisethNeural:deep": ("km-KH-PisethNeural", -22, -6),
+    "km-KH-PisethNeural:youthful": ("km-KH-PisethNeural", 16, 10),
+    "km-KH-PisethNeural:calm": ("km-KH-PisethNeural", -8, -10),
+    "km-KH-PisethNeural:newsreader": ("km-KH-PisethNeural", 0, 4),
+    "km-KH-PisethNeural:storyteller": ("km-KH-PisethNeural", -14, -8),
+}
+
+
+def resolve_edge_voice_preset(
+    voice: str,
+    pitch_hz: int = 0,
+    rate_pct: int = 0,
+) -> tuple[str, int, int]:
+    """Resolve virtual Edge voice presets into (base_voice, pitch_hz, rate_pct)."""
+    cleaned = str(voice or DEFAULT_EDGE_VOICE).strip() or DEFAULT_EDGE_VOICE
+    preset = EDGE_VOICE_PRESETS.get(cleaned)
+    if preset is None:
+        return cleaned, int(round(pitch_hz)), int(round(rate_pct))
+    base_voice, preset_pitch, preset_rate = preset
+    return (
+        base_voice,
+        preset_pitch + int(round(pitch_hz)),
+        preset_rate + int(round(rate_pct)),
+    )
+
+
+def _select_pitch_ranked_presets(
+    gender: str,
+    ranked_speakers: list[tuple[str, float | None]],
+) -> list[str]:
+    """Choose distinct Edge presets ordered from lowest to highest speaker pitch."""
+    profile = _GENDER_ROUTING_PROFILES[gender]
+    base: str = profile["base"]
+    count = len(ranked_speakers)
+    if count <= 0:
+        return []
+    if count == 1:
+        return [base]
+    if count == 2:
+        p0, p1 = ranked_speakers[0][1], ranked_speakers[1][1]
+        if p0 is not None and p1 is not None:
+            is_deep = p0 < profile["deep_hz"]
+            is_high = p1 >= profile["high_hz"]
+            if is_deep and is_high:
+                return [
+                    profile["deep_preset"],
+                    profile.get("extreme_high_preset", profile["high_preset"]),
+                ]
+            if is_deep:
+                return [profile["deep_preset"], base]
+        return [base, profile["high_preset"]]
+
+    palette: list[str] = profile["palette"]
+    indices = profile["ranks"].get(count)
+    if indices is not None:
+        return [palette[idx] for idx in indices]
+    return [palette[idx % len(palette)] for idx in range(count)]
 
 
 def resolve_speaker_voices_from_genders(
     speaker_genders: dict[str, Any] | None,
     explicit_voices: dict[str, str] | None = None,
+    speaker_pitches: dict[str, Any] | None = None,
 ) -> dict[str, str] | None:
-    """Build speaker->voice mapping using detected genders as defaults."""
+    """Build speaker->voice mapping using detected genders and pitch-ranked presets."""
     resolved: dict[str, str] = {}
     if isinstance(speaker_genders, dict):
+        grouped: dict[str, list[tuple[str, float | None]]] = {}
         for speaker, raw_gender in speaker_genders.items():
             gender = str(raw_gender or "").strip().lower()
-            voice_id = EDGE_VOICE_BY_GENDER.get(gender)
-            if voice_id:
-                resolved[str(speaker)] = voice_id
+            if gender not in _GENDER_ROUTING_PROFILES:
+                continue
+            spk = str(speaker)
+            raw_pitch = (
+                speaker_pitches.get(spk)
+                if isinstance(speaker_pitches, dict)
+                else None
+            )
+            try:
+                pitch_val = float(raw_pitch) if raw_pitch is not None else None
+            except (TypeError, ValueError):
+                pitch_val = None
+            grouped.setdefault(gender, []).append((spk, pitch_val))
+
+        for gender, entries in grouped.items():
+            center_hz = _GENDER_ROUTING_PROFILES[gender]["center_hz"]
+            ranked = sorted(
+                entries,
+                key=lambda item: (
+                    item[1] if item[1] is not None else center_hz,
+                    item[0],
+                ),
+            )
+            presets = _select_pitch_ranked_presets(gender, ranked)
+            for (spk, _pitch), preset_id in zip(ranked, presets):
+                resolved[spk] = preset_id
+
     if explicit_voices:
         for speaker, voice_id in explicit_voices.items():
             if str(voice_id or "").strip():
@@ -104,15 +252,18 @@ def _synthesize_edge(
         _LAST_EDGE_CALL_AT = time.monotonic()
 
         try:
+            resolved_voice, resolved_pitch, resolved_rate = resolve_edge_voice_preset(
+                voice, pitch_hz=pitch_hz, rate_pct=rate_pct
+            )
             with tempfile.TemporaryDirectory(prefix="khmer_edge_") as tmp_dir:
                 mp3_path = Path(tmp_dir) / "seg.mp3"
                 asyncio.run(
                     _edge_save_async(
                         text,
-                        voice,
+                        resolved_voice,
                         mp3_path,
-                        rate_pct=rate_pct,
-                        pitch_hz=pitch_hz,
+                        rate_pct=resolved_rate,
+                        pitch_hz=resolved_pitch,
                     )
                 )
                 return convert_to_wav(mp3_path, out_wav, sample_rate=sample_rate)
@@ -284,107 +435,170 @@ def _is_matching_pcm16_mono_wav(wav_path: Path, sample_rate: int) -> bool:
         return False
 
 
+def _is_usable_cached_wav(wav_path: Path | None, sample_rate: int) -> bool:
+    """Return True if wav_path exists, has PCM audio bytes, and matches sample_rate."""
+    return (
+        wav_path is not None
+        and wav_path.is_file()
+        and wav_path.stat().st_size > 44
+        and _is_matching_pcm16_mono_wav(wav_path, sample_rate)
+    )
+
+
+def _atomic_save_wav(
+    src_audio: Path,
+    dst_wav: Path,
+    sample_rate: int,
+    *,
+    copy_only: bool = False,
+) -> Path:
+    """Convert or copy audio into dst_wav via a same-directory temp file + atomic replace."""
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    part_wav = dst_wav.parent / f".{dst_wav.stem}.{uuid.uuid4().hex[:8]}.part.wav"
+    try:
+        if copy_only:
+            shutil.copy2(src_audio, part_wav)
+        else:
+            convert_to_wav(src_audio, part_wav, sample_rate=sample_rate)
+        if not _is_usable_cached_wav(part_wav, sample_rate):
+            raise RuntimeError(f"Generated invalid WAV audio for '{dst_wav.name}'.")
+        part_wav.replace(dst_wav)
+        return dst_wav
+    finally:
+        part_wav.unlink(missing_ok=True)
+
+
 async def _fetch_edge_batch_async(
-    jobs: list[tuple[int, str, str, int, int, Path]],
+    requests: list[tuple[tuple[str, str, int, int], Path, Path]],
+    sample_rate: int,
+    persistent_cache: bool,
     max_concurrency: int = 5,
     stagger_sec: float = 0.04,
-) -> dict[int, Path]:
-    """Fetch multiple Edge TTS clips concurrently in one event loop with gentle limits."""
-    sem = asyncio.Semaphore(max(1, max_concurrency))
-    succeeded: dict[int, Path] = {}
-    total = len(jobs)
+) -> set[tuple[str, str, int, int]]:
+    """Fetch Edge TTS clips concurrently and immediately persist each converted WAV."""
+    net_sem = asyncio.Semaphore(max(1, max_concurrency))
+    conv_workers = min(4, max(1, os.cpu_count() or 2), max(1, len(requests)))
+    conv_sem = asyncio.Semaphore(conv_workers)
+    succeeded: set[tuple[str, str, int, int]] = set()
+    total = len(requests)
     completed = 0
+    status_word = "saved" if persistent_cache else "ok"
 
     async def _run_one(
-        job_idx: int,
         order_pos: int,
-        text: str,
-        voice: str,
-        rate_pct: int,
-        pitch_hz: int,
+        req_key: tuple[str, str, int, int],
         out_mp3: Path,
+        dst_wav: Path,
     ) -> None:
         nonlocal completed
+        text, voice, rate_pct, pitch_hz = req_key
+        resolved_voice, resolved_pitch, resolved_rate = resolve_edge_voice_preset(
+            voice, pitch_hz=pitch_hz, rate_pct=rate_pct
+        )
         if order_pos > 0 and stagger_sec > 0:
             await asyncio.sleep(min(order_pos * stagger_sec, 0.4))
-        async with sem:
-            try:
+        try:
+            async with net_sem:
                 await _edge_save_async(
                     text,
-                    voice,
+                    resolved_voice,
                     out_mp3,
-                    rate_pct=rate_pct,
-                    pitch_hz=pitch_hz,
+                    rate_pct=resolved_rate,
+                    pitch_hz=resolved_pitch,
                 )
-                if out_mp3.is_file() and out_mp3.stat().st_size > 0:
-                    succeeded[job_idx] = out_mp3
-            except Exception:
-                # Leave missing so _synthesize_edge runs full retry + gTTS/MMS fallback.
-                pass
-            finally:
-                completed += 1
-                if total >= 5 and (completed == 1 or completed % 10 == 0 or completed == total):
-                    print(
-                        f"[tts] Downloaded Edge audio {completed}/{total} ({len(succeeded)} ok)...",
-                        file=sys.stderr,
-                        flush=True,
+            if out_mp3.is_file() and out_mp3.stat().st_size > 0:
+                async with conv_sem:
+                    await asyncio.to_thread(
+                        _atomic_save_wav,
+                        out_mp3,
+                        dst_wav,
+                        sample_rate,
+                        copy_only=False,
                     )
+                if _is_usable_cached_wav(dst_wav, sample_rate):
+                    succeeded.add(req_key)
+        except Exception:
+            # Leave missing so _synthesize_edge runs full retry + gTTS/MMS fallback.
+            pass
+        finally:
+            out_mp3.unlink(missing_ok=True)
+            completed += 1
+            if total >= 5 and (completed == 1 or completed % 10 == 0 or completed == total):
+                print(
+                    f"[tts] Downloaded Edge audio {completed}/{total} ({len(succeeded)} {status_word})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     await asyncio.gather(
         *(
-            _run_one(job_idx, pos, text, voice, rate_pct, pitch_hz, out_mp3)
-            for pos, (job_idx, text, voice, rate_pct, pitch_hz, out_mp3) in enumerate(jobs)
+            _run_one(pos, req_key, out_mp3, dst_wav)
+            for pos, (req_key, out_mp3, dst_wav) in enumerate(requests)
         )
     )
     return succeeded
 
 
 def _prefetch_edge_raw_wavs(
-    jobs: list[tuple[int, str, str, int, int]],
+    jobs: list[tuple[int, str, str, int, int, Path | None]],
     tmp_dir: Path,
     sample_rate: int,
 ) -> dict[int, Path]:
-    """Pre-download uncached Edge clips concurrently and convert them to raw WAVs."""
+    """Download uncached Edge clips concurrently, saving each WAV immediately on completion."""
     if len(jobs) <= 1:
         return {}
-    print(
-        f"[tts] Prefetching {len(jobs)} uncached Edge clip(s) concurrently...",
-        file=sys.stderr,
-        flush=True,
-    )
-    mp3_jobs = [
-        (job_idx, text, voice, rate_pct, pitch_hz, tmp_dir / f"edge_prefetch_{job_idx}.mp3")
-        for job_idx, text, voice, rate_pct, pitch_hz in jobs
-    ]
-    try:
-        mp3_map = asyncio.run(_fetch_edge_batch_async(mp3_jobs))
-    except Exception:
-        return {}
 
-    if not mp3_map:
-        return {}
-
-    print(
-        f"[tts] Converting {len(mp3_map)} downloaded Edge clip(s) to {sample_rate} Hz WAV...",
-        file=sys.stderr,
-        flush=True,
-    )
     raw_wavs: dict[int, Path] = {}
+    unique_by_key: dict[tuple[str, str, int, int], Path] = {}
+    job_keys: list[tuple[int, tuple[str, str, int, int]]] = []
+    requests: list[tuple[tuple[str, str, int, int], Path, Path]] = []
+    persistent_cache = False
 
-    def _convert_one(item: tuple[int, Path]) -> tuple[int, Path | None]:
-        job_idx, mp3_path = item
-        wav_path = tmp_dir / f"edge_prefetch_{job_idx}.wav"
+    for job_idx, text, voice, rate_pct, pitch_hz, raw_cache_path in jobs:
+        req_key = (text, voice, rate_pct, pitch_hz)
+        job_keys.append((job_idx, req_key))
+        if req_key in unique_by_key:
+            continue
+        if raw_cache_path is not None:
+            persistent_cache = True
+            dst_wav = raw_cache_path
+        else:
+            dst_wav = tmp_dir / f"edge_prefetch_{job_idx}.wav"
+        unique_by_key[req_key] = dst_wav
+        if _is_usable_cached_wav(dst_wav, sample_rate):
+            continue
+        out_mp3 = tmp_dir / f"edge_prefetch_{len(requests)}.mp3"
+        requests.append((req_key, out_mp3, dst_wav))
+
+    # Populate any duplicate/cache-hit jobs immediately.
+    succeeded_keys: set[tuple[str, str, int, int]] = {
+        req_key
+        for req_key, dst_wav in unique_by_key.items()
+        if _is_usable_cached_wav(dst_wav, sample_rate)
+    }
+
+    if requests:
+        print(
+            f"[tts] Prefetching {len(requests)} uncached Edge clip(s) concurrently...",
+            file=sys.stderr,
+            flush=True,
+        )
         try:
-            convert_to_wav(mp3_path, wav_path, sample_rate=sample_rate)
-            return job_idx, wav_path
+            newly_succeeded = asyncio.run(
+                _fetch_edge_batch_async(
+                    requests,
+                    sample_rate=sample_rate,
+                    persistent_cache=persistent_cache,
+                )
+            )
+            succeeded_keys.update(newly_succeeded)
         except Exception:
-            return job_idx, None
+            pass
 
-    workers = min(4, max(1, os.cpu_count() or 2), len(mp3_map))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for job_idx, wav_path in pool.map(_convert_one, mp3_map.items()):
-            if wav_path is not None:
-                raw_wavs[job_idx] = wav_path
+    for job_idx, req_key in job_keys:
+        dst_wav = unique_by_key[req_key]
+        if req_key in succeeded_keys and _is_usable_cached_wav(dst_wav, sample_rate):
+            raw_wavs[job_idx] = dst_wav
     return raw_wavs
 
 
@@ -423,6 +637,35 @@ def _build_cache_paths(
         }
     )
     return cache_dir / f"{digest}.wav", cache_dir / f"{digest}.json"
+
+
+def _build_raw_cache_path(
+    cache_dir: Path | None,
+    spoken_text: str,
+    backend: str,
+    voice: str,
+    mms_model: str,
+    rate_pct: int,
+    pitch_hz: int,
+    sample_rate: int,
+) -> Path | None:
+    """Return persistent cache path for raw unfitted TTS audio before silence trim/atempo."""
+    if cache_dir is None:
+        return None
+    raw_dir = cache_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    digest = _compute_segment_cache_key(
+        {
+            "text": spoken_text,
+            "backend": backend,
+            "voice": voice,
+            "mms_model": mms_model if backend == "mms" else "",
+            "rate": rate_pct,
+            "pitch": pitch_hz,
+            "sr": sample_rate,
+        }
+    )
+    return raw_dir / f"{digest}.wav"
 
 
 def _compute_effective_speed_cap(
@@ -503,20 +746,51 @@ def _synthesize_fitted_segment(
             except Exception:
                 pass
 
+    raw_cache_path = _build_raw_cache_path(
+        cache_dir=cache_dir,
+        spoken_text=spoken_text,
+        backend=backend,
+        voice=voice,
+        mms_model=mms_model,
+        rate_pct=rate_pct,
+        pitch_hz=pitch_hz,
+        sample_rate=sample_rate,
+    )
+
     with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
         raw_seg_wav = Path(tmp_dir) / "raw.wav"
-        if prefetched_raw_wav is not None and prefetched_raw_wav.is_file():
+        if _is_usable_cached_wav(prefetched_raw_wav, sample_rate):
             shutil.copy2(prefetched_raw_wav, raw_seg_wav)
+        elif _is_usable_cached_wav(raw_cache_path, sample_rate):
+            assert raw_cache_path is not None
+            shutil.copy2(raw_cache_path, raw_seg_wav)
         else:
+            synth_voice, synth_pitch, synth_rate = (
+                resolve_edge_voice_preset(voice, pitch_hz=pitch_hz, rate_pct=rate_pct)
+                if backend == "edge"
+                else (voice, pitch_hz, rate_pct)
+            )
             synth(
                 spoken_text,
                 raw_seg_wav,
                 sample_rate=sample_rate,
-                voice=voice,
+                voice=synth_voice,
                 mms_model=mms_model,
-                rate_pct=rate_pct,
-                pitch_hz=pitch_hz,
+                rate_pct=synth_rate,
+                pitch_hz=synth_pitch,
             )
+            if raw_cache_path is not None and _is_usable_cached_wav(
+                raw_seg_wav, sample_rate
+            ):
+                try:
+                    _atomic_save_wav(
+                        raw_seg_wav,
+                        raw_cache_path,
+                        sample_rate,
+                        copy_only=True,
+                    )
+                except Exception:
+                    pass
         trim_wav_silence(raw_seg_wav)
         raw_duration = get_wav_duration(raw_seg_wav)
         max_slot = max(slot_duration, max_slot_duration or slot_duration)
@@ -792,8 +1066,10 @@ def synthesize_segments(
         else {}
     )
     prepared_jobs: list[dict[str, Any]] = []
-    prefetch_jobs: list[tuple[int, str, str, int, int]] = []
+    prefetch_jobs: list[tuple[int, str, str, int, int, Path | None]] = []
+    pre_raw_cached: dict[int, Path] = {}
     pre_cached_count = 0
+    pre_raw_count = 0
     for idx, seg in enumerate(segments):
         km_text = str(seg.get("km_text", "")).strip()
         if not km_text:
@@ -855,13 +1131,25 @@ def synthesize_segments(
                 is_cached = True
                 pre_cached_count += 1
 
-        if (
-            backend == "edge"
-            and synth is _synthesize_edge
-            and not is_cached
-            and has_speakable_text(spoken_text)
-        ):
-            prefetch_jobs.append((idx, spoken_text, seg_voice, seg_rate, seg_pitch))
+        if not is_cached and has_speakable_text(spoken_text):
+            raw_cache_path = _build_raw_cache_path(
+                cache_dir=cache_dir,
+                spoken_text=spoken_text,
+                backend=backend,
+                voice=seg_voice,
+                mms_model=mms_model,
+                rate_pct=seg_rate,
+                pitch_hz=seg_pitch,
+                sample_rate=sample_rate,
+            )
+            if _is_usable_cached_wav(raw_cache_path, sample_rate):
+                assert raw_cache_path is not None
+                pre_raw_cached[idx] = raw_cache_path
+                pre_raw_count += 1
+            elif backend == "edge" and synth is _synthesize_edge:
+                prefetch_jobs.append(
+                    (idx, spoken_text, seg_voice, seg_rate, seg_pitch, raw_cache_path)
+                )
 
         prepared_jobs.append(
             {
@@ -881,19 +1169,31 @@ def synthesize_segments(
 
     total_jobs = len(prepared_jobs)
     if total_jobs > 0:
-        print(
-            f"[tts] Prepared {total_jobs} spoken segment(s) "
-            f"({pre_cached_count} cached, {total_jobs - pre_cached_count} to synthesize).",
-            file=sys.stderr,
-            flush=True,
-        )
+        if pre_raw_count > 0:
+            to_synth = max(0, total_jobs - pre_cached_count - pre_raw_count)
+            print(
+                f"[tts] Prepared {total_jobs} spoken segment(s) "
+                f"({pre_cached_count} cached, {pre_raw_count} raw-cached, {to_synth} to synthesize).",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                f"[tts] Prepared {total_jobs} spoken segment(s) "
+                f"({pre_cached_count} cached, {total_jobs - pre_cached_count} to synthesize).",
+                file=sys.stderr,
+                flush=True,
+            )
 
     with tempfile.TemporaryDirectory(prefix="khmer_edge_batch_") as prefetch_dir:
-        prefetched_raw = (
-            _prefetch_edge_raw_wavs(prefetch_jobs, Path(prefetch_dir), sample_rate)
-            if prefetch_jobs
-            else {}
-        )
+        prefetched_raw = {
+            **pre_raw_cached,
+            **(
+                _prefetch_edge_raw_wavs(prefetch_jobs, Path(prefetch_dir), sample_rate)
+                if prefetch_jobs
+                else {}
+            ),
+        }
 
         for pos, job in enumerate(prepared_jobs, start=1):
             idx = job["idx"]

@@ -2,8 +2,14 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { EnvStatus, LlmConfig, Segment } from "../types";
 import {
+  ASR_CLOUD_STORAGE_KEY,
+  ASR_LOCAL_MODELS,
   DEFAULT_STUDIO_TOOL_SETTINGS,
+  EDGE_VOICES,
+  SOURCE_LANGUAGES,
   STUDIO_DEFAULTS_STORAGE_KEY,
+  createDefaultAsrCloudConfigs,
+  loadAsrCloudConfigs,
   loadStudioToolDefaults,
   saveStudioToolDefaults,
 } from "../types";
@@ -567,4 +573,269 @@ describe("SettingsModal & StudioLogo", () => {
     expect(onSaveStudioDefaults).toHaveBeenCalledTimes(1);
     localStorage.removeItem(STUDIO_DEFAULTS_STORAGE_KEY);
   }, 15000);
+
+  it("renders Cloud ASR settings tab and persists cloud ASR configs", () => {
+    localStorage.removeItem(ASR_CLOUD_STORAGE_KEY);
+    const defaults = createDefaultAsrCloudConfigs();
+    expect(loadAsrCloudConfigs()).toEqual(defaults);
+
+    const onAsrBackendChange = vi.fn();
+    const onAsrCloudConfigsChange = vi.fn();
+
+    render(
+      <SettingsModal
+        open={true}
+        activeTab="asr"
+        onTabChange={vi.fn()}
+        onClose={vi.fn()}
+        running={false}
+        theme="dark"
+        onThemeChange={vi.fn()}
+        showSubtitleOverlay={true}
+        onShowSubtitleOverlayChange={vi.fn()}
+        dockCollapsed={false}
+        onDockCollapsedChange={vi.fn()}
+        asrBackend="gemini"
+        onAsrBackendChange={onAsrBackendChange}
+        asrModel="base"
+        onAsrModelChange={vi.fn()}
+        asrCloudConfigs={defaults}
+        onAsrCloudConfigsChange={onAsrCloudConfigsChange}
+        sourceLang="auto"
+        onSourceLangChange={vi.fn()}
+        diarize={false}
+        onDiarizeChange={vi.fn()}
+        numSpeakers=""
+        onNumSpeakersChange={vi.fn()}
+        translateBackend="mymemory"
+        onTranslateBackendChange={vi.fn()}
+        ttsBackend="edge"
+        onTtsBackendChange={vi.fn()}
+        ttsVoice="km-KH-SreymomNeural"
+        onTtsVoiceChange={vi.fn()}
+        fitGaps={true}
+        onFitGapsChange={vi.fn()}
+        normalizeDub={false}
+        onNormalizeDubChange={vi.fn()}
+        duck={false}
+        onDuckChange={vi.fn()}
+        removeVocals={false}
+        onRemoveVocalsChange={vi.fn()}
+        subtitleFormat="none"
+        onSubtitleFormatChange={vi.fn()}
+        dualSubtitles={false}
+        onDualSubtitlesChange={vi.fn()}
+        burnSubtitles={false}
+        onBurnSubtitlesChange={vi.fn()}
+        subtitleBox={false}
+        onSubtitleBoxChange={vi.fn()}
+        subtitlePosition="bottom"
+        onSubtitlePositionChange={vi.fn()}
+        onResetStudioDefaults={vi.fn()}
+        videoPath=""
+        onVideoPathChange={vi.fn()}
+        outputPath=""
+        onOutputPathChange={vi.fn()}
+        translatedJsonPath=""
+        finishedVideo=""
+        onPickVideo={vi.fn()}
+        onPickOutput={vi.fn()}
+        onLoadJson={vi.fn()}
+        onRevealPath={vi.fn()}
+        recentCount={0}
+        glossaryCount={0}
+        onClearRecentSessions={vi.fn()}
+        onClearSession={vi.fn()}
+        llmConfig={{
+          provider: "gemini",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+          model: "gemini-2.5-flash",
+          apiKey: "gem-key-from-llm",
+          tone: "conversational",
+        }}
+        onLlmConfigChange={vi.fn()}
+        envStatus={null}
+        setupChecking={false}
+        onRecheckEnv={vi.fn()}
+        onOpenSetupWizard={vi.fn()}
+        updateInfo={null}
+        checkingUpdate={false}
+        installingUpdate={false}
+        onCheckForUpdates={vi.fn()}
+        onInstallUpdate={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Cloud Speech-to-Text Provider")).toBeInTheDocument();
+    expect(screen.getByText("Using Gemini Key")).toBeInTheDocument();
+    expect(
+      screen.getByText(/passed via environment variable, never CLI args/i),
+    ).toBeInTheDocument();
+  }, 15000);
+
+  it("defaults source language to zh and includes Edge Neural voice presets", () => {
+    expect(DEFAULT_STUDIO_TOOL_SETTINGS.sourceLang).toBe("zh");
+    expect(EDGE_VOICES.length).toBeGreaterThanOrEqual(12);
+    expect(new Set(EDGE_VOICES.map((v) => v.id)).size).toBe(EDGE_VOICES.length);
+    expect(EDGE_VOICES.some((v) => v.id === "km-KH-PisethNeural:narrator")).toBe(
+      true,
+    );
+    expect(EDGE_VOICES.some((v) => v.id === "km-KH-SreymomNeural:bright")).toBe(
+      true,
+    );
+    expect(EDGE_VOICES.some((v) => v.id === "km-KH-SreymomNeural:calm")).toBe(true);
+    expect(EDGE_VOICES.some((v) => v.id === "km-KH-PisethNeural:deep")).toBe(true);
+  });
+
+  it("offers Khmer as a source language and a speed/size guide for local Whisper", () => {
+    expect(SOURCE_LANGUAGES.some((lang) => lang.id === "km")).toBe(true);
+    expect(SOURCE_LANGUAGES[0].id).toBe("auto");
+
+    const values = ASR_LOCAL_MODELS.map((model) => model.value);
+    expect(values).toEqual(["tiny", "base", "small", "medium"]);
+    for (const model of ASR_LOCAL_MODELS) {
+      expect(model.label).toMatch(/\((?:[^)]*\d[^)]*)\)$/);
+      expect(model.hint.length).toBeGreaterThan(10);
+    }
+  });
+});
+
+describe("Studio Context Menus", () => {
+  it("opens ScriptRow actions and context menu for line editing", async () => {
+    const onSplitSegment = vi.fn();
+    const onSelect = vi.fn();
+
+    const { container } = render(
+      <VirtualizedScriptList
+        segments={makeSegments(3)}
+        filteredRows={makeSegments(3).map((seg, idx) => ({ seg, idx }))}
+        speakers={["SPEAKER_00", "SPEAKER_01"]}
+        speakerVoices={{}}
+        ttsVoice="km-KH-SreymomNeural"
+        previewMeta={{}}
+        activeIndex={0}
+        currentTime={0}
+        running={false}
+        retranslating={false}
+        previewingIdx={null}
+        retranslatingIdx={null}
+        ttsBackend="edge"
+        translateBackend="mymemory"
+        translatedJsonPath="/tmp/translated_km.json"
+        videoPath="/tmp/video.mp4"
+        currentStep={2}
+        statusLabel="Ready"
+        latestLog=""
+        onPickVideo={vi.fn()}
+        onTranscribe={vi.fn()}
+        onLoadJson={vi.fn()}
+        onOpenLogs={vi.fn()}
+        onResetFilters={vi.fn()}
+        onSelect={onSelect}
+        onUpdateSegment={vi.fn()}
+        onSeek={vi.fn()}
+        onSpeakerVoiceChange={vi.fn()}
+        onPreviewSegment={vi.fn()}
+        onRetranslateSegment={vi.fn()}
+        onSplitSegment={onSplitSegment}
+        onMergeWithNext={vi.fn()}
+        onAddAfter={vi.fn()}
+        onRemoveSegment={vi.fn()}
+      />,
+    );
+
+    const firstRow = container.querySelector(".table-row") as HTMLElement;
+    expect(firstRow).not.toBeNull();
+    fireEvent.contextMenu(firstRow);
+    expect(onSelect).toHaveBeenCalledWith(0);
+
+    const splitItem = await screen.findByText("Split Line");
+    expect(splitItem).toBeInTheDocument();
+    fireEvent.click(splitItem);
+    expect(onSplitSegment).toHaveBeenCalledWith(0);
+  });
+
+  it("opens TimelineDock clip context menu and mix presets menu", async () => {
+    const onSplitSegment = vi.fn();
+    const onBgVolumeChange = vi.fn();
+    const onRemoveVocalsChange = vi.fn();
+    const onDuckChange = vi.fn();
+
+    const { container } = render(
+      <TimelineDock
+        segments={makeSegments(2)}
+        speakers={["SPEAKER_00", "SPEAKER_01"]}
+        activeIndex={0}
+        currentTime={0}
+        videoDuration={10}
+        waveformPeaks={[0.2, 0.5, 0.3]}
+        waveformDuration={10}
+        running={false}
+        hasVideo={true}
+        ttsBackend="edge"
+        previewMeta={{}}
+        bgVolume={0}
+        onBgVolumeChange={onBgVolumeChange}
+        duck={false}
+        onDuckChange={onDuckChange}
+        removeVocals={false}
+        onRemoveVocalsChange={onRemoveVocalsChange}
+        dubVolume={1}
+        onDubVolumeChange={vi.fn()}
+        normalizeDub={false}
+        onNormalizeDubChange={vi.fn()}
+        fitGaps={true}
+        onFitGapsChange={vi.fn()}
+        diarize={false}
+        onDiarizeChange={vi.fn()}
+        numSpeakers=""
+        onNumSpeakersChange={vi.fn()}
+        subtitleFormat="none"
+        onSubtitleFormatChange={vi.fn()}
+        dualSubtitles={false}
+        onDualSubtitlesChange={vi.fn()}
+        burnSubtitles={false}
+        onBurnSubtitlesChange={vi.fn()}
+        subtitleFontSize={20}
+        onSubtitleFontSizeChange={vi.fn()}
+        subtitleMarginV={28}
+        onSubtitleMarginVChange={vi.fn()}
+        onSeek={vi.fn()}
+        onSelectSegment={vi.fn()}
+        onUpdateSegmentTiming={vi.fn()}
+        onSplitSegment={onSplitSegment}
+        onMergeWithNext={vi.fn()}
+        onAddAfter={vi.fn()}
+        onRemoveSegment={vi.fn()}
+        onRenderDub={vi.fn()}
+        onJumpNextWarning={vi.fn()}
+        warningCount={0}
+        previewAllRunning={false}
+        onPreviewAll={vi.fn()}
+        onStopPreviewAll={vi.fn()}
+        onPreviewMix={vi.fn()}
+        collapsed={false}
+        onToggleCollapse={vi.fn()}
+        theme="dark"
+      />,
+    );
+
+    const firstClip = container.querySelector(".tl-clip") as HTMLElement;
+    expect(firstClip).not.toBeNull();
+    fireEvent.contextMenu(firstClip);
+    const splitClip = await screen.findByText("Split Clip");
+    fireEvent.click(splitClip);
+    expect(onSplitSegment).toHaveBeenCalledWith(0);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Mix presets and tools menu/i }),
+    );
+    const musicPreset = await screen.findByText(
+      /Music Bed \(25% · Remove Vocals · Duck\)/i,
+    );
+    fireEvent.click(musicPreset);
+    expect(onBgVolumeChange).toHaveBeenCalledWith(0.25);
+    expect(onRemoveVocalsChange).toHaveBeenCalledWith(true);
+    expect(onDuckChange).toHaveBeenCalledWith(true);
+  });
 });

@@ -29,16 +29,27 @@ import {
   Tag,
   Typography,
 } from "antd";
-import type { EnvStatus, LlmConfig, UpdateInfo } from "../types";
+import type {
+  AsrBackend,
+  AsrCloudConfigs,
+  CloudAsrBackend,
+  EnvStatus,
+  LlmConfig,
+  UpdateInfo,
+} from "../types";
 import {
+  ASR_BACKEND_OPTIONS,
+  ASR_CLOUD_DEFAULTS,
+  ASR_LOCAL_MODELS,
   EDGE_VOICES,
   LLM_PROVIDER_DEFAULTS,
   LLM_TONE_OPTIONS,
   SOURCE_LANGUAGES,
+  createDefaultAsrCloudConfigs,
 } from "../types";
 import { StudioLogo } from "./Icons";
 
-export type SettingsTabKey = "general" | "paths" | "llm" | "runtime";
+export type SettingsTabKey = "general" | "paths" | "asr" | "llm" | "runtime";
 
 interface SettingsModalProps {
   open: boolean;
@@ -56,8 +67,12 @@ interface SettingsModalProps {
   onDockCollapsedChange: (val: boolean) => void;
 
   // Pipeline & Export Defaults
+  asrBackend?: AsrBackend;
+  onAsrBackendChange?: (val: AsrBackend) => void;
   asrModel: string;
   onAsrModelChange: (val: string) => void;
+  asrCloudConfigs?: AsrCloudConfigs;
+  onAsrCloudConfigsChange?: (updater: (prev: AsrCloudConfigs) => AsrCloudConfigs) => void;
   sourceLang: string;
   onSourceLangChange: (val: string) => void;
   diarize: boolean;
@@ -150,8 +165,12 @@ export function SettingsModal({
   onShowSubtitleOverlayChange,
   dockCollapsed,
   onDockCollapsedChange,
+  asrBackend = "local",
+  onAsrBackendChange,
   asrModel,
   onAsrModelChange,
+  asrCloudConfigs,
+  onAsrCloudConfigsChange,
   sourceLang,
   onSourceLangChange,
   diarize,
@@ -218,6 +237,19 @@ export function SettingsModal({
   onCheckForUpdates,
   onInstallUpdate,
 }: SettingsModalProps) {
+  const resolvedAsrConfigs = asrCloudConfigs ?? createDefaultAsrCloudConfigs();
+  const activeCloudAsr: CloudAsrBackend =
+    asrBackend === "local" ? "groq" : asrBackend;
+  const activeCloudAsrInfo = ASR_CLOUD_DEFAULTS[activeCloudAsr];
+  const activeCloudAsrCfg = resolvedAsrConfigs[activeCloudAsr];
+  const geminiLlmReuseKey =
+    activeCloudAsr === "gemini" &&
+    llmConfig.provider === "gemini" &&
+    Boolean(llmConfig.apiKey.trim()) &&
+    !activeCloudAsrCfg.apiKey.trim();
+  const asrKeyConfigured =
+    Boolean(activeCloudAsrCfg.apiKey.trim()) || geminiLlmReuseKey;
+
   const providerInfo = LLM_PROVIDER_DEFAULTS[llmConfig.provider];
   const llmKeyConfigured = Boolean(llmConfig.apiKey.trim());
   const missingDeps =
@@ -318,21 +350,78 @@ export function SettingsModal({
             <div className="settings-grid-2">
               <div className="settings-field">
                 <Typography.Text className="settings-field-label">
-                  Whisper STT Model
+                  STT Backend
                 </Typography.Text>
                 <Select
                   size="small"
-                  value={asrModel}
-                  onChange={onAsrModelChange}
+                  value={asrBackend}
+                  onChange={(val) => onAsrBackendChange?.(val as AsrBackend)}
                   disabled={running}
                   style={{ width: "100%" }}
-                  options={[
-                    { value: "tiny", label: "Whisper Tiny (Fast)" },
-                    { value: "base", label: "Whisper Base (Balanced)" },
-                    { value: "small", label: "Whisper Small (Accurate)" },
-                  ]}
+                  options={ASR_BACKEND_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                  }))}
                 />
               </div>
+
+              {asrBackend === "local" ? (
+                <div className="settings-field">
+                  <Typography.Text className="settings-field-label">
+                    Whisper STT Model
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={asrModel}
+                    onChange={onAsrModelChange}
+                    disabled={running}
+                    style={{ width: "100%" }}
+                    options={ASR_LOCAL_MODELS.map((model) => ({
+                      value: model.value,
+                      label: model.label,
+                      title: model.hint,
+                    }))}
+                  />
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: 11 }}
+                  >
+                    {ASR_LOCAL_MODELS.find((model) => model.value === asrModel)
+                      ?.hint ??
+                      "The model downloads once on first run, then runs offline."}
+                  </Typography.Text>
+                </div>
+              ) : (
+                <div className="settings-field">
+                  <Typography.Text className="settings-field-label">
+                    Cloud ASR Model
+                  </Typography.Text>
+                  <Space.Compact style={{ width: "100%" }}>
+                    <Input
+                      size="small"
+                      value={activeCloudAsrCfg.model}
+                      disabled={running}
+                      onChange={(e) =>
+                        onAsrCloudConfigsChange?.((prev) => ({
+                          ...prev,
+                          [activeCloudAsr]: {
+                            ...prev[activeCloudAsr],
+                            model: e.target.value,
+                          },
+                        }))
+                      }
+                      placeholder={activeCloudAsrInfo.model}
+                    />
+                    <Button
+                      size="small"
+                      onClick={() => onTabChange("asr")}
+                      disabled={running}
+                    >
+                      API Key
+                    </Button>
+                  </Space.Compact>
+                </div>
+              )}
 
               <div className="settings-field">
                 <Typography.Text className="settings-field-label">
@@ -399,6 +488,7 @@ export function SettingsModal({
                     onChange={onTtsVoiceChange}
                     disabled={running}
                     style={{ width: "100%" }}
+                    popupMatchSelectWidth={false}
                     options={EDGE_VOICES.map((v) => ({
                       value: v.id,
                       label: v.label,
@@ -778,6 +868,169 @@ export function SettingsModal({
                 </Button>
               </Space>
             </div>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "asr",
+      label: (
+        <Space size={6}>
+          <ApiOutlined />
+          <span>Cloud ASR</span>
+        </Space>
+      ),
+      children: (
+        <div className="settings-tab-body">
+          {asrBackend === "local" && (
+            <Alert
+              type="info"
+              showIcon
+              title="Active STT engine is currently Local Whisper (Offline)."
+              description="Configure Groq, OpenAI, or Gemini Speech-to-Text below, or switch the active STT backend now."
+              action={
+                <Button
+                  size="small"
+                  type="primary"
+                  disabled={running}
+                  onClick={() => onAsrBackendChange?.("groq")}
+                >
+                  Use Groq ASR
+                </Button>
+              }
+            />
+          )}
+
+          <div className="settings-section-card">
+            <div className="settings-section-header">
+              <Space size={8}>
+                <Typography.Text strong style={{ fontSize: 13 }}>
+                  Cloud Speech-to-Text Provider
+                </Typography.Text>
+                <Tag
+                  color={
+                    asrKeyConfigured
+                      ? "success"
+                      : activeCloudAsr === "openai" &&
+                          !activeCloudAsrCfg.baseUrl.trim().startsWith("https://api.openai.com")
+                        ? "cyan"
+                        : "warning"
+                  }
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {geminiLlmReuseKey
+                    ? "Using Gemini Key"
+                    : asrKeyConfigured
+                      ? "Key Configured"
+                      : activeCloudAsr === "openai" &&
+                          !activeCloudAsrCfg.baseUrl.trim().startsWith("https://api.openai.com")
+                        ? "Custom Endpoint"
+                        : "Key Required"}
+                </Tag>
+              </Space>
+              <Button
+                size="small"
+                type="text"
+                icon={<ReloadOutlined />}
+                disabled={running}
+                onClick={() =>
+                  onAsrCloudConfigsChange?.((prev) => ({
+                    ...prev,
+                    [activeCloudAsr]: {
+                      ...prev[activeCloudAsr],
+                      baseUrl: activeCloudAsrInfo.baseUrl,
+                      model: activeCloudAsrInfo.model,
+                    },
+                  }))
+                }
+              >
+                Reset Provider Defaults
+              </Button>
+            </div>
+
+            <Space orientation="vertical" size={10} style={{ width: "100%" }}>
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Cloud ASR Provider
+                </Typography.Text>
+                <Select
+                  value={activeCloudAsr}
+                  disabled={running}
+                  style={{ width: "100%" }}
+                  onChange={(nextBackend) =>
+                    onAsrBackendChange?.(nextBackend as CloudAsrBackend)
+                  }
+                  options={(["groq", "openai", "gemini"] as const).map((key) => ({
+                    value: key,
+                    label: ASR_CLOUD_DEFAULTS[key].label,
+                  }))}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  Model Name
+                </Typography.Text>
+                <Input
+                  value={activeCloudAsrCfg.model}
+                  disabled={running}
+                  onChange={(e) =>
+                    onAsrCloudConfigsChange?.((prev) => ({
+                      ...prev,
+                      [activeCloudAsr]: {
+                        ...prev[activeCloudAsr],
+                        model: e.target.value,
+                      },
+                    }))
+                  }
+                  placeholder={activeCloudAsrInfo.model}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  API Endpoint URL
+                </Typography.Text>
+                <Input
+                  value={activeCloudAsrCfg.baseUrl}
+                  disabled={running}
+                  onChange={(e) =>
+                    onAsrCloudConfigsChange?.((prev) => ({
+                      ...prev,
+                      [activeCloudAsr]: {
+                        ...prev[activeCloudAsr],
+                        baseUrl: e.target.value,
+                      },
+                    }))
+                  }
+                  placeholder={activeCloudAsrInfo.baseUrl}
+                />
+              </div>
+
+              <div className="settings-field">
+                <Typography.Text className="settings-field-label">
+                  API Key (passed via environment variable, never CLI args)
+                </Typography.Text>
+                <Input.Password
+                  value={activeCloudAsrCfg.apiKey}
+                  disabled={running}
+                  onChange={(e) =>
+                    onAsrCloudConfigsChange?.((prev) => ({
+                      ...prev,
+                      [activeCloudAsr]: {
+                        ...prev[activeCloudAsr],
+                        apiKey: e.target.value,
+                      },
+                    }))
+                  }
+                  placeholder={
+                    activeCloudAsr === "gemini"
+                      ? "Optional if Gemini key is set in AI Translation (or GEMINI_API_KEY)"
+                      : `Stored locally or uses ${activeCloudAsrInfo.envVar}`
+                  }
+                />
+              </div>
+            </Space>
           </div>
         </div>
       ),

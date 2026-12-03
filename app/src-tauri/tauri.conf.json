@@ -5,7 +5,7 @@
   "identifier": "com.khmerdubbing.app",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:5173",
+    "devUrl": "http://localhost:5179",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },

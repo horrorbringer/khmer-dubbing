@@ -48,7 +48,9 @@ def run_m3(
 
     resolved_speaker_voices = (
         resolve_speaker_voices_from_genders(
-            payload.get("speaker_genders"), speaker_voices
+            payload.get("speaker_genders"),
+            speaker_voices,
+            speaker_pitches=payload.get("speaker_pitches"),
         )
         if backend in {"edge", "all"}
         else speaker_voices

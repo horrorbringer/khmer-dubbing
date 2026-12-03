@@ -1,15 +1,24 @@
 import {
+  AimOutlined,
   AudioOutlined,
   CaretRightOutlined,
+  CheckOutlined,
   ColumnWidthOutlined,
+  DeleteOutlined,
   DownOutlined,
   FileTextOutlined,
+  MergeCellsOutlined,
+  MoreOutlined,
   PauseCircleOutlined,
   PlaySquareOutlined,
+  PlusOutlined,
   ReloadOutlined,
   SaveOutlined,
   ScissorOutlined,
+  SlidersOutlined,
   SoundOutlined,
+  StepBackwardOutlined,
+  StepForwardOutlined,
   TeamOutlined,
   ThunderboltOutlined,
   UpOutlined,
@@ -18,6 +27,8 @@ import {
 import {
   Button,
   Checkbox,
+  Dropdown,
+  type MenuProps,
   Select,
   Slider,
   Space,
@@ -87,6 +98,11 @@ interface TimelineDockProps {
     recordHistory?: boolean,
   ) => void;
   onSplitActive?: () => void;
+  onPreviewSegment?: (idx: number) => void;
+  onSplitSegment?: (idx: number) => void;
+  onMergeWithNext?: (idx: number) => void;
+  onAddAfter?: (idx: number) => void;
+  onRemoveSegment?: (idx: number) => void;
   onRenderDub: () => void;
   onJumpNextWarning: () => void;
   warningCount: number;
@@ -122,37 +138,83 @@ const WaveformCanvas = memo(function WaveformCanvas({
     const canvas = canvasRef.current;
     if (!canvas || peaks.length === 0) return;
 
-    const barStep = 4;
-    const width = Math.max(360, peaks.length * barStep);
-    const height = 40;
-    canvas.width = width;
-    canvas.height = height;
+    const draw = () => {
+      const rect = canvas.getBoundingClientRect();
+      const cssWidth = Math.max(
+        1,
+        Math.round(rect.width || canvas.clientWidth || 360),
+      );
+      const cssHeight = Math.max(
+        1,
+        Math.round(rect.height || canvas.clientHeight || 40),
+      );
+      // Very long timelines can be hundreds of thousands of px wide. Cap the
+      // backing store so we never allocate an unusable canvas; CSS still
+      // stretches it across the full strip.
+      const logicalWidth = Math.min(cssWidth, 8000);
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const backingWidth = Math.max(1, Math.round(logicalWidth * dpr));
+      const backingHeight = Math.max(1, Math.round(cssHeight * dpr));
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, width, height);
+      if (canvas.width !== backingWidth) canvas.width = backingWidth;
+      if (canvas.height !== backingHeight) canvas.height = backingHeight;
 
-    const computedColor = getComputedStyle(canvas).color;
-    ctx.fillStyle =
-      computedColor && computedColor !== "rgba(0, 0, 0, 0)"
-        ? computedColor
-        : theme === "dark"
-          ? "#3b82f6"
-          : "#1677ff";
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(
+        backingWidth / logicalWidth,
+        0,
+        0,
+        backingHeight / cssHeight,
+        0,
+        0,
+      );
+      ctx.clearRect(0, 0, logicalWidth, cssHeight);
 
-    for (let i = 0; i < peaks.length; i += 1) {
-      const peak = peaks[i];
-      const h = Math.max(2, peak * 34);
-      const y = (height - h) / 2;
-      const x = i * barStep + 0.5;
-      if (typeof ctx.roundRect === "function") {
-        ctx.beginPath();
-        ctx.roundRect(x, y, 2.5, h, 1);
-        ctx.fill();
-      } else {
-        ctx.fillRect(x, y, 2.5, h);
+      const computedColor = getComputedStyle(canvas).color;
+      ctx.fillStyle =
+        computedColor && computedColor !== "rgba(0, 0, 0, 0)"
+          ? computedColor
+          : theme === "dark"
+            ? "#3b82f6"
+            : "#1677ff";
+
+      // One crisp bar every 3 CSS px, sampling the peak data so the waveform
+      // stays sharp at every zoom level instead of stretching a small canvas.
+      const barStep = 3;
+      const barWidth = 2;
+      const barCount = Math.max(1, Math.floor(logicalWidth / barStep));
+      const mid = cssHeight / 2;
+      const maxBarHeight = Math.max(4, cssHeight * 0.82);
+
+      for (let i = 0; i < barCount; i += 1) {
+        const from = Math.floor((i / barCount) * peaks.length);
+        const to = Math.max(
+          from + 1,
+          Math.floor(((i + 1) / barCount) * peaks.length),
+        );
+        let peak = 0;
+        for (let j = from; j < to; j += 1) {
+          peak = Math.max(peak, Number(peaks[j]) || 0);
+        }
+        const h = Math.max(2, Math.min(1, peak) * maxBarHeight);
+        const x = i * barStep + (barStep - barWidth) / 2;
+        const y = mid - h / 2;
+        if (typeof ctx.roundRect === "function") {
+          ctx.beginPath();
+          ctx.roundRect(x, y, barWidth, h, 1);
+          ctx.fill();
+        } else {
+          ctx.fillRect(x, y, barWidth, h);
+        }
       }
-    }
+    };
+
+    draw();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => draw());
+    observer.observe(canvas);
+    return () => observer.disconnect();
   }, [peaks, theme]);
 
   return (
@@ -206,9 +268,18 @@ const TimelineClipsTrack = memo(function TimelineClipsTrack({
   draggingState,
   pxPerSec,
   theme,
+  running,
   onStartMoveDrag,
   onStartTrimDrag,
   onClipClick,
+  onClipContextMenu,
+  onSeek,
+  onUpdateSegmentTiming,
+  onPreviewSegment,
+  onSplitSegment,
+  onMergeWithNext,
+  onAddAfter,
+  onRemoveSegment,
 }: {
   segments: Segment[];
   speakers: string[];
@@ -217,6 +288,7 @@ const TimelineClipsTrack = memo(function TimelineClipsTrack({
   draggingState: DraggingClipState | null;
   pxPerSec: number;
   theme: "dark" | "light";
+  running: boolean;
   onStartMoveDrag: (e: React.PointerEvent<HTMLDivElement>, idx: number) => void;
   onStartTrimDrag: (
     e: React.PointerEvent<HTMLDivElement>,
@@ -224,6 +296,19 @@ const TimelineClipsTrack = memo(function TimelineClipsTrack({
     edge: "start" | "end",
   ) => void;
   onClipClick: (idx: number, start: number) => void;
+  onClipContextMenu: (idx: number) => void;
+  onSeek: (time: number) => void;
+  onUpdateSegmentTiming: (
+    idx: number,
+    start: number,
+    end: number,
+    recordHistory?: boolean,
+  ) => void;
+  onPreviewSegment?: (idx: number) => void;
+  onSplitSegment?: (idx: number) => void;
+  onMergeWithNext?: (idx: number) => void;
+  onAddAfter?: (idx: number) => void;
+  onRemoveSegment?: (idx: number) => void;
 }) {
   return (
     <div className="track-lane track-lane-sub">
@@ -240,58 +325,163 @@ const TimelineClipsTrack = memo(function TimelineClipsTrack({
           const warn = getSegmentWarning(seg, preview, segments[idx + 1]);
           const isActive = activeIndex === idx;
           const isDraggingThis = draggingState?.idx === idx;
+          const slotDur = Math.max(0, seg.end - seg.start);
+          const nudgeClip = (delta: number) => {
+            const nextStart = Math.max(0, Number((seg.start + delta).toFixed(2)));
+            const dur = Math.max(0.2, seg.end - seg.start);
+            onUpdateSegmentTiming(idx, nextStart, Number((nextStart + dur).toFixed(2)), true);
+            onSeek(nextStart);
+          };
+          const clipMenuItems: MenuProps["items"] = [
+            {
+              key: "hdr",
+              label: `Line #${idx + 1} · ${seg.start.toFixed(1)}s–${seg.end.toFixed(1)}s`,
+              disabled: true,
+            },
+            { type: "divider" },
+            ...(onPreviewSegment
+              ? [
+                  {
+                    key: "preview",
+                    icon: <CaretRightOutlined />,
+                    label: "Preview Khmer TTS",
+                    disabled: running || !seg.km_text.trim(),
+                    onClick: () => onPreviewSegment(idx),
+                  },
+                ]
+              : []),
+            {
+              key: "seek",
+              icon: <AimOutlined />,
+              label: "Seek Playhead Here",
+              onClick: () => onSeek(seg.start),
+            },
+            {
+              key: "nudge-back",
+              icon: <StepBackwardOutlined />,
+              label: "Shift -0.1s",
+              disabled: running,
+              onClick: () => nudgeClip(-0.1),
+            },
+            {
+              key: "nudge-fwd",
+              icon: <StepForwardOutlined />,
+              label: "Shift +0.1s",
+              disabled: running,
+              onClick: () => nudgeClip(0.1),
+            },
+            { type: "divider" },
+            ...(onSplitSegment
+              ? [
+                  {
+                    key: "split",
+                    icon: <ScissorOutlined />,
+                    label: "Split Clip",
+                    disabled: running || slotDur < 0.4,
+                    onClick: () => onSplitSegment(idx),
+                  },
+                ]
+              : []),
+            ...(onMergeWithNext
+              ? [
+                  {
+                    key: "merge",
+                    icon: <MergeCellsOutlined />,
+                    label: "Merge with Next",
+                    disabled: running || idx >= segments.length - 1,
+                    onClick: () => onMergeWithNext(idx),
+                  },
+                ]
+              : []),
+            ...(onAddAfter
+              ? [
+                  {
+                    key: "add",
+                    icon: <PlusOutlined />,
+                    label: "Insert Line Below",
+                    disabled: running,
+                    onClick: () => onAddAfter(idx),
+                  },
+                ]
+              : []),
+            ...(onRemoveSegment
+              ? [
+                  { type: "divider" as const },
+                  {
+                    key: "delete",
+                    icon: <DeleteOutlined />,
+                    label: "Delete Line",
+                    danger: true,
+                    disabled: running || segments.length <= 1,
+                    onClick: () => onRemoveSegment(idx),
+                  },
+                ]
+              : []),
+          ];
+
           return (
-            <div
+            <Dropdown
               key={idx}
-              className={`tl-clip ${isActive ? "tl-clip-active" : ""} ${warn ? "tl-clip-warn" : ""} ${isDraggingThis ? "tl-clip-dragging" : ""}`}
-              style={{
-                left: `${left}px`,
-                width: `${width}px`,
-                background: theme === "light" ? palette.lightBg : palette.bg,
-                borderColor: isActive
-                  ? theme === "light"
-                    ? "#1677ff"
-                    : "#f8fafc"
-                  : warn
-                    ? "#faad14"
-                    : palette.border,
-                color: theme === "light" ? palette.lightText : palette.text,
-              }}
-              onPointerDown={(e) => onStartMoveDrag(e, idx)}
-              onClick={(e) => {
-                e.stopPropagation();
-                onClipClick(idx, seg.start);
-              }}
-              title={`#${idx + 1} · ${seg.speaker || "SPEAKER_00"} (${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s)${warn ? ` • ${warn}` : ""}\n${seg.km_text}`}
+              trigger={["contextMenu"]}
+              menu={{ items: clipMenuItems }}
             >
-              {isDraggingThis && draggingState && (
-                <div className="tl-drag-badge">
-                  {draggingState.start.toFixed(1)}s → {draggingState.end.toFixed(1)}s (
-                  {(draggingState.end - draggingState.start).toFixed(1)}s)
+              <div
+                className={`tl-clip ${isActive ? "tl-clip-active" : ""} ${warn ? "tl-clip-warn" : ""} ${isDraggingThis ? "tl-clip-dragging" : ""}`}
+                style={{
+                  left: `${left}px`,
+                  width: `${width}px`,
+                  background: theme === "light" ? palette.lightBg : palette.bg,
+                  borderColor: isActive
+                    ? theme === "light"
+                      ? "#1677ff"
+                      : "#f8fafc"
+                    : warn
+                      ? "#faad14"
+                      : palette.border,
+                  color: theme === "light" ? palette.lightText : palette.text,
+                }}
+                onPointerDown={(e) => onStartMoveDrag(e, idx)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClipClick(idx, seg.start);
+                }}
+                onContextMenu={(e) => {
+                  e.stopPropagation();
+                  onClipContextMenu(idx);
+                }}
+                title={`#${idx + 1} · ${seg.speaker || "SPEAKER_00"} (${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s)${warn ? ` • ${warn}` : ""}\n${seg.km_text}`}
+              >
+                {isDraggingThis && draggingState && (
+                  <div className="tl-drag-badge">
+                    {draggingState.start.toFixed(1)}s → {draggingState.end.toFixed(1)}s (
+                    {(draggingState.end - draggingState.start).toFixed(1)}s)
+                  </div>
+                )}
+                <div
+                  className="tl-handle tl-handle-left"
+                  onPointerDown={(e) => onStartTrimDrag(e, idx, "start")}
+                  title="Drag edge to adjust start (hold Alt to unsnap)"
+                >
+                  <span className="tl-handle-grip" />
                 </div>
-              )}
-              <div
-                className="tl-handle tl-handle-left"
-                onPointerDown={(e) => onStartTrimDrag(e, idx, "start")}
-                title="Drag edge to adjust start (hold Alt to unsnap)"
-              >
-                <span className="tl-handle-grip" />
+                {width >= 64 && (
+                  <span className="tl-clip-num">#{idx + 1}</span>
+                )}
+                <span className="tl-clip-text">
+                  {seg.km_text.trim() || seg.source_text || `Line ${idx + 1}`}
+                </span>
+                {width >= 88 && preview && preview.tempo > 1.05 && (
+                  <span className="tl-clip-speed">{preview.tempo.toFixed(1)}x</span>
+                )}
+                <div
+                  className="tl-handle tl-handle-right"
+                  onPointerDown={(e) => onStartTrimDrag(e, idx, "end")}
+                  title="Drag edge to adjust end (hold Alt to unsnap)"
+                >
+                  <span className="tl-handle-grip" />
+                </div>
               </div>
-              {width >= 46 && <span className="tl-clip-num">#{idx + 1}</span>}
-              <span className="tl-clip-text">
-                {seg.km_text.trim() || seg.source_text || `Line ${idx + 1}`}
-              </span>
-              {width >= 88 && preview && preview.tempo > 1.05 && (
-                <span className="tl-clip-speed">{preview.tempo.toFixed(1)}x</span>
-              )}
-              <div
-                className="tl-handle tl-handle-right"
-                onPointerDown={(e) => onStartTrimDrag(e, idx, "end")}
-                title="Drag edge to adjust end (hold Alt to unsnap)"
-              >
-                <span className="tl-handle-grip" />
-              </div>
-            </div>
+            </Dropdown>
           );
         })
       )}
@@ -345,6 +535,11 @@ export function TimelineDock({
   onSelectSegment,
   onUpdateSegmentTiming,
   onSplitActive,
+  onPreviewSegment,
+  onSplitSegment,
+  onMergeWithNext,
+  onAddAfter,
+  onRemoveSegment,
   onRenderDub,
   onJumpNextWarning,
   warningCount,
@@ -484,6 +679,7 @@ export function TimelineDock({
   }
 
   function handleTimelinePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest(".tl-clip")) return;
     const canvas = canvasRef.current || e.currentTarget;
 
@@ -516,6 +712,7 @@ export function TimelineDock({
     idx: number,
     edge: "start" | "end",
   ) {
+    if (e.button !== 0) return;
     e.stopPropagation();
     if (running) return;
     const seg = segments[idx];
@@ -577,6 +774,7 @@ export function TimelineDock({
     e: React.PointerEvent<HTMLDivElement>,
     idx: number,
   ) {
+    if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest(".tl-handle")) return;
     e.stopPropagation();
     if (running) return;
@@ -660,6 +858,163 @@ export function TimelineDock({
     clipCallbacksRef.current.onClipClick(idx, start);
   }, []);
 
+  const handleClipContextMenu = useCallback(
+    (idx: number) => {
+      onSelectSegment(idx);
+    },
+    [onSelectSegment],
+  );
+
+  const toolsMenuItems: MenuProps["items"] = useMemo(
+    () => [
+      {
+        key: "presets-hdr",
+        type: "group",
+        label: "Quick Mix Presets",
+        children: [
+          {
+            key: "preset-clean",
+            icon: bgVolume === 0 ? <CheckOutlined /> : <SoundOutlined />,
+            label: "Clean Khmer Voice (0% Original)",
+            disabled: running,
+            onClick: () => {
+              onBgVolumeChange(0);
+              onDuckChange(false);
+              onRemoveVocalsChange(false);
+            },
+          },
+          {
+            key: "preset-music",
+            icon:
+              bgVolume > 0 && removeVocals && duck ? (
+                <CheckOutlined />
+              ) : (
+                <AudioOutlined />
+              ),
+            label: "Music Bed (25% · Remove Vocals · Duck)",
+            disabled: running,
+            onClick: () => {
+              onBgVolumeChange(0.25);
+              onRemoveVocalsChange(true);
+              onDuckChange(true);
+            },
+          },
+          {
+            key: "preset-balanced",
+            icon:
+              bgVolume > 0 && !removeVocals && duck ? (
+                <CheckOutlined />
+              ) : (
+                <ThunderboltOutlined />
+              ),
+            label: "Balanced Original (15% · Auto-Duck)",
+            disabled: running,
+            onClick: () => {
+              onBgVolumeChange(0.15);
+              onRemoveVocalsChange(false);
+              onDuckChange(true);
+            },
+          },
+        ],
+      },
+      { type: "divider" },
+      {
+        key: "toggles-hdr",
+        type: "group",
+        label: "Studio Tool Toggles",
+        children: [
+          {
+            key: "toggle-duck",
+            icon: bgVolume > 0 && duck ? <CheckOutlined /> : undefined,
+            label: "Auto-Duck Background",
+            disabled: running,
+            onClick: () => {
+              const next = !(bgVolume > 0 && duck);
+              if (next && bgVolume === 0) onBgVolumeChange(0.15);
+              onDuckChange(next);
+            },
+          },
+          {
+            key: "toggle-vocals",
+            icon: bgVolume > 0 && removeVocals ? <CheckOutlined /> : undefined,
+            label: "Remove Original Vocals",
+            disabled: running,
+            onClick: () => {
+              const next = !(bgVolume > 0 && removeVocals);
+              if (next && bgVolume === 0) onBgVolumeChange(0.25);
+              onRemoveVocalsChange(next);
+            },
+          },
+          {
+            key: "toggle-norm",
+            icon: normalizeDub ? <CheckOutlined /> : undefined,
+            label: "Normalize Dub (-16 LUFS)",
+            disabled: running,
+            onClick: () => onNormalizeDubChange(!normalizeDub),
+          },
+          {
+            key: "toggle-gaps",
+            icon: fitGaps ? <CheckOutlined /> : undefined,
+            label: "Auto-Borrow Gaps",
+            disabled: running,
+            onClick: () => onFitGapsChange(!fitGaps),
+          },
+          {
+            key: "toggle-burn",
+            icon: burnSubtitles ? <CheckOutlined /> : undefined,
+            label: "Burn Khmer Subtitles",
+            disabled: running,
+            onClick: () => onBurnSubtitlesChange(!burnSubtitles),
+          },
+        ],
+      },
+      ...(onSaveToolDefaults || onResetToolDefaults
+        ? [
+            { type: "divider" as const },
+            ...(onSaveToolDefaults
+              ? [
+                  {
+                    key: "save-defaults",
+                    icon: <SaveOutlined />,
+                    label: "Save Current Settings as Default",
+                    disabled: running,
+                    onClick: onSaveToolDefaults,
+                  },
+                ]
+              : []),
+            ...(onResetToolDefaults
+              ? [
+                  {
+                    key: "reset-defaults",
+                    icon: <ReloadOutlined />,
+                    label: "Reset Tools to Defaults",
+                    disabled: running,
+                    onClick: onResetToolDefaults,
+                  },
+                ]
+              : []),
+          ]
+        : []),
+    ],
+    [
+      bgVolume,
+      removeVocals,
+      duck,
+      normalizeDub,
+      fitGaps,
+      burnSubtitles,
+      running,
+      onBgVolumeChange,
+      onDuckChange,
+      onRemoveVocalsChange,
+      onNormalizeDubChange,
+      onFitGapsChange,
+      onBurnSubtitlesChange,
+      onSaveToolDefaults,
+      onResetToolDefaults,
+    ],
+  );
+
   function nudgeActive(delta: number) {
     if (activeIndex === null || running) return;
     const seg = segments[activeIndex];
@@ -691,57 +1046,76 @@ export function TimelineDock({
       className={`bottom-dock-splitter ${collapsed ? "bottom-dock-collapsed" : ""}`}
       style={{ height: "100%", width: "100%" }}
     >
-      <Splitter.Panel defaultSize={276} min={200} max={420} collapsible>
-        <aside className="tools-panel">
-          <div className="tools-header">
-            <span className="tools-title">STUDIO MIX &amp; TOOLS</span>
-            <Space size={4} style={{ marginLeft: "auto" }}>
-              {activeToolsCount > 0 && (
-                <Tag
-                  color="blue"
-                  style={{
-                    marginInlineEnd: 0,
-                    fontSize: 10,
-                    lineHeight: "16px",
-                    paddingInline: 5,
-                  }}
+      <Splitter.Panel defaultSize={300} min={200} max={420} collapsible>
+        <Dropdown trigger={["contextMenu"]} menu={{ items: toolsMenuItems }}>
+          <aside className="tools-panel">
+            <div className="tools-header">
+              <span className="tools-title">STUDIO MIX &amp; TOOLS</span>
+              <Space size={2} className="tools-header-actions">
+                {activeToolsCount > 0 && (
+                  <Tag
+                    color="blue"
+                    className="tools-active-count"
+                    style={{
+                      marginInlineEnd: 2,
+                      fontSize: 10,
+                      lineHeight: "16px",
+                      paddingInline: 5,
+                    }}
+                  >
+                    {activeToolsCount} on
+                  </Tag>
+                )}
+                {onSaveToolDefaults && (
+                  <Tooltip title="Save current video & tool settings as default">
+                    <Button
+                      size="small"
+                      type="text"
+                      className="tools-header-btn tools-header-btn-secondary"
+                      icon={<SaveOutlined />}
+                      disabled={running}
+                      onClick={onSaveToolDefaults}
+                      aria-label="Save tool defaults"
+                    />
+                  </Tooltip>
+                )}
+                {onResetToolDefaults && (
+                  <Tooltip title="Reset video & tool settings to factory defaults">
+                    <Button
+                      size="small"
+                      type="text"
+                      className="tools-header-btn tools-header-btn-secondary"
+                      icon={<ReloadOutlined />}
+                      disabled={running}
+                      onClick={onResetToolDefaults}
+                      aria-label="Reset tool defaults"
+                    />
+                  </Tooltip>
+                )}
+                <Dropdown
+                  trigger={["click"]}
+                  placement="topRight"
+                  menu={{ items: toolsMenuItems }}
                 >
-                  {activeToolsCount} on
-                </Tag>
-              )}
-              {onSaveToolDefaults && (
-                <Tooltip title="Save current video & tool settings as default">
                   <Button
                     size="small"
                     type="text"
-                    icon={<SaveOutlined />}
+                    className="tools-header-btn"
+                    icon={<MoreOutlined />}
                     disabled={running}
-                    onClick={onSaveToolDefaults}
-                    aria-label="Save tool defaults"
+                    aria-label="Mix presets and tools menu"
+                    title="Mix presets & tools menu (or right-click panel)"
                   />
-                </Tooltip>
-              )}
-              {onResetToolDefaults && (
-                <Tooltip title="Reset video & tool settings to factory defaults">
-                  <Button
-                    size="small"
-                    type="text"
-                    icon={<ReloadOutlined />}
-                    disabled={running}
-                    onClick={onResetToolDefaults}
-                    aria-label="Reset tool defaults"
-                  />
-                </Tooltip>
-              )}
-            </Space>
-          </div>
+                </Dropdown>
+              </Space>
+            </div>
 
           {!collapsed && (
             <div className="tools-grid">
               <div className={`tool-card ${bgVolume > 0 ? "tool-active" : ""}`}>
                 <div className="tool-card-top">
                   <SoundOutlined />
-                  <span>Original Audio</span>
+                  <span title="Original audio mix level">Original</span>
                   <Tag
                     color={bgVolume > 0 ? "blue" : "default"}
                     style={{
@@ -797,7 +1171,9 @@ export function TimelineDock({
                   style={{ margin: "2px 4px" }}
                 />
                 <div className="tool-card-top" style={{ justifyContent: "space-between" }}>
-                  <span className="tool-sub">Normalize (-16 LUFS)</span>
+                  <span className="tool-sub" title="Normalize dubbed speech to -16 LUFS">
+                    Normalize
+                  </span>
                   <Switch
                     size="small"
                     checked={normalizeDub}
@@ -806,7 +1182,9 @@ export function TimelineDock({
                   />
                 </div>
                 <div className="tool-card-top" style={{ justifyContent: "space-between" }}>
-                  <span className="tool-sub">Auto-Borrow Gaps</span>
+                  <span className="tool-sub" title="Borrow nearby gaps to avoid speeding up the voice">
+                    Fit Gaps
+                  </span>
                   <Switch
                     size="small"
                     checked={fitGaps}
@@ -818,6 +1196,7 @@ export function TimelineDock({
 
               <div
                 className={`tool-card ${bgVolume > 0 && duck ? "tool-active-cyan" : ""}`}
+                title="Lower the original audio automatically whenever Khmer speech plays"
               >
                 <div className="tool-card-top">
                   <ThunderboltOutlined />
@@ -835,21 +1214,17 @@ export function TimelineDock({
                     }}
                   />
                 </div>
-                <span className="tool-sub">
-                  {bgVolume === 0
-                    ? "Auto-enables 15% mix"
-                    : duck
-                      ? "Dims background on speech"
-                      : "Ducking disabled"}
-                </span>
               </div>
 
               <div
                 className={`tool-card ${bgVolume > 0 && removeVocals ? "tool-active-cyan" : ""}`}
+                title="Remove the original speech and keep only music and sound effects"
               >
                 <div className="tool-card-top">
                   <AudioOutlined />
-                  <span>Remove Vocals</span>
+                  <span title="Remove the original speech and keep music and sound effects">
+                    Mute Speech
+                  </span>
                   <Switch
                     size="small"
                     checked={bgVolume > 0 && removeVocals}
@@ -863,11 +1238,6 @@ export function TimelineDock({
                     }}
                   />
                 </div>
-                <span className="tool-sub">
-                  {bgVolume > 0 && removeVocals
-                    ? "Keeps music/SFX only"
-                    : "Strips foreign speech"}
-                </span>
               </div>
 
               <div className={`tool-card ${diarize ? "tool-active-purple" : ""}`}>
@@ -882,19 +1252,21 @@ export function TimelineDock({
                     onChange={onDiarizeChange}
                   />
                 </div>
-                <Select
-                  size="small"
-                  value={numSpeakers}
-                  onChange={onNumSpeakersChange}
-                  disabled={running || !diarize}
-                  style={{ width: "100%" }}
-                  options={[
-                    { value: "", label: "Auto speakers" },
-                    { value: "2", label: "2 speakers" },
-                    { value: "3", label: "3 speakers" },
-                    { value: "4", label: "4 speakers" },
-                  ]}
-                />
+                {diarize && (
+                  <Select
+                    size="small"
+                    value={numSpeakers}
+                    onChange={onNumSpeakersChange}
+                    disabled={running}
+                    style={{ width: "100%" }}
+                    options={[
+                      { value: "", label: "Auto speakers" },
+                      { value: "2", label: "2 speakers" },
+                      { value: "3", label: "3 speakers" },
+                      { value: "4", label: "4 speakers" },
+                    ]}
+                  />
+                )}
               </div>
 
               <div
@@ -903,6 +1275,14 @@ export function TimelineDock({
                 <div className="tool-card-top">
                   <FileTextOutlined />
                   <span>Subtitles</span>
+                  <Switch
+                    size="small"
+                    checked={burnSubtitles}
+                    disabled={running}
+                    style={{ marginLeft: "auto" }}
+                    onChange={onBurnSubtitlesChange}
+                    title="Burn Khmer subtitles into the exported video"
+                  />
                 </div>
                 <Select
                   size="small"
@@ -911,27 +1291,20 @@ export function TimelineDock({
                   disabled={running}
                   style={{ width: "100%" }}
                   options={[
-                    { value: "none", label: "No file" },
+                    { value: "none", label: "None" },
                     { value: "srt", label: "Export .SRT" },
                     { value: "vtt", label: "Export .VTT" },
                   ]}
                 />
-                <Space size={8}>
+                {(subtitleFormat !== "none" || burnSubtitles) && (
                   <Checkbox
                     checked={dualSubtitles}
                     onChange={(e) => onDualSubtitlesChange(e.target.checked)}
                     disabled={running}
                   >
-                    <span style={{ fontSize: 11 }}>Dual</span>
+                    <span style={{ fontSize: 11 }}>Show source + Khmer</span>
                   </Checkbox>
-                  <Checkbox
-                    checked={burnSubtitles}
-                    onChange={(e) => onBurnSubtitlesChange(e.target.checked)}
-                    disabled={running}
-                  >
-                    <span style={{ fontSize: 11 }}>Burn</span>
-                  </Checkbox>
-                </Space>
+                )}
                 {burnSubtitles && (
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
                     <Select
@@ -985,7 +1358,8 @@ export function TimelineDock({
               </div>
             </div>
           )}
-        </aside>
+          </aside>
+        </Dropdown>
       </Splitter.Panel>
 
       <Splitter.Panel min={360}>
@@ -1031,16 +1405,15 @@ export function TimelineDock({
                 {mixPreviewPlaying ? "Stop Mix" : "Preview Mix"}
               </Button>
             </Tooltip>
-            <Tooltip title="Synthesize all Khmer lines and merge dubbed audio into MP4 (M3-M4)">
+            <Tooltip title="Synthesize all Khmer lines and merge the dubbed audio into an MP4">
               <Button
                 size="small"
                 type="primary"
                 icon={<PlaySquareOutlined />}
                 onClick={onRenderDub}
                 disabled={running || !hasVideo || segments.length === 0}
-                style={{ background: "var(--success)", borderColor: "var(--success)" }}
               >
-                Render Dub (M3–M4)
+                Render Dub
               </Button>
             </Tooltip>
             <Tooltip title="Jump to next line with missing text or tight timing">
@@ -1180,9 +1553,18 @@ export function TimelineDock({
                   draggingState={draggingState}
                   pxPerSec={pxPerSec}
                   theme={theme}
+                  running={running}
                   onStartMoveDrag={handleClipMoveDrag}
                   onStartTrimDrag={handleClipTrimDrag}
                   onClipClick={handleClipClick}
+                  onClipContextMenu={handleClipContextMenu}
+                  onSeek={onSeek}
+                  onUpdateSegmentTiming={onUpdateSegmentTiming}
+                  onPreviewSegment={onPreviewSegment}
+                  onSplitSegment={onSplitSegment}
+                  onMergeWithNext={onMergeWithNext}
+                  onAddAfter={onAddAfter}
+                  onRemoveSegment={onRemoveSegment}
                 />
 
                 {snapGuideTime !== null && (

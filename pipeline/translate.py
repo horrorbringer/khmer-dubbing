@@ -970,11 +970,7 @@ def translate_segments(
         ]
 
     if backend == "nllb" and translator_fn is None:
-        ordered_targets = (
-            [i for i in range(len(segments)) if i in target_indices]
-            if target_indices is not None
-            else list(range(len(segments)))
-        )
+        ordered_targets = list(range(len(segments)))
         nllb_results = _translate_indices_nllb(
             segments=segments,
             target_indices=ordered_targets,
@@ -1026,6 +1022,27 @@ def translate_segments(
     return translated
 
 
+def _merge_retranslated_segments(
+    segments: list[dict[str, Any]],
+    km_by_index: dict[int, str],
+) -> list[dict[str, Any]]:
+    """Update Khmer text in place while keeping per-line settings (rate, pitch, etc.)."""
+    updated: list[dict[str, Any]] = []
+    for idx, seg in enumerate(segments):
+        merged = dict(seg)
+        merged["start"] = seg["start"]
+        merged["end"] = seg["end"]
+        merged["speaker"] = seg.get("speaker", "SPEAKER_00")
+        merged["source_text"] = str(
+            seg.get("source_text") or seg.get("text") or ""
+        ).strip()
+        merged["km_text"] = (
+            km_by_index[idx] if idx in km_by_index else str(seg.get("km_text") or "")
+        )
+        updated.append(merged)
+    return updated
+
+
 def retranslate_segments(
     segments: list[dict[str, Any]],
     source_lang: str = "en",
@@ -1038,12 +1055,13 @@ def retranslate_segments(
 ) -> list[dict[str, Any]]:
     """Re-translate existing segments (all or specific indices) without re-running ASR."""
     target_indices: set[int] | None = set(indices) if indices is not None else None
+    ordered_targets = (
+        [i for i in range(len(segments)) if i in target_indices]
+        if target_indices is not None
+        else list(range(len(segments)))
+    )
+
     if backend == "llm" and translator_fn is None:
-        ordered_targets = (
-            [i for i in range(len(segments)) if i in target_indices]
-            if target_indices is not None
-            else list(range(len(segments)))
-        )
         llm_results = _translate_indices_llm(
             segments=segments,
             target_indices=ordered_targets,
@@ -1052,23 +1070,9 @@ def retranslate_segments(
             glossary=glossary,
             llm_config=llm_config,
         )
-        return [
-            {
-                "start": seg["start"],
-                "end": seg["end"],
-                "speaker": seg.get("speaker", "SPEAKER_00"),
-                "source_text": str(seg.get("source_text") or seg.get("text") or "").strip(),
-                "km_text": llm_results[idx] if idx in llm_results else str(seg.get("km_text", "")),
-            }
-            for idx, seg in enumerate(segments)
-        ]
+        return _merge_retranslated_segments(segments, llm_results)
 
     if backend == "nllb" and translator_fn is None:
-        ordered_targets = (
-            [i for i in range(len(segments)) if i in target_indices]
-            if target_indices is not None
-            else list(range(len(segments)))
-        )
         nllb_results = _translate_indices_nllb(
             segments=segments,
             target_indices=ordered_targets,
@@ -1076,16 +1080,7 @@ def retranslate_segments(
             target_lang=target_lang,
             glossary=glossary,
         )
-        return [
-            {
-                "start": seg["start"],
-                "end": seg["end"],
-                "speaker": seg.get("speaker", "SPEAKER_00"),
-                "source_text": str(seg.get("source_text") or seg.get("text") or "").strip(),
-                "km_text": nllb_results[idx] if idx in nllb_results else str(seg.get("km_text", "")),
-            }
-            for idx, seg in enumerate(segments)
-        ]
+        return _merge_retranslated_segments(segments, nllb_results)
 
     translate = translator_fn or create_translator(
         backend=backend,
@@ -1093,22 +1088,49 @@ def retranslate_segments(
         target_lang=target_lang,
     )
 
-    updated: list[dict[str, Any]] = []
-    for idx, seg in enumerate(segments):
-        source_text = str(seg.get("source_text") or seg.get("text") or "").strip()
-        km_text = str(seg.get("km_text", ""))
-        if target_indices is None or idx in target_indices:
-            km_text = _translate_line(source_text, translate, glossary=glossary)
-        updated.append(
-            {
-                "start": seg["start"],
-                "end": seg["end"],
-                "speaker": seg.get("speaker", "SPEAKER_00"),
-                "source_text": source_text,
-                "km_text": km_text,
-            }
+    if ordered_targets:
+        print(
+            f"[translate] Re-translating {len(ordered_targets)} segment(s) via {backend} "
+            f"({source_lang} -> {target_lang})...",
+            file=sys.stderr,
+            flush=True,
         )
-    return updated
+
+    km_by_index: dict[int, str] = {}
+    failures: list[tuple[int, Exception]] = []
+    for done, idx in enumerate(ordered_targets, start=1):
+        seg = segments[idx]
+        source_text = str(seg.get("source_text") or seg.get("text") or "").strip()
+        try:
+            km_by_index[idx] = _translate_line(
+                source_text, translate, glossary=glossary
+            )
+        except Exception as exc:  # keep other lines moving on a transient failure
+            failures.append((idx, exc))
+        if len(ordered_targets) >= 5 and (
+            done % 5 == 0 or done == len(ordered_targets)
+        ):
+            print(
+                f"[translate] Re-translated {done}/{len(ordered_targets)} segment(s)...",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if failures and len(failures) == len(ordered_targets):
+        # Nothing succeeded: surface the first real error instead of a silent no-op.
+        raise failures[0][1]
+
+    if failures:
+        failed_lines = ", ".join(str(idx + 1) for idx, _ in failures[:5])
+        more = "" if len(failures) <= 5 else f" (+{len(failures) - 5} more)"
+        print(
+            f"[translate] Warning: kept existing Khmer text for {len(failures)} "
+            f"line(s) that failed: {failed_lines}{more}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    return _merge_retranslated_segments(segments, km_by_index)
 
 
 def translate_transcript_data(
@@ -1150,4 +1172,7 @@ def translate_transcript_data(
     speaker_genders = transcript_data.get("speaker_genders")
     if isinstance(speaker_genders, dict) and speaker_genders:
         payload["speaker_genders"] = speaker_genders
+    speaker_pitches = transcript_data.get("speaker_pitches")
+    if isinstance(speaker_pitches, dict) and speaker_pitches:
+        payload["speaker_pitches"] = speaker_pitches
     return payload

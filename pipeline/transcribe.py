@@ -1,18 +1,632 @@
-"""Speech-to-text transcription using faster-whisper."""
+"""Speech-to-text transcription using local faster-whisper or cloud ASR APIs."""
 
 from __future__ import annotations
 
+import base64
+from collections.abc import Callable
 from functools import lru_cache
 import inspect
+import json
 import os
 from pathlib import Path
+import re
 import sys
+import tempfile
+import time
 from typing import Any
 
 import numpy as np
 
-from pipeline.audio import load_pcm16_mono_wav
+from pipeline.audio import get_wav_duration, load_pcm16_mono_wav, run_ffmpeg
 from pipeline.device import resolve_ctranslate2_device
+
+ASR_BACKENDS: tuple[str, ...] = ("local", "groq", "openai", "gemini")
+
+ASR_BACKEND_DEFAULTS: dict[str, dict[str, str]] = {
+    "local": {"model": "base", "base_url": ""},
+    "groq": {
+        "model": "whisper-large-v3-turbo",
+        "base_url": "https://api.groq.com/openai/v1",
+    },
+    "openai": {
+        "model": "whisper-1",
+        "base_url": "https://api.openai.com/v1",
+    },
+    "gemini": {
+        "model": "gemini-2.5-flash",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+    },
+}
+
+MAX_CLOUD_UPLOAD_BYTES = 24 * 1024 * 1024
+MAX_GEMINI_INLINE_BYTES = 14 * 1024 * 1024
+DEFAULT_GEMINI_ASR_MODEL = "gemini-2.5-flash"
+_TRANSIENT_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
+
+_AUDIO_MIME_TYPES: dict[str, str] = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+}
+
+_LANGUAGE_NAME_TO_CODE: dict[str, str] = {
+    "english": "en",
+    "khmer": "km",
+    "central khmer": "km",
+    "chinese": "zh",
+    "mandarin": "zh",
+    "cantonese": "zh",
+    "japanese": "ja",
+    "korean": "ko",
+    "thai": "th",
+    "vietnamese": "vi",
+    "french": "fr",
+    "spanish": "es",
+    "german": "de",
+    "indonesian": "id",
+    "malay": "ms",
+    "lao": "lo",
+    "burmese": "my",
+    "russian": "ru",
+}
+
+
+def normalize_asr_backend(backend: str | None) -> str:
+    """Validate and normalize an ASR backend identifier."""
+    normalized = (backend or "local").strip().lower()
+    if normalized not in ASR_BACKENDS:
+        raise ValueError(
+            f"Unsupported ASR backend '{backend}'. "
+            f"Expected one of: {', '.join(ASR_BACKENDS)}."
+        )
+    return normalized
+
+
+def resolve_asr_model(backend: str | None, model_size: str | None = None) -> str:
+    """Resolve the effective model name for the selected ASR backend."""
+    resolved_backend = normalize_asr_backend(backend)
+    cleaned = (model_size or "").strip()
+    if cleaned:
+        return cleaned
+    return ASR_BACKEND_DEFAULTS[resolved_backend]["model"]
+
+
+def _normalize_detected_language(
+    raw_language: Any,
+    fallback: str | None = None,
+) -> str | None:
+    """Normalize verbose language names (e.g. 'english') to short ISO codes."""
+    cleaned = str(raw_language or "").strip()
+    if not cleaned:
+        return fallback
+    lowered = cleaned.lower()
+    if lowered in _LANGUAGE_NAME_TO_CODE:
+        return _LANGUAGE_NAME_TO_CODE[lowered]
+    if "-" in lowered and len(lowered.split("-", 1)[0]) in (2, 3):
+        return lowered.split("-", 1)[0]
+    return lowered
+
+
+def _parse_timestamp_seconds(value: Any) -> float:
+    """Parse numeric seconds or MM:SS / HH:MM:SS timestamp strings."""
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("Empty timestamp value.")
+    if ":" not in text:
+        return max(0.0, float(text))
+    parts = [float(p) for p in text.split(":")]
+    if len(parts) == 2:
+        return max(0.0, parts[0] * 60.0 + parts[1])
+    if len(parts) == 3:
+        return max(0.0, parts[0] * 3600.0 + parts[1] * 60.0 + parts[2])
+    raise ValueError(f"Unrecognized timestamp format: {value!r}")
+
+
+def _extract_gemini_key_from_llm_env() -> str:
+    """Reuse Gemini API key from KHMER_DUB_LLM_CONFIG when configured for Gemini."""
+    raw = os.environ.get("KHMER_DUB_LLM_CONFIG", "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    provider = str(parsed.get("provider") or "gemini").strip().lower()
+    if provider != "gemini":
+        return ""
+    return str(parsed.get("api_key") or "").strip()
+
+
+def _resolve_cloud_asr_config(
+    backend: str,
+    model: str | None = None,
+    base_url: str | None = None,
+    asr_config: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Resolve cloud ASR endpoint, model, and API key from args + environment."""
+    resolved_backend = normalize_asr_backend(backend)
+    if resolved_backend == "local":
+        raise ValueError("Cloud ASR config requested for local backend.")
+
+    merged: dict[str, Any] = {}
+    env_raw = os.environ.get("KHMER_DUB_ASR_CONFIG", "").strip()
+    if env_raw:
+        try:
+            parsed_env = json.loads(env_raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid KHMER_DUB_ASR_CONFIG JSON: {exc}") from exc
+        if isinstance(parsed_env, dict):
+            env_backend = str(parsed_env.get("backend") or "").strip().lower()
+            if not env_backend or env_backend == resolved_backend:
+                merged.update(parsed_env)
+
+    if asr_config:
+        cfg_backend = str(asr_config.get("backend") or "").strip().lower()
+        if not cfg_backend or cfg_backend == resolved_backend:
+            merged.update({k: v for k, v in asr_config.items() if v is not None})
+
+    defaults = ASR_BACKEND_DEFAULTS[resolved_backend]
+    resolved_model = (
+        (model or "").strip()
+        or str(merged.get("model") or "").strip()
+        or defaults["model"]
+    )
+    resolved_base_url = (
+        (base_url or "").strip()
+        or str(merged.get("base_url") or "").strip()
+        or defaults["base_url"]
+    ).rstrip("/")
+
+    api_key = str(
+        merged.get("api_key") or os.environ.get("KHMER_DUB_ASR_API_KEY") or ""
+    ).strip()
+    if not api_key:
+        if resolved_backend == "groq":
+            api_key = os.environ.get("GROQ_API_KEY", "").strip()
+        elif resolved_backend == "openai":
+            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        elif resolved_backend == "gemini":
+            api_key = (
+                os.environ.get("GEMINI_API_KEY", "").strip()
+                or _extract_gemini_key_from_llm_env()
+            )
+
+    if resolved_backend == "groq" and not api_key and resolved_base_url.startswith(
+        "https://api.groq.com"
+    ):
+        raise ValueError(
+            "Groq ASR requires an API key (set GROQ_API_KEY or configure Cloud ASR in Settings)."
+        )
+    if resolved_backend == "openai" and not api_key and resolved_base_url.startswith(
+        "https://api.openai.com"
+    ):
+        raise ValueError(
+            "OpenAI ASR requires an API key (set OPENAI_API_KEY or configure Cloud ASR in Settings)."
+        )
+    if resolved_backend == "gemini" and not api_key:
+        raise ValueError(
+            "Gemini ASR requires an API key (set GEMINI_API_KEY or configure Gemini in Settings)."
+        )
+
+    return {
+        "backend": resolved_backend,
+        "model": resolved_model,
+        "base_url": resolved_base_url,
+        "api_key": api_key,
+    }
+
+
+def _prepare_upload_audio(
+    audio_path: Path,
+    max_bytes: int,
+    tmp_dir: Path,
+) -> tuple[Path, str]:
+    """Return an audio file under max_bytes, compressing to mono MP3 via FFmpeg if needed."""
+    suffix = audio_path.suffix.lower()
+    file_size = audio_path.stat().st_size
+    if suffix in _AUDIO_MIME_TYPES and file_size <= max_bytes:
+        return audio_path, _AUDIO_MIME_TYPES[suffix]
+
+    print(
+        f"[asr] Audio size ({file_size / (1024 * 1024):.1f} MB) exceeds "
+        f"{max_bytes / (1024 * 1024):.1f} MB limit; compressing to MP3 via FFmpeg...",
+        file=sys.stderr,
+        flush=True,
+    )
+    for bitrate in ("64k", "32k", "24k"):
+        mp3_path = tmp_dir / f"upload_{bitrate}.mp3"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(audio_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            bitrate,
+            str(mp3_path),
+        ]
+        run_ffmpeg(cmd, f"compressing '{audio_path.name}' to {bitrate} MP3 for cloud ASR")
+        if mp3_path.is_file() and mp3_path.stat().st_size <= max_bytes:
+            return mp3_path, "audio/mpeg"
+
+    raise RuntimeError(
+        f"Audio file '{audio_path.name}' still exceeds the "
+        f"{max_bytes / (1024 * 1024):.1f} MB upload limit after MP3 compression."
+    )
+
+
+def _probe_audio_duration(audio_path: Path) -> float:
+    """Return WAV duration in seconds when available, else 0.0."""
+    if audio_path.suffix.lower() == ".wav":
+        try:
+            return get_wav_duration(audio_path)
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def _retry_delay_seconds(attempt: int, resp: Any | None = None) -> float:
+    """Compute bounded exponential backoff, honoring numeric Retry-After."""
+    if resp is not None:
+        headers = getattr(resp, "headers", None)
+        if headers:
+            raw_after = headers.get("retry-after") or headers.get("Retry-After")
+            if raw_after is not None:
+                try:
+                    return max(0.5, min(15.0, float(str(raw_after).strip())))
+                except ValueError:
+                    pass
+    return min(12.0, 2.0 * (2**attempt))
+
+
+def _extract_http_error(resp: Any) -> str:
+    """Extract a concise error message from a failed HTTP response."""
+    try:
+        data = resp.json()
+        err = data.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if err:
+            return str(err)
+        if data.get("message"):
+            return str(data["message"])
+    except Exception:
+        pass
+    return (getattr(resp, "text", "") or f"HTTP {resp.status_code}").strip()[:300]
+
+
+def _request_with_retries(
+    send_fn: Callable[[], Any],
+    label: str,
+    retries: int = 3,
+) -> Any:
+    """Execute an httpx request with retries on timeouts and transient HTTP errors."""
+    import httpx
+
+    for attempt in range(retries + 1):
+        try:
+            resp = send_fn()
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            if attempt < retries:
+                print(
+                    f"[asr] {label} request retry {attempt + 1}/{retries} ({exc})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(_retry_delay_seconds(attempt))
+                continue
+            raise RuntimeError(f"{label} request failed after retries: {exc}") from exc
+
+        if resp.status_code in _TRANSIENT_HTTP_STATUS_CODES and attempt < retries:
+            print(
+                f"[asr] {label} HTTP {resp.status_code}; retry {attempt + 1}/{retries}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(_retry_delay_seconds(attempt, resp=resp))
+            continue
+        return resp
+
+    raise RuntimeError(f"{label} request failed without a response.")  # pragma: no cover
+
+
+def _normalize_segments(
+    raw_segments: list[dict[str, Any]],
+    duration: float,
+    speaker_label: str,
+) -> list[dict[str, Any]]:
+    """Normalize raw timestamped segments into the M1 transcript schema."""
+    segments: list[dict[str, Any]] = []
+    for seg in raw_segments:
+        if not isinstance(seg, dict):
+            continue
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        start = _parse_timestamp_seconds(seg.get("start", 0.0))
+        end = _parse_timestamp_seconds(seg.get("end", start))
+        if duration > 0:
+            end = min(end, duration)
+        segments.append(
+            {
+                "start": round(start, 3),
+                "end": round(max(start, end), 3),
+                "speaker": speaker_label,
+                "text": text,
+            }
+        )
+    return segments
+
+
+def _transcribe_openai_compatible(
+    audio_path: Path,
+    cfg: dict[str, str],
+    language: str | None,
+    speaker_label: str,
+) -> dict[str, Any]:
+    """Transcribe audio via an OpenAI-compatible /audio/transcriptions endpoint."""
+    import httpx
+
+    url = f"{cfg['base_url']}/audio/transcriptions"
+    headers: dict[str, str] = {}
+    if cfg["api_key"]:
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+
+    form_data: dict[str, str] = {
+        "model": cfg["model"],
+        "response_format": "verbose_json",
+        "timestamp_granularities[]": "segment",
+    }
+    if language:
+        form_data["language"] = language
+
+    fallback_duration = _probe_audio_duration(audio_path)
+    label = f"{cfg['backend'].upper()} ASR"
+
+    with tempfile.TemporaryDirectory(prefix="khmer_dub_asr_") as tmp_dir:
+        upload_path, mime_type = _prepare_upload_audio(
+            audio_path, MAX_CLOUD_UPLOAD_BYTES, Path(tmp_dir)
+        )
+        print(
+            f"[asr] Uploading {upload_path.name} "
+            f"({upload_path.stat().st_size / 1024:.0f} KB) to {cfg['backend']} "
+            f"({cfg['model']})...",
+            file=sys.stderr,
+            flush=True,
+        )
+        timeout = httpx.Timeout(300.0, connect=20.0)
+
+        def _send() -> Any:
+            with upload_path.open("rb") as fh:
+                return httpx.post(
+                    url,
+                    headers=headers,
+                    data=form_data,
+                    files={"file": (upload_path.name, fh, mime_type)},
+                    timeout=timeout,
+                )
+
+        resp = _request_with_retries(_send, label=label)
+
+    if resp.status_code >= 400:
+        raise RuntimeError(
+            f"{label} error ({resp.status_code}): {_extract_http_error(resp)}"
+        )
+
+    data = resp.json()
+    duration = float(data.get("duration") or fallback_duration or 0.0)
+    raw_segments = data.get("segments")
+    segments: list[dict[str, Any]] = []
+    if isinstance(raw_segments, list) and raw_segments:
+        segments = _normalize_segments(raw_segments, duration, speaker_label)
+    else:
+        full_text = str(data.get("text") or "").strip()
+        if full_text:
+            seg_end = round(max(duration, 0.1), 3)
+            segments = [
+                {
+                    "start": 0.0,
+                    "end": seg_end,
+                    "speaker": speaker_label,
+                    "text": full_text,
+                }
+            ]
+
+    if duration <= 0.0 and segments:
+        duration = segments[-1]["end"]
+
+    detected_language = _normalize_detected_language(
+        data.get("language"), fallback=language
+    )
+    print(
+        f"[asr] {label} finished: {len(segments)} segment(s) "
+        f"(language={detected_language}, duration={duration:.1f}s).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return {
+        "language": detected_language,
+        "language_probability": 1.0 if detected_language else 0.0,
+        "duration": round(duration, 3),
+        "model": cfg["model"],
+        "backend": cfg["backend"],
+        "segments": segments,
+    }
+
+
+def _parse_gemini_asr_json(raw_text: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """Parse structured JSON segments returned by Gemini ASR."""
+    cleaned = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    parsed = json.loads(cleaned)
+    detected_language: str | None = None
+    if isinstance(parsed, dict):
+        raw_lang = parsed.get("language")
+        if raw_lang:
+            detected_language = _normalize_detected_language(raw_lang)
+        items = parsed.get("segments")
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        raise ValueError("Gemini ASR response JSON must be an object or array.")
+
+    if not isinstance(items, list):
+        raise ValueError("Gemini ASR response missing 'segments' array.")
+    return detected_language, items
+
+
+def _transcribe_gemini(
+    audio_path: Path,
+    cfg: dict[str, str],
+    language: str | None,
+    speaker_label: str,
+) -> dict[str, Any]:
+    """Transcribe audio into timestamped JSON segments via the Gemini REST API."""
+    import httpx
+
+    fallback_duration = _probe_audio_duration(audio_path)
+    headers = {
+        "x-goog-api-key": cfg["api_key"],
+        "Content-Type": "application/json",
+    }
+
+    lang_hint = (
+        f"The spoken language is '{language}'. "
+        if language
+        else "Detect the spoken language automatically. "
+    )
+    prompt = (
+        "Transcribe all spoken dialogue in this audio verbatim in its original language "
+        "(do not translate). "
+        f"{lang_hint}"
+        "Split the transcription into natural sentence/phrase segments with accurate "
+        "`start` and `end` timestamps in seconds (numbers). "
+        'Return JSON only matching {"language": "<iso-code>", '
+        '"segments": [{"start": 0.0, "end": 2.5, "text": "..."}]}. '
+        "If there is no speech, return an empty segments array."
+    )
+
+    with tempfile.TemporaryDirectory(prefix="khmer_dub_asr_gemini_") as tmp_dir:
+        upload_path, mime_type = _prepare_upload_audio(
+            audio_path, MAX_GEMINI_INLINE_BYTES, Path(tmp_dir)
+        )
+        print(
+            f"[asr] Uploading {upload_path.name} "
+            f"({upload_path.stat().st_size / 1024:.0f} KB) to Gemini "
+            f"({cfg['model']})...",
+            file=sys.stderr,
+            flush=True,
+        )
+        audio_b64 = base64.b64encode(upload_path.read_bytes()).decode("ascii")
+
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": mime_type, "data": audio_b64}},
+                ],
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "language": {"type": "STRING"},
+                    "segments": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "start": {"type": "NUMBER"},
+                                "end": {"type": "NUMBER"},
+                                "text": {"type": "STRING"},
+                            },
+                            "required": ["start", "end", "text"],
+                        },
+                    },
+                },
+                "required": ["segments"],
+            },
+            "temperature": 0.1,
+        },
+    }
+
+    timeout = httpx.Timeout(300.0, connect=20.0)
+    used_model = cfg["model"]
+    url = f"{cfg['base_url']}/models/{used_model}:generateContent"
+    resp = _request_with_retries(
+        lambda: httpx.post(url, headers=headers, json=payload, timeout=timeout),
+        label="Gemini ASR",
+    )
+    if resp.status_code in {429, 503} and used_model != DEFAULT_GEMINI_ASR_MODEL:
+        print(
+            f"[asr] Gemini model '{used_model}' overloaded (HTTP {resp.status_code}); "
+            f"falling back to '{DEFAULT_GEMINI_ASR_MODEL}'...",
+            file=sys.stderr,
+            flush=True,
+        )
+        used_model = DEFAULT_GEMINI_ASR_MODEL
+        fallback_url = f"{cfg['base_url']}/models/{used_model}:generateContent"
+        resp = _request_with_retries(
+            lambda: httpx.post(
+                fallback_url, headers=headers, json=payload, timeout=timeout
+            ),
+            label="Gemini ASR",
+            retries=1,
+        )
+
+    if resp.status_code >= 400:
+        raise RuntimeError(
+            f"Gemini ASR error ({resp.status_code}): {_extract_http_error(resp)}"
+        )
+
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    raw_text = "".join(str(p.get("text") or "") for p in parts).strip()
+    if not raw_text:
+        raise RuntimeError("Gemini ASR returned an empty response.")
+
+    parsed_lang, raw_segments = _parse_gemini_asr_json(raw_text)
+    duration = fallback_duration
+    segments = _normalize_segments(raw_segments, duration, speaker_label)
+    if duration <= 0.0 and segments:
+        duration = segments[-1]["end"]
+
+    detected_language = parsed_lang or language
+    print(
+        f"[asr] Gemini ASR finished: {len(segments)} segment(s) "
+        f"(language={detected_language}, duration={duration:.1f}s).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return {
+        "language": detected_language,
+        "language_probability": 1.0 if detected_language else 0.0,
+        "duration": round(duration, 3),
+        "model": used_model,
+        "backend": "gemini",
+        "segments": segments,
+    }
 
 
 @lru_cache(maxsize=2)
@@ -102,16 +716,48 @@ def _run_whisper_transcribe(
 
 def transcribe_audio(
     audio_path: Path,
-    model_size: str = "base",
+    model_size: str | None = None,
     language: str | None = None,
     device: str = "auto",
     compute_type: str = "auto",
     speaker_label: str = "SPEAKER_00",
+    backend: str = "local",
+    base_url: str | None = None,
+    asr_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Transcribe an audio file into timestamped segments with speaker placeholders."""
     if not audio_path.is_file():
         raise FileNotFoundError(f"Input audio file not found: {audio_path}")
 
+    resolved_backend = normalize_asr_backend(backend)
+    if resolved_backend in {"groq", "openai"}:
+        cfg = _resolve_cloud_asr_config(
+            resolved_backend,
+            model=model_size,
+            base_url=base_url,
+            asr_config=asr_config,
+        )
+        return _transcribe_openai_compatible(
+            audio_path=audio_path,
+            cfg=cfg,
+            language=language,
+            speaker_label=speaker_label,
+        )
+    if resolved_backend == "gemini":
+        cfg = _resolve_cloud_asr_config(
+            resolved_backend,
+            model=model_size,
+            base_url=base_url,
+            asr_config=asr_config,
+        )
+        return _transcribe_gemini(
+            audio_path=audio_path,
+            cfg=cfg,
+            language=language,
+            speaker_label=speaker_label,
+        )
+
+    resolved_model = resolve_asr_model("local", model_size)
     audio_input: np.ndarray | str
     if audio_path.suffix.lower() == ".wav":
         audio_input = load_pcm16_mono_wav(audio_path)
@@ -123,7 +769,7 @@ def transcribe_audio(
     )
     try:
         raw_segment_list, info = _run_whisper_transcribe(
-            model_size=model_size,
+            model_size=resolved_model,
             audio_input=audio_input,
             language=language,
             device=resolved_device,
@@ -137,7 +783,7 @@ def transcribe_audio(
                 flush=True,
             )
             raw_segment_list, info = _run_whisper_transcribe(
-                model_size=model_size,
+                model_size=resolved_model,
                 audio_input=audio_input,
                 language=language,
                 device="cpu",
@@ -185,6 +831,7 @@ def transcribe_audio(
             float(getattr(info, "language_probability", 0.0)), 4
         ),
         "duration": round(duration, 3),
-        "model": model_size,
+        "model": resolved_model,
+        "backend": "local",
         "segments": segments,
     }

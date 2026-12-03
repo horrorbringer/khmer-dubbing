@@ -61,6 +61,8 @@ interface VirtualizedScriptListProps {
   onSpeakerVoiceChange: (speaker: string, voice: string) => void;
   onPreviewSegment: (idx: number) => void;
   onRetranslateSegment: (idx: number) => void;
+  onSplitSegment?: (idx: number) => void;
+  onMergeWithNext?: (idx: number) => void;
   onAddAfter: (idx: number) => void;
   onRemoveSegment: (idx: number) => void;
 }
@@ -119,6 +121,8 @@ export const VirtualizedScriptList = forwardRef<
     onSpeakerVoiceChange,
     onPreviewSegment,
     onRetranslateSegment,
+    onSplitSegment,
+    onMergeWithNext,
     onAddAfter,
     onRemoveSegment,
   },
@@ -302,6 +306,7 @@ export const VirtualizedScriptList = forwardRef<
               translateBackend={translateBackend}
               canRetranslate={canRetranslate}
               canDelete={canDelete}
+              canMergeNext={idx < segments.length - 1}
               registerRowRef={registerRowRef}
               onSelect={onSelect}
               onUpdateSegment={onUpdateSegment}
@@ -309,6 +314,8 @@ export const VirtualizedScriptList = forwardRef<
               onSpeakerVoiceChange={onSpeakerVoiceChange}
               onPreviewSegment={onPreviewSegment}
               onRetranslateSegment={onRetranslateSegment}
+              onSplitSegment={onSplitSegment}
+              onMergeWithNext={onMergeWithNext}
               onAddAfter={onAddAfter}
               onRemoveSegment={onRemoveSegment}
             />
