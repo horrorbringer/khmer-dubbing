@@ -2935,17 +2935,37 @@ export default function App() {
                   <main className="script-pane">
             {/* ENGINE BAR */}
             <div className="engine-bar">
-              <Space wrap size={8}>
+              <Space wrap size={10}>
                 <Space size={4}>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    Speech
+                    1. Source
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    value={sourceLang}
+                    onChange={setSourceLang}
+                    disabled={running}
+                    style={{ width: 132 }}
+                    options={SOURCE_LANGUAGES.map((l) => ({
+                      value: l.id,
+                      label: l.label,
+                    }))}
+                  />
+                  <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                    → Khmer
+                  </Tag>
+                </Space>
+
+                <Space size={4}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    2. Speech
                   </Typography.Text>
                   <Select
                     size="small"
                     value={asrBackend}
                     onChange={(val) => setAsrBackend(val as AsrBackend)}
                     disabled={running}
-                    style={{ width: 176 }}
+                    style={{ width: 170 }}
                     options={ASR_BACKEND_OPTIONS.map((opt) => ({
                       value: opt.value,
                       label: opt.label,
@@ -2957,7 +2977,7 @@ export default function App() {
                       value={asrModel}
                       onChange={setAsrModel}
                       disabled={running}
-                      style={{ width: 198 }}
+                      style={{ width: 192 }}
                       options={ASR_LOCAL_MODEL_OPTIONS}
                     />
                   ) : (
@@ -2979,19 +2999,19 @@ export default function App() {
 
                 <Space size={4}>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    Translate
+                    3. Translate
                   </Typography.Text>
                   <Select
                     size="small"
                     value={translateBackend}
                     onChange={setTranslateBackend}
                     disabled={running}
-                    style={{ width: 188 }}
+                    style={{ width: 184 }}
                     options={[
+                      { value: "nllb", label: "NLLB-200 (Offline)" },
                       { value: "google", label: "Google Translate (Online)" },
                       { value: "llm", label: "LLM Context (AI)" },
                       { value: "mymemory", label: "MyMemory (Online)" },
-                      { value: "nllb", label: "NLLB-200 (Offline)" },
                     ]}
                   />
                   {translateBackend === "llm" && (
@@ -3018,27 +3038,6 @@ export default function App() {
                     </Tooltip>
                   )}
                 </Space>
-
-                <Space size={4}>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    Source
-                  </Typography.Text>
-                  <Select
-                    size="small"
-                    value={sourceLang}
-                    onChange={setSourceLang}
-                    disabled={running}
-                    style={{ width: 132 }}
-                    options={SOURCE_LANGUAGES.map((l) => ({
-                      value: l.id,
-                      label: l.label,
-                    }))}
-                  />
-                </Space>
-
-                <Tag color="green" style={{ marginInlineEnd: 0 }}>
-                  Output: Khmer
-                </Tag>
               </Space>
 
               <Space size={6}>
