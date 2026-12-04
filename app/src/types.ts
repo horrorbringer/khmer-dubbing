@@ -658,6 +658,169 @@ export function autoFixTimingOverlaps(
   return { segments: fixedCount > 0 ? next : [...segments], fixedCount };
 }
 
+/**
+ * Count occurrences of `findText` across Khmer segment text (optionally scoped
+ * to a single speaker).
+ */
+export function countKhmerMatches(
+  segments: readonly Segment[],
+  findText: string,
+  speakerFilter?: string | null,
+): { lines: number; occurrences: number } {
+  if (!findText) return { lines: 0, occurrences: 0 };
+  let lines = 0;
+  let occurrences = 0;
+  for (const seg of segments) {
+    if (!matchesSpeakerFilter(seg, speakerFilter)) continue;
+    const text = seg.km_text || "";
+    if (!text.includes(findText)) continue;
+    lines += 1;
+    let pos = 0;
+    while (true) {
+      const idx = text.indexOf(findText, pos);
+      if (idx === -1) break;
+      occurrences += 1;
+      pos = idx + findText.length;
+    }
+  }
+  return { lines, occurrences };
+}
+
+/**
+ * Replace all occurrences of `findText` with `replaceText` in `km_text` across
+ * matching segments without mutating the input array.
+ */
+export function findAndReplaceKhmerText(
+  segments: readonly Segment[],
+  findText: string,
+  replaceText: string,
+  speakerFilter?: string | null,
+): { segments: Segment[]; replacedLines: number; replacedCount: number } {
+  if (!findText || findText === replaceText) {
+    return { segments: [...segments], replacedLines: 0, replacedCount: 0 };
+  }
+  let replacedLines = 0;
+  let replacedCount = 0;
+  const next = segments.map((seg) => {
+    if (!matchesSpeakerFilter(seg, speakerFilter)) return seg;
+    const text = seg.km_text || "";
+    if (!text.includes(findText)) return seg;
+    const parts = text.split(findText);
+    const hits = parts.length - 1;
+    replacedLines += 1;
+    replacedCount += hits;
+    return { ...seg, km_text: parts.join(replaceText) };
+  });
+  return {
+    segments: replacedCount > 0 ? next : [...segments],
+    replacedLines,
+    replacedCount,
+  };
+}
+
+export interface KhmerDubProjectFile {
+  format: "khmer-dubbing-project";
+  version: 1;
+  exportedAt: string;
+  videoName: string;
+  videoPath?: string;
+  segments: Segment[];
+  speakerVoices: Record<string, string>;
+  ttsBackend?: string;
+  ttsVoice?: string;
+  bgVolume?: number;
+  dubVolume?: number;
+  duck?: boolean;
+  removeVocals?: boolean;
+  normalizeDub?: boolean;
+  burnSubtitles?: boolean;
+  dualSubtitles?: boolean;
+  subtitleFontSize?: number;
+  subtitleMarginV?: number;
+  subtitleBox?: boolean;
+  subtitlePosition?: "bottom" | "top";
+  diarize?: boolean;
+  numSpeakers?: string;
+}
+
+export function buildProjectFilePayload(
+  data: Omit<KhmerDubProjectFile, "format" | "version" | "exportedAt">,
+): KhmerDubProjectFile {
+  return {
+    format: "khmer-dubbing-project",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    ...data,
+  };
+}
+
+export function parseProjectFilePayload(raw: unknown): KhmerDubProjectFile {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Project file must be a JSON object.");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.segments)) {
+    throw new Error("Project file is missing a valid segments array.");
+  }
+  const segments: Segment[] = obj.segments.map((item, idx) => {
+    const row = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+    const start = Number(row.start);
+    const end = Number(row.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      throw new Error(`Segment #${idx + 1} has invalid start/end timestamps.`);
+    }
+    return {
+      start,
+      end,
+      speaker: String(row.speaker || "SPEAKER_00"),
+      source_text: String(row.source_text ?? row.text ?? ""),
+      km_text: String(row.km_text ?? ""),
+      ...(typeof row.rate === "number" ? { rate: row.rate } : {}),
+      ...(typeof row.pitch === "number" ? { pitch: row.pitch } : {}),
+    };
+  });
+  const speakerVoices: Record<string, string> = {};
+  if (obj.speakerVoices && typeof obj.speakerVoices === "object") {
+    for (const [k, v] of Object.entries(obj.speakerVoices as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) {
+        speakerVoices[k] = v.trim();
+      }
+    }
+  }
+  return {
+    format: "khmer-dubbing-project",
+    version: 1,
+    exportedAt: typeof obj.exportedAt === "string" ? obj.exportedAt : new Date().toISOString(),
+    videoName: typeof obj.videoName === "string" ? obj.videoName : "",
+    ...(typeof obj.videoPath === "string" ? { videoPath: obj.videoPath } : {}),
+    segments,
+    speakerVoices,
+    ...(obj.ttsBackend === "edge" || obj.ttsBackend === "gtts" || obj.ttsBackend === "mms"
+      ? { ttsBackend: obj.ttsBackend }
+      : {}),
+    ...(typeof obj.ttsVoice === "string" ? { ttsVoice: obj.ttsVoice } : {}),
+    ...(typeof obj.bgVolume === "number" ? { bgVolume: obj.bgVolume } : {}),
+    ...(typeof obj.dubVolume === "number" ? { dubVolume: obj.dubVolume } : {}),
+    ...(typeof obj.duck === "boolean" ? { duck: obj.duck } : {}),
+    ...(typeof obj.removeVocals === "boolean" ? { removeVocals: obj.removeVocals } : {}),
+    ...(typeof obj.normalizeDub === "boolean" ? { normalizeDub: obj.normalizeDub } : {}),
+    ...(typeof obj.burnSubtitles === "boolean" ? { burnSubtitles: obj.burnSubtitles } : {}),
+    ...(typeof obj.dualSubtitles === "boolean" ? { dualSubtitles: obj.dualSubtitles } : {}),
+    ...(typeof obj.subtitleFontSize === "number" ? { subtitleFontSize: obj.subtitleFontSize } : {}),
+    ...(typeof obj.subtitleMarginV === "number" ? { subtitleMarginV: obj.subtitleMarginV } : {}),
+    ...(typeof obj.subtitleBox === "boolean" ? { subtitleBox: obj.subtitleBox } : {}),
+    ...(obj.subtitlePosition === "top" || obj.subtitlePosition === "bottom"
+      ? { subtitlePosition: obj.subtitlePosition }
+      : {}),
+    ...(typeof obj.diarize === "boolean" ? { diarize: obj.diarize } : {}),
+    ...(typeof obj.numSpeakers === "string"
+      ? { numSpeakers: obj.numSpeakers }
+      : typeof obj.numSpeakers === "number"
+        ? { numSpeakers: String(obj.numSpeakers) }
+        : {}),
+  };
+}
+
 export const SOURCE_LANGUAGES = [
   { id: "auto", label: "Auto-detect" },
   { id: "en", label: "English (en)" },
@@ -757,6 +920,38 @@ export function getSegmentWarning(
     return "Text may run fast";
   }
   return null;
+}
+
+/**
+ * Return 0-based indices of lines whose Khmer text is too long / fast for its
+ * time slot (flagged "Fast TTS" or "Text may run fast").
+ */
+export function getFastLineIndices(
+  segments: readonly Segment[],
+  previewMeta: Record<number, PreviewMeta> = {},
+): number[] {
+  const indices: number[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg.km_text.trim()) continue;
+    const preview = previewMeta[i];
+    const slot = Math.max(seg.end - seg.start, 0.5);
+    const charsPerSec = seg.km_text.trim().length / slot;
+    if ((preview && preview.tempo > 1.25) || charsPerSec > 26) {
+      indices.push(i);
+    }
+  }
+  return indices;
+}
+
+/**
+ * Format an elapsed duration in seconds as `M:SS` (e.g. `0:07`, `2:15`).
+ */
+export function formatElapsedSec(seconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
 export interface FolderVideoItem {

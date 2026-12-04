@@ -10,13 +10,19 @@ import {
   SOURCE_LANGUAGES,
   STUDIO_DEFAULTS_STORAGE_KEY,
   autoFixTimingOverlaps,
+  buildProjectFilePayload,
+  countKhmerMatches,
   countTimingIssues,
   createDefaultAsrCloudConfigs,
+  findAndReplaceKhmerText,
+  formatElapsedSec,
+  getFastLineIndices,
   getSpeakerPreviewSampleText,
   loadAsrCloudConfigs,
   loadStudioToolDefaults,
   matchesSpeakerFilter,
   mergeSpeakerInSegments,
+  parseProjectFilePayload,
   renameSpeakerInSegments,
   saveStudioToolDefaults,
 } from "../types";
@@ -773,6 +779,69 @@ describe("SettingsModal & StudioLogo", () => {
     expect(fixed[1].end).toBeLessThan(fixed[2].start);
     // Input array is not mutated.
     expect(messy[0].end).toBe(2.5);
+  });
+
+  it("finds and replaces Khmer text across all lines or a single speaker", () => {
+    const segs: Segment[] = [
+      { start: 0, end: 2, speaker: "Hero", source_text: "You", km_text: "អ្នកទៅណា? អ្នក!" },
+      { start: 2, end: 4, speaker: "Mom", source_text: "You", km_text: "អ្នកញ៉ាំបាយនៅ?" },
+    ];
+    expect(countKhmerMatches(segs, "អ្នក")).toEqual({ lines: 2, occurrences: 3 });
+    expect(countKhmerMatches(segs, "អ្នក", "Hero")).toEqual({ lines: 1, occurrences: 2 });
+
+    const scoped = findAndReplaceKhmerText(segs, "អ្នក", "បង", "Hero");
+    expect(scoped.replacedLines).toBe(1);
+    expect(scoped.replacedCount).toBe(2);
+    expect(scoped.segments[0].km_text).toBe("បងទៅណា? បង!");
+    expect(scoped.segments[1].km_text).toBe("អ្នកញ៉ាំបាយនៅ?");
+    // Original array is not mutated.
+    expect(segs[0].km_text).toBe("អ្នកទៅណា? អ្នក!");
+  });
+
+  it("serializes and parses portable .kdub.json project files cleanly", () => {
+    const payload = buildProjectFilePayload({
+      videoName: "EP04.mp4",
+      segments: [
+        { start: 0, end: 2.5, speaker: "Hero", source_text: "Hello", km_text: "សួស្តី" },
+      ],
+      speakerVoices: { Hero: "km-KH-PisethNeural:narrator" },
+      ttsBackend: "edge",
+      ttsVoice: "km-KH-SreymomNeural",
+      burnSubtitles: true,
+      subtitleBox: true,
+      subtitlePosition: "top",
+    });
+    const parsed = parseProjectFilePayload(JSON.parse(JSON.stringify(payload)));
+    expect(parsed.format).toBe("khmer-dubbing-project");
+    expect(parsed.videoName).toBe("EP04.mp4");
+    expect(parsed.segments[0].speaker).toBe("Hero");
+    expect(parsed.speakerVoices.Hero).toBe("km-KH-PisethNeural:narrator");
+    expect(parsed.subtitlePosition).toBe("top");
+
+    expect(() => parseProjectFilePayload({ notSegments: true })).toThrow(
+      /segments/i,
+    );
+  });
+
+  it("identifies fast / overlong Khmer lines for concise shortening", () => {
+    const segs: Segment[] = [
+      { start: 0, end: 3.0, speaker: "SPEAKER_00", source_text: "Hi", km_text: "សួស្តី" },
+      {
+        start: 3.0,
+        end: 4.0,
+        speaker: "SPEAKER_00",
+        source_text: "Very long line",
+        km_text: "នេះជាប្រយោគខ្មែរវែងខ្លាំងណាស់ដែលត្រូវអានលឿនពេក",
+      },
+      { start: 4.0, end: 6.0, speaker: "SPEAKER_01", source_text: "Fast tempo", km_text: "បាទ" },
+    ];
+    expect(getFastLineIndices(segs, { 2: { duration: 3.0, tempo: 1.4 } })).toEqual([
+      1,
+      2,
+    ]);
+    expect(formatElapsedSec(0)).toBe("0:00");
+    expect(formatElapsedSec(65)).toBe("1:05");
+    expect(formatElapsedSec(-3)).toBe("0:00");
   });
 
   it("offers Khmer as a source language and a speed/size guide for local Whisper", () => {

@@ -1240,6 +1240,56 @@ fn load_translated_json(path: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+fn save_project_json(path: String, payload: serde_json::Value) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize project JSON: {e}"))?;
+    std::fs::write(&path, format!("{serialized}\n"))
+        .map_err(|e| format!("Failed to write '{path}': {e}"))
+}
+
+#[tauri::command]
+async fn export_audio_track(
+    app: AppHandle,
+    source_media_path: String,
+    output_path: String,
+    format: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+        let fmt = format.trim().to_lowercase();
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.env("PATH", &augmented_path)
+            .arg("-y")
+            .arg("-i")
+            .arg(&source_media_path)
+            .arg("-vn");
+        if fmt == "wav" {
+            cmd.args(["-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
+        } else {
+            cmd.args(["-acodec", "libmp3lame", "-q:a", "2"]);
+        }
+        cmd.arg(&output_path);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to run FFmpeg for audio export: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            return Err(format!("FFmpeg audio export failed:\n{tail}"));
+        }
+        Ok(output_path)
+    })
+    .await
+    .map_err(|e| format!("Audio export task panicked: {e}"))?
+}
+
+#[tauri::command]
 fn export_subtitles_file(
     app: AppHandle,
     translated_json_path: String,
@@ -2348,6 +2398,8 @@ pub fn run() {
             run_dubbing_pipeline,
             save_translated_segments,
             load_translated_json,
+            save_project_json,
+            export_audio_track,
             export_subtitles_file,
             preview_segment_tts,
             preview_segments_batch,

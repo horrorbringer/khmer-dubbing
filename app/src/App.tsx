@@ -31,6 +31,7 @@ import {
   SlidersOutlined,
   SoundOutlined,
   SunOutlined,
+  SwapOutlined,
   SyncOutlined,
   TeamOutlined,
   ThunderboltOutlined,
@@ -114,10 +115,15 @@ import {
   STAGES,
   autoFixTimingOverlaps,
   buildDubOutputPath,
+  buildProjectFilePayload,
   compareEpisodeNames,
+  countKhmerMatches,
   countTimingIssues,
+  findAndReplaceKhmerText,
+  formatElapsedSec,
   formatTimecode,
   getBaseName,
+  getFastLineIndices,
   getSegmentWarning,
   getSpeakerPalette,
   getSpeakerPreviewSampleText,
@@ -126,6 +132,7 @@ import {
   loadVoiceProfiles,
   matchesSpeakerFilter,
   mergeSpeakerInSegments,
+  parseProjectFilePayload,
   renameSpeakerInSegments,
   resolveSpeakerVoicesFromGenders,
   saveVoiceProfiles,
@@ -206,6 +213,7 @@ export default function App() {
   const lastTimeUpdateRef = useRef(0);
   const [currentStep, setCurrentStep] = useState(0);
   const [statusLabel, setStatusLabel] = useState("Ready");
+  const [runElapsedSec, setRunElapsedSec] = useState(0);
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState("");
   const [finishedVideo, setFinishedVideo] = useState("");
@@ -244,6 +252,9 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [warningsOnly, setWarningsOnly] = useState(false);
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
+  const [showReplaceBar, setShowReplaceBar] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [replaceText, setReplaceText] = useState("");
   const [showLogsDrawer, setShowLogsDrawer] = useState(false);
   const [showBatchDrawer, setShowBatchDrawer] = useState(false);
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
@@ -370,6 +381,11 @@ export default function App() {
     [segments],
   );
 
+  const fastLineIndices = useMemo(
+    () => getFastLineIndices(segments, previewMeta),
+    [segments, previewMeta],
+  );
+
   function handleAutoFixTiming() {
     const { segments: fixed, fixedCount } = autoFixTimingOverlaps(segments);
     if (fixedCount === 0) return;
@@ -378,6 +394,127 @@ export default function App() {
     setStatusLabel(
       `Fixed timing on ${fixedCount} line${fixedCount === 1 ? "" : "s"}`,
     );
+  }
+
+  const replaceMatchStats = useMemo(
+    () => countKhmerMatches(segments, findText, speakerFilter),
+    [segments, findText, speakerFilter],
+  );
+
+  function handleReplaceAllKhmer() {
+    const { segments: nextSegments, replacedLines, replacedCount } =
+      findAndReplaceKhmerText(segments, findText, replaceText, speakerFilter);
+    if (replacedCount === 0) return;
+    pushUndoSnapshot(segments);
+    setSegments(nextSegments);
+    setStatusLabel(
+      `Replaced ${replacedCount} match${replacedCount === 1 ? "" : "es"} in ${replacedLines} line${replacedLines === 1 ? "" : "s"}${speakerFilter ? ` (${speakerFilter})` : ""}`,
+    );
+  }
+
+  async function handleExportProjectFile() {
+    if (segments.length === 0) return;
+    const base = videoPath ? getBaseName(videoPath).replace(/\.[^/.]+$/, "") : "khmer_project";
+    const targetPath = await save({
+      title: "Export Khmer Dubbing Project",
+      defaultPath: `${base}.kdub.json`,
+      filters: [{ name: "Khmer Dubbing Project", extensions: ["kdub.json", "json"] }],
+    });
+    if (!targetPath) return;
+    try {
+      const payload = buildProjectFilePayload({
+        videoName: videoPath ? getBaseName(videoPath) : "",
+        videoPath: videoPath || undefined,
+        segments,
+        speakerVoices,
+        ttsBackend,
+        ttsVoice,
+        bgVolume,
+        dubVolume,
+        duck,
+        removeVocals,
+        normalizeDub,
+        burnSubtitles,
+        dualSubtitles,
+        subtitleFontSize,
+        subtitleMarginV,
+        subtitleBox,
+        subtitlePosition,
+        diarize,
+        numSpeakers,
+      });
+      await invoke("save_project_json", { path: targetPath, payload });
+      setStatusLabel(`Exported project to ${getBaseName(targetPath)}`);
+    } catch (err) {
+      setErrorMsg(`Failed to export project: ${String(err)}`);
+    }
+  }
+
+  async function handleImportProjectFile() {
+    const picked = await open({
+      title: "Import Khmer Dubbing Project",
+      multiple: false,
+      filters: [{ name: "Khmer Dubbing Project", extensions: ["json"] }],
+    });
+    if (typeof picked !== "string") return;
+    try {
+      const raw = await invoke<unknown>("load_translated_json", { path: picked });
+      const project = parseProjectFilePayload(raw);
+      if (segments.length > 0) {
+        pushUndoSnapshot(segments);
+      }
+      setSegments(project.segments);
+      if (Object.keys(project.speakerVoices).length > 0) {
+        speakerVoicesEditedRef.current = true;
+        setSpeakerVoices(project.speakerVoices);
+      }
+      if (project.ttsBackend) setTtsBackend(project.ttsBackend);
+      if (project.ttsVoice) setTtsVoice(project.ttsVoice);
+      if (typeof project.bgVolume === "number") setBgVolume(project.bgVolume);
+      if (typeof project.dubVolume === "number") setDubVolume(project.dubVolume);
+      if (typeof project.duck === "boolean") setDuck(project.duck);
+      if (typeof project.removeVocals === "boolean") setRemoveVocals(project.removeVocals);
+      if (typeof project.normalizeDub === "boolean") setNormalizeDub(project.normalizeDub);
+      if (typeof project.burnSubtitles === "boolean") setBurnSubtitles(project.burnSubtitles);
+      if (typeof project.dualSubtitles === "boolean") setDualSubtitles(project.dualSubtitles);
+      if (typeof project.subtitleFontSize === "number") setSubtitleFontSize(project.subtitleFontSize);
+      if (typeof project.subtitleMarginV === "number") setSubtitleMarginV(project.subtitleMarginV);
+      if (typeof project.subtitleBox === "boolean") setSubtitleBox(project.subtitleBox);
+      if (project.subtitlePosition) setSubtitlePosition(project.subtitlePosition);
+      if (typeof project.diarize === "boolean") setDiarize(project.diarize);
+      if (project.numSpeakers !== undefined) setNumSpeakers(project.numSpeakers);
+      setSpeakerFilter(null);
+      setErrorMsg("");
+      setStatusLabel(
+        `Imported ${project.segments.length} lines from ${getBaseName(picked)}`,
+      );
+    } catch (err) {
+      setErrorMsg(`Failed to import project: ${String(err)}`);
+    }
+  }
+
+  async function handleExportAudioTrack(format: "mp3" | "wav") {
+    const sourceMedia = finishedVideo || videoPath;
+    if (!sourceMedia) return;
+    const base = getBaseName(sourceMedia).replace(/\.[^/.]+$/, "");
+    const targetPath = await save({
+      title: `Export Dubbed Audio (.${format.toUpperCase()})`,
+      defaultPath: `${base}.${format}`,
+      filters: [{ name: `${format.toUpperCase()} Audio`, extensions: [format] }],
+    });
+    if (!targetPath) return;
+    setErrorMsg("");
+    setStatusLabel(`Exporting ${format.toUpperCase()} audio…`);
+    try {
+      const out = await invoke<string>("export_audio_track", {
+        sourceMediaPath: sourceMedia,
+        outputPath: targetPath,
+        format,
+      });
+      setStatusLabel(`Exported audio to ${getBaseName(out)}`);
+    } catch (err) {
+      setErrorMsg(`Audio export failed: ${String(err)}`);
+    }
   }
 
   const filteredRows = useMemo(() => {
@@ -835,7 +972,49 @@ export default function App() {
   }, [segments, translatedJsonPath, running]);
 
   useEffect(() => {
+    if (!running && !retranslating) {
+      setRunElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setRunElapsedSec(0);
+    const id = window.setInterval(() => {
+      setRunElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [running, retranslating]);
+
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const keyLower = e.key.toLowerCase();
+      // Power-user shortcuts that work even while editing a line:
+      if ((e.ctrlKey || e.metaKey) && keyLower === "h" && segments.length > 0) {
+        e.preventDefault();
+        setShowReplaceBar((open) => {
+          const next = !open;
+          if (next && !findText && searchQuery.trim()) {
+            setFindText(searchQuery.trim());
+          }
+          return next;
+        });
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key === "Enter" &&
+        activeIndex !== null &&
+        !running
+      ) {
+        e.preventDefault();
+        void handlePreviewSegment(activeIndex);
+        return;
+      }
+      if (e.altKey && keyLower === "w" && warningIndices.length > 0) {
+        e.preventDefault();
+        handleJumpNextWarning();
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isEditing =
         target?.tagName === "INPUT" ||
@@ -844,7 +1023,6 @@ export default function App() {
         Boolean(target?.closest(".ant-select"));
       if (isEditing) return;
 
-      const keyLower = e.key.toLowerCase();
       if (e.code === "Space" || (!e.ctrlKey && !e.metaKey && !e.altKey && keyLower === "k")) {
         e.preventDefault();
         togglePlayPause();
@@ -1925,7 +2103,10 @@ export default function App() {
     }
   }
 
-  async function handleRetranslate(indices?: number[]) {
+  async function handleRetranslate(
+    indices?: number[],
+    styleOverride?: "concise",
+  ) {
     if (
       running ||
       retranslating ||
@@ -1941,13 +2122,14 @@ export default function App() {
       indices && indices.length > 0
         ? `${indices.length} line(s)`
         : `all ${segments.length} line(s)`;
+    const actionVerb = styleOverride === "concise" ? "Shortening" : "Re-translating";
     setRetranslating(true);
     setRetranslatingIdx(singleIdx);
     setErrorMsg("");
-    setStatusLabel(`Re-translating ${scopeLabel} via ${translateBackend}...`);
+    setStatusLabel(`${actionVerb} ${scopeLabel} via ${translateBackend}...`);
     setLogs((prev) => [
       ...prev,
-      `[re-translate] Re-translating ${scopeLabel} via ${translateBackend}...`,
+      `[re-translate] ${actionVerb} ${scopeLabel} via ${translateBackend}...`,
     ]);
 
     try {
@@ -1956,12 +2138,17 @@ export default function App() {
         segments,
       });
 
+      const effectiveLlmPayload =
+        styleOverride && resolvedLlmPayload
+          ? { ...resolvedLlmPayload, style: styleOverride }
+          : resolvedLlmPayload;
+
       const res = await invoke<RetranslateResult>("retranslate_segments", {
         translatedJson: jsonPath,
         backend: translateBackend,
         sourceLang: sourceLang === "auto" ? null : sourceLang,
         glossary: Object.keys(glossaryMap).length > 0 ? glossaryMap : null,
-        llmConfig: resolvedLlmPayload,
+        llmConfig: effectiveLlmPayload,
         indices: indices ?? null,
       });
 
@@ -2560,17 +2747,52 @@ export default function App() {
                     : "No video loaded"}
               </span>
             </div>
-            <span
-              className={`status-pill ${running ? "status-pill-busy" : "status-pill-ready"}`}
-              title={statusLabel}
+            <Tooltip
+              title={
+                errorMsg && !running
+                  ? `${errorMsg} — Click to open logs`
+                  : `${statusLabel} — Click to open logs`
+              }
             >
-              {running ? (
-                <SyncOutlined spin />
-              ) : (
-                <CheckCircleOutlined />
-              )}
-              <span className="status-pill-text">{statusLabel}</span>
-            </span>
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={() => setShowLogsDrawer((v) => !v)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setShowLogsDrawer((v) => !v);
+                  }
+                }}
+                className={`status-pill ${
+                  running || retranslating
+                    ? "status-pill-busy"
+                    : errorMsg
+                      ? "status-pill-error"
+                      : "status-pill-ready"
+                }`}
+              >
+                {running || retranslating ? (
+                  <SyncOutlined spin />
+                ) : errorMsg ? (
+                  <WarningOutlined />
+                ) : (
+                  <CheckCircleOutlined />
+                )}
+                <span className="status-pill-text">
+                  {running && currentStep > 0
+                    ? `M${currentStep} · ${statusLabel}`
+                    : errorMsg && !running
+                      ? "Error — view logs"
+                      : statusLabel}
+                </span>
+                {(running || retranslating) && (
+                  <span className="status-pill-timer">
+                    · {formatElapsedSec(runElapsedSec)}
+                  </span>
+                )}
+              </span>
+            </Tooltip>
             {activeEpisodeIndex >= 0 && (
               <Tag
                 color="cyan"
@@ -3227,6 +3449,27 @@ export default function App() {
                   style={{ width: 195 }}
                 />
 
+                <Tooltip title="Find & Replace in Khmer script">
+                  <Button
+                    size="small"
+                    icon={<SwapOutlined />}
+                    type={showReplaceBar ? "primary" : "default"}
+                    ghost={showReplaceBar}
+                    disabled={segments.length === 0}
+                    onClick={() => {
+                      setShowReplaceBar((open) => {
+                        const next = !open;
+                        if (next && !findText && searchQuery.trim()) {
+                          setFindText(searchQuery.trim());
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    Replace
+                  </Button>
+                </Tooltip>
+
                 <Button
                   size="small"
                   icon={<WarningOutlined />}
@@ -3238,6 +3481,17 @@ export default function App() {
                 >
                   Warnings ({warningIndices.length})
                 </Button>
+
+                {warningIndices.length > 0 && (
+                  <Tooltip title="Jump to next warning line (Alt+W)">
+                    <Button
+                      size="small"
+                      icon={<AimOutlined />}
+                      onClick={handleJumpNextWarning}
+                      aria-label="Jump to next warning"
+                    />
+                  </Tooltip>
+                )}
 
                 {timingIssueCount > 0 && (
                   <Tooltip title="Automatically trim overlapping line boundaries and expand tiny slots (Ctrl+Z to undo)">
@@ -3338,6 +3592,18 @@ export default function App() {
                         onClick: handleAutoFitWarnings,
                       },
                       {
+                        key: "shorten-fast",
+                        icon: <ScissorOutlined />,
+                        label: `Shorten Fast Lines (${fastLineIndices.length})`,
+                        disabled:
+                          running ||
+                          retranslating ||
+                          fastLineIndices.length === 0 ||
+                          !translatedJsonPath,
+                        onClick: () =>
+                          void handleRetranslate(fastLineIndices, "concise"),
+                      },
+                      {
                         key: "retranslate-all",
                         icon: <TranslationOutlined />,
                         label: `Re-translate All (${translateBackend})`,
@@ -3413,6 +3679,43 @@ export default function App() {
                           },
                         ],
                       },
+                      {
+                        key: "export-audio",
+                        icon: <SoundOutlined />,
+                        label: finishedVideo
+                          ? "Export Dubbed Audio"
+                          : "Export Source Audio",
+                        disabled: running || (!finishedVideo && !videoPath),
+                        children: [
+                          {
+                            key: "audio-mp3",
+                            icon: <SoundOutlined />,
+                            label: "Export .MP3 (CapCut / Share)",
+                            onClick: () => void handleExportAudioTrack("mp3"),
+                          },
+                          {
+                            key: "audio-wav",
+                            icon: <SoundOutlined />,
+                            label: "Export .WAV (48 kHz Studio)",
+                            onClick: () => void handleExportAudioTrack("wav"),
+                          },
+                        ],
+                      },
+                      { type: "divider" },
+                      {
+                        key: "export-project",
+                        icon: <SaveOutlined />,
+                        label: "Export Project (.kdub.json)",
+                        disabled: running || segments.length === 0,
+                        onClick: () => void handleExportProjectFile(),
+                      },
+                      {
+                        key: "import-project",
+                        icon: <FolderOpenOutlined />,
+                        label: "Import Project (.kdub.json)",
+                        disabled: running,
+                        onClick: () => void handleImportProjectFile(),
+                      },
                     ] satisfies MenuProps["items"],
                   }}
                 >
@@ -3430,6 +3733,63 @@ export default function App() {
                 </Typography.Text>
               </Space>
             </div>
+
+            {/* COLLAPSIBLE FIND & REPLACE BAR */}
+            {showReplaceBar && segments.length > 0 && (
+              <div className="speaker-drawer">
+                <Space wrap size={8}>
+                  <Input
+                    size="small"
+                    allowClear
+                    value={findText}
+                    onChange={(e) => setFindText(e.target.value)}
+                    placeholder="Find Khmer text…"
+                    style={{ width: 190 }}
+                    aria-label="Find Khmer text"
+                  />
+                  <Input
+                    size="small"
+                    allowClear
+                    value={replaceText}
+                    onChange={(e) => setReplaceText(e.target.value)}
+                    onPressEnter={handleReplaceAllKhmer}
+                    placeholder="Replace with…"
+                    style={{ width: 190 }}
+                    aria-label="Replace with Khmer text"
+                  />
+                  <Button
+                    size="small"
+                    type="primary"
+                    disabled={
+                      running ||
+                      !findText ||
+                      findText === replaceText ||
+                      replaceMatchStats.occurrences === 0
+                    }
+                    onClick={handleReplaceAllKhmer}
+                  >
+                    Replace All
+                    {replaceMatchStats.occurrences > 0
+                      ? ` (${replaceMatchStats.occurrences})`
+                      : ""}
+                  </Button>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {findText
+                      ? `${replaceMatchStats.occurrences} match${replaceMatchStats.occurrences === 1 ? "" : "es"} in ${replaceMatchStats.lines} line${replaceMatchStats.lines === 1 ? "" : "s"}${speakerFilter ? ` · ${speakerFilter}` : ""}`
+                      : speakerFilter
+                        ? `Scoped to ${speakerFilter}`
+                        : "Ctrl+Z to undo"}
+                  </Typography.Text>
+                </Space>
+                <Button
+                  size="small"
+                  type="text"
+                  onClick={() => setShowReplaceBar(false)}
+                >
+                  Close
+                </Button>
+              </div>
+            )}
 
             {/* COLLAPSIBLE SPEAKER VOICE MAPPING BAR */}
             {ttsBackend === "edge" && showSpeakerBar && (
@@ -3846,7 +4206,14 @@ export default function App() {
               {running && segments.length > 0 && (
                 <div className="table-render-banner">
                   <SyncOutlined spin />
-                  <span>{statusLabel}</span>
+                  <span>
+                    {currentStep > 0
+                      ? `Stage ${currentStep}/${STAGES.length} · ${statusLabel}`
+                      : statusLabel}
+                  </span>
+                  <span className="status-pill-timer">
+                    {formatElapsedSec(runElapsedSec)}
+                  </span>
                   <div style={{ flex: 1, maxWidth: 240, marginLeft: "auto" }}>
                     <Progress
                       size="small"
