@@ -2935,109 +2935,98 @@ export default function App() {
                   <main className="script-pane">
             {/* ENGINE BAR */}
             <div className="engine-bar">
-              <Space wrap size={10}>
-                <Space size={4}>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    1. Source
-                  </Typography.Text>
-                  <Select
-                    size="small"
-                    value={sourceLang}
-                    onChange={setSourceLang}
-                    disabled={running}
-                    style={{ width: 132 }}
-                    options={SOURCE_LANGUAGES.map((l) => ({
-                      value: l.id,
-                      label: l.label,
-                    }))}
-                  />
-                  <Tag color="green" style={{ marginInlineEnd: 0 }}>
-                    → Khmer
-                  </Tag>
-                </Space>
+              <Space wrap size={6}>
+                <Select
+                  size="small"
+                  value={sourceLang}
+                  onChange={setSourceLang}
+                  disabled={running}
+                  style={{ width: 118 }}
+                  popupMatchSelectWidth={false}
+                  options={SOURCE_LANGUAGES.map((l) => ({
+                    value: l.id,
+                    label: l.label,
+                  }))}
+                />
+                <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                  → Khmer
+                </Tag>
 
-                <Space size={4}>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    2. Speech
-                  </Typography.Text>
+                <Select
+                  size="small"
+                  value={asrBackend}
+                  onChange={(val) => setAsrBackend(val as AsrBackend)}
+                  disabled={running}
+                  style={{ width: 132 }}
+                  popupMatchSelectWidth={false}
+                  options={ASR_BACKEND_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                  }))}
+                />
+                {asrBackend === "local" ? (
                   <Select
                     size="small"
-                    value={asrBackend}
-                    onChange={(val) => setAsrBackend(val as AsrBackend)}
+                    value={asrModel}
+                    onChange={setAsrModel}
                     disabled={running}
-                    style={{ width: 170 }}
-                    options={ASR_BACKEND_OPTIONS.map((opt) => ({
-                      value: opt.value,
-                      label: opt.label,
-                    }))}
+                    style={{ width: 122 }}
+                    popupMatchSelectWidth={false}
+                    options={ASR_LOCAL_MODEL_OPTIONS}
                   />
-                  {asrBackend === "local" ? (
-                    <Select
+                ) : (
+                  <Tooltip
+                    title={`Configure ${ASR_CLOUD_DEFAULTS[asrBackend].label} (${effectiveAsrModel})`}
+                  >
+                    <Button
                       size="small"
-                      value={asrModel}
-                      onChange={setAsrModel}
-                      disabled={running}
-                      style={{ width: 192 }}
-                      options={ASR_LOCAL_MODEL_OPTIONS}
-                    />
-                  ) : (
-                    <Tooltip
-                      title={`Configure ${ASR_CLOUD_DEFAULTS[asrBackend].label} (${effectiveAsrModel})`}
+                      icon={<SettingOutlined />}
+                      type={asrNeedsKeyWarning ? "primary" : "default"}
+                      ghost={asrNeedsKeyWarning}
+                      onClick={() => openSettings("asr")}
                     >
-                      <Button
-                        size="small"
-                        icon={<SettingOutlined />}
-                        type={asrNeedsKeyWarning ? "primary" : "default"}
-                        ghost={asrNeedsKeyWarning}
-                        onClick={() => openSettings("asr")}
-                      >
-                        ASR
-                      </Button>
-                    </Tooltip>
-                  )}
-                </Space>
+                      ASR
+                    </Button>
+                  </Tooltip>
+                )}
 
-                <Space size={4}>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    3. Translate
-                  </Typography.Text>
-                  <Select
-                    size="small"
-                    value={translateBackend}
-                    onChange={setTranslateBackend}
-                    disabled={running}
-                    style={{ width: 184 }}
-                    options={[
-                      { value: "nllb", label: "NLLB-200 (Offline)" },
-                      { value: "google", label: "Google Translate (Online)" },
-                      { value: "llm", label: "LLM Context (AI)" },
-                      { value: "mymemory", label: "MyMemory (Online)" },
-                    ]}
-                  />
-                  {translateBackend === "llm" && (
-                    <Tooltip
-                      title={`Configure ${LLM_PROVIDER_DEFAULTS[llmConfig.provider].label} (${llmConfig.model})`}
+                <Select
+                  size="small"
+                  value={translateBackend}
+                  onChange={setTranslateBackend}
+                  disabled={running}
+                  style={{ width: 136 }}
+                  popupMatchSelectWidth={false}
+                  options={[
+                    { value: "nllb", label: "NLLB-200 (Offline)" },
+                    { value: "google", label: "Google Translate (Online)" },
+                    { value: "llm", label: "LLM Context (AI)" },
+                    { value: "mymemory", label: "MyMemory (Online)" },
+                  ]}
+                />
+                {translateBackend === "llm" && (
+                  <Tooltip
+                    title={`Configure ${LLM_PROVIDER_DEFAULTS[llmConfig.provider].label} (${llmConfig.model})`}
+                  >
+                    <Button
+                      size="small"
+                      icon={<SettingOutlined />}
+                      type={
+                        LLM_PROVIDER_DEFAULTS[llmConfig.provider].needsKey &&
+                        !llmConfig.apiKey.trim()
+                          ? "primary"
+                          : "default"
+                      }
+                      ghost={
+                        LLM_PROVIDER_DEFAULTS[llmConfig.provider].needsKey &&
+                        !llmConfig.apiKey.trim()
+                      }
+                      onClick={() => openSettings("llm")}
                     >
-                      <Button
-                        size="small"
-                        icon={<SettingOutlined />}
-                        type={
-                          LLM_PROVIDER_DEFAULTS[llmConfig.provider].needsKey &&
-                          !llmConfig.apiKey.trim()
-                            ? "primary"
-                            : "default"
-                        }
-                        ghost={
-                          LLM_PROVIDER_DEFAULTS[llmConfig.provider].needsKey &&
-                          !llmConfig.apiKey.trim()
-                        }
-                        onClick={() => openSettings("llm")}
-                      >
-                        LLM
-                      </Button>
-                    </Tooltip>
-                  )}
-                </Space>
+                      LLM
+                    </Button>
+                  </Tooltip>
+                )}
               </Space>
 
               <Space size={6}>
