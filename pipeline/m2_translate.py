@@ -15,7 +15,7 @@ def run_m2(
     output_path: Path | None = None,
     source_lang: str | None = None,
     target_lang: str = "km",
-    backend: str = "mymemory",
+    backend: str = "nllb",
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, object] | None = None,
     cache_dir: Path | None = None,
@@ -80,9 +80,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        default="mymemory",
+        default="nllb",
         choices=sorted(BACKENDS),
-        help="Translation backend (mymemory, nllb, google). Default: mymemory.",
+        help="Translation backend (mymemory, nllb, google, llm). Default: nllb.",
     )
     parser.add_argument(
         "--glossary",

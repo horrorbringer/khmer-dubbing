@@ -180,6 +180,9 @@ export default function App() {
   >(null);
   const [canRetryTranslate, setCanRetryTranslate] = useState(false);
   const latestStepRef = useRef(0);
+  const pendingLogsRef = useRef<string[]>([]);
+  const logFlushTimerRef = useRef<number | null>(null);
+  const lastTimeUpdateRef = useRef(0);
   const [currentStep, setCurrentStep] = useState(0);
   const [statusLabel, setStatusLabel] = useState("Ready");
   const [logs, setLogs] = useState<string[]>([]);
@@ -599,21 +602,42 @@ export default function App() {
       sessionHydratedRef.current = true;
     }
 
+    const MAX_LOG_LINES = 500;
+    const enqueueLog = (line: string) => {
+      pendingLogsRef.current.push(line);
+      if (logFlushTimerRef.current === null) {
+        logFlushTimerRef.current = window.setTimeout(() => {
+          logFlushTimerRef.current = null;
+          const batch = pendingLogsRef.current;
+          if (batch.length === 0) return;
+          pendingLogsRef.current = [];
+          setLogs((prev) => {
+            const combined = prev.length + batch.length;
+            if (combined <= MAX_LOG_LINES) return [...prev, ...batch];
+            const keepFromPrev = Math.max(0, MAX_LOG_LINES - batch.length);
+            return [...prev.slice(prev.length - keepFromPrev), ...batch.slice(-MAX_LOG_LINES)];
+          });
+        }, 120);
+      }
+    };
+
     const unlistenStage = listen<StageEvent>("pipeline-stage", (event) => {
       latestStepRef.current = event.payload.step;
       setCurrentStep(event.payload.step);
       setStatusLabel(event.payload.label);
-      setLogs((prev) => [
-        ...prev,
-        `[${event.payload.step}/${event.payload.total}] ${event.payload.label}`,
-      ]);
+      enqueueLog(`[${event.payload.step}/${event.payload.total}] ${event.payload.label}`);
     });
 
     const unlistenLog = listen<string>("pipeline-log", (event) => {
-      setLogs((prev) => [...prev, event.payload]);
+      enqueueLog(event.payload);
     });
 
     return () => {
+      if (logFlushTimerRef.current !== null) {
+        window.clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
+      pendingLogsRef.current = [];
       void unlistenStage.then((fn) => fn());
       void unlistenLog.then((fn) => fn());
       void unlistenSetup.then((fn) => fn());
@@ -661,16 +685,19 @@ export default function App() {
       subtitlePosition,
     };
 
-    try {
-      localStorage.setItem("khmer-dub-active-session", JSON.stringify(session));
-      setRecentSessions((prev) => {
-        const next = [session, ...prev.filter((item) => item.id !== id)].slice(0, 8);
-        localStorage.setItem("khmer-dub-recent-projects", JSON.stringify(next));
-        return next;
-      });
-    } catch {
-      // ignore storage errors
-    }
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem("khmer-dub-active-session", JSON.stringify(session));
+        setRecentSessions((prev) => {
+          const next = [session, ...prev.filter((item) => item.id !== id)].slice(0, 8);
+          localStorage.setItem("khmer-dub-recent-projects", JSON.stringify(next));
+          return next;
+        });
+      } catch {
+        // ignore storage errors
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
   }, [
     videoPath,
     outputPath,
@@ -2681,9 +2708,12 @@ export default function App() {
                       }
                       el.playbackRate = playbackRate;
                     }}
-                    onTimeUpdate={(e) =>
-                      setCurrentTime(e.currentTarget.currentTime)
-                    }
+                    onTimeUpdate={(e) => {
+                      const now = performance.now();
+                      if (now - lastTimeUpdateRef.current < 80) return;
+                      lastTimeUpdateRef.current = now;
+                      setCurrentTime(e.currentTarget.currentTime);
+                    }}
                     onPlay={() => setIsPlaying(true)}
                     onPause={() => setIsPlaying(false)}
                     onEnded={() => setIsPlaying(false)}

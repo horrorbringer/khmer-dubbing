@@ -263,6 +263,30 @@ fn user_runtime_dir(app: Option<&AppHandle>) -> Option<PathBuf> {
         .map(|dir| dir.join("runtime"))
 }
 
+fn bundled_python_path(base_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        base_dir.join("runtime").join("python").join("python.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let py3 = base_dir
+            .join("runtime")
+            .join("python")
+            .join("bin")
+            .join("python3");
+        if py3.is_file() {
+            py3
+        } else {
+            base_dir
+                .join("runtime")
+                .join("python")
+                .join("bin")
+                .join("python")
+        }
+    }
+}
+
 fn venv_python_path(venv_dir: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -281,27 +305,23 @@ fn find_python_executable(project_root: &Path, app: Option<&AppHandle>) -> Strin
         }
     }
 
-    let root_bundled = project_root.join("runtime").join("python").join("python.exe");
+    let root_bundled = bundled_python_path(project_root);
     if root_bundled.is_file() {
         return root_bundled.to_string_lossy().into_owned();
     }
 
     if let Some(handle) = app {
         if let Ok(res_dir) = handle.path().resource_dir() {
-            let res_bundled = res_dir.join("runtime").join("python").join("python.exe");
+            let res_bundled = bundled_python_path(&res_dir);
             if res_bundled.is_file() {
                 return res_bundled.to_string_lossy().into_owned();
             }
         }
     }
 
-    let win_venv = project_root.join(".venv").join("Scripts").join("python.exe");
-    if win_venv.is_file() {
-        return win_venv.to_string_lossy().into_owned();
-    }
-    let unix_venv = project_root.join(".venv").join("bin").join("python");
-    if unix_venv.is_file() {
-        return unix_venv.to_string_lossy().into_owned();
+    let local_venv = venv_python_path(&project_root.join(".venv"));
+    if local_venv.is_file() {
+        return local_venv.to_string_lossy().into_owned();
     }
 
     if let Some(rt_dir) = user_runtime_dir(app) {
@@ -311,18 +331,24 @@ fn find_python_executable(project_root: &Path, app: Option<&AppHandle>) -> Strin
         }
     }
 
-    "python".to_string()
+    #[cfg(target_os = "windows")]
+    {
+        "python".to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "python3".to_string()
+    }
 }
 
 fn detect_runtime_mode(project_root: &Path, app: Option<&AppHandle>, python_path: &str) -> String {
     let py = Path::new(python_path);
-    let root_bundled = project_root.join("runtime").join("python").join("python.exe");
-    if py == root_bundled {
+    if py == bundled_python_path(project_root) {
         return "bundled".to_string();
     }
     if let Some(handle) = app {
         if let Ok(res_dir) = handle.path().resource_dir() {
-            if py == res_dir.join("runtime").join("python").join("python.exe") {
+            if py == bundled_python_path(&res_dir) {
                 return "bundled".to_string();
             }
         }
@@ -332,30 +358,33 @@ fn detect_runtime_mode(project_root: &Path, app: Option<&AppHandle>, python_path
             return "appdata".to_string();
         }
     }
-    if py == project_root.join(".venv").join("Scripts").join("python.exe")
-        || py == project_root.join(".venv").join("bin").join("python")
-    {
+    if py == venv_python_path(&project_root.join(".venv")) {
         return "venv".to_string();
     }
     "system".to_string()
 }
 
 fn find_ffmpeg_dir(project_root: &Path, app: Option<&AppHandle>) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    const FFMPEG_BIN: &str = "ffmpeg.exe";
+    #[cfg(not(target_os = "windows"))]
+    const FFMPEG_BIN: &str = "ffmpeg";
+
     let root_bin = project_root.join("runtime").join("ffmpeg").join("bin");
-    if root_bin.join("ffmpeg.exe").is_file() {
+    if root_bin.join(FFMPEG_BIN).is_file() {
         return Some(root_bin);
     }
     if let Some(handle) = app {
         if let Ok(res_dir) = handle.path().resource_dir() {
             let res_bin = res_dir.join("runtime").join("ffmpeg").join("bin");
-            if res_bin.join("ffmpeg.exe").is_file() {
+            if res_bin.join(FFMPEG_BIN).is_file() {
                 return Some(res_bin);
             }
         }
     }
     if let Some(rt_dir) = user_runtime_dir(app) {
         let appdata_bin = rt_dir.join("ffmpeg").join("bin");
-        if appdata_bin.join("ffmpeg.exe").is_file() {
+        if appdata_bin.join(FFMPEG_BIN).is_file() {
             return Some(appdata_bin);
         }
     }

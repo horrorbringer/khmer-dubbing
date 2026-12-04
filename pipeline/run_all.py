@@ -355,7 +355,7 @@ def run_pipeline(
     source_lang: str | None = None,
     diarize: bool = False,
     num_speakers: int | None = None,
-    translate_backend: str = "mymemory",
+    translate_backend: str = "nllb",
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, object] | None = None,
     tts_backend: str = "edge",
@@ -606,9 +606,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-speakers", type=int, default=None, help="Optional speaker count for diarization.")
     parser.add_argument(
         "--translate-backend",
-        default="mymemory",
+        default="nllb",
         choices=sorted(TRANSLATE_BACKENDS),
-        help="Translation backend. Default: mymemory.",
+        help="Translation backend. Default: nllb.",
     )
     parser.add_argument(
         "--glossary",

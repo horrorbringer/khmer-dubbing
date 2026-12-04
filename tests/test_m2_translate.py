@@ -167,8 +167,11 @@ def test_m2_cli_end_to_end_with_mock_backend(
 
     monkeypatch.setattr(
         translate,
-        "create_translator",
-        lambda **_kwargs: (lambda _text: "សូមស្វាគមន៍មកកាន់ការបញ្ចូលសំឡេងជាភាសាខ្មែរ។"),
+        "_translate_indices_nllb",
+        lambda *, target_indices, **_kwargs: {
+            idx: "សូមស្វាគមន៍មកកាន់ការបញ្ចូលសំឡេងជាភាសាខ្មែរ។"
+            for idx in target_indices
+        },
     )
 
     code = m2_translate.main([str(transcript_path), "-o", str(out_path)])
@@ -179,7 +182,7 @@ def test_m2_cli_end_to_end_with_mock_backend(
     assert data["source_video"] == "demo.mp4"
     assert data["source_language"] == "en"
     assert data["target_language"] == "km"
-    assert data["translator_backend"] == "mymemory"
+    assert data["translator_backend"] == "nllb"
     assert data["segments"][0]["source_text"] == "Welcome to Khmer dubbing."
     assert data["segments"][0]["km_text"] == "សូមស្វាគមន៍មកកាន់ការបញ្ចូលសំឡេងជាភាសាខ្មែរ។"
 
@@ -219,6 +222,8 @@ def test_translate_segments_applies_glossary_and_m2_cli(
             str(transcript_path),
             "-o",
             str(out_path),
+            "--backend",
+            "mymemory",
             "--glossary",
             '{"Xiao Ming":"សៀវមីង"}',
         ]

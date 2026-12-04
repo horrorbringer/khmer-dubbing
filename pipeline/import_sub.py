@@ -32,7 +32,7 @@ def import_subtitle_to_json(
     output_json: Path,
     source_video: Path | None = None,
     sub_mode: str = "auto",
-    translate_backend: str = "mymemory",
+    translate_backend: str = "nllb",
     source_lang: str | None = None,
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, Any] | None = None,
@@ -120,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stream-index", type=int, default=None, help="Extract embedded subtitle stream # from --video.")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Output translated_km.json path.")
     parser.add_argument("--sub-mode", default="auto", choices=["auto", "source", "khmer"])
-    parser.add_argument("--translate-backend", default="mymemory", choices=sorted(BACKENDS))
+    parser.add_argument("--translate-backend", default="nllb", choices=sorted(BACKENDS))
     parser.add_argument("--source-lang", default=None)
     parser.add_argument("--glossary-json", default=None)
     parser.add_argument("--llm-config-json", default=None)

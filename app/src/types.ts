@@ -724,7 +724,7 @@ export const DEFAULT_STUDIO_TOOL_SETTINGS: StudioToolDefaults = {
   sourceLang: "zh",
   diarize: false,
   numSpeakers: "",
-  translateBackend: "mymemory",
+  translateBackend: "nllb",
   ttsBackend: "edge",
   ttsVoice: EDGE_VOICES[0].id,
   bgVolume: 0,

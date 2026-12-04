@@ -850,7 +850,7 @@ BACKENDS: dict[str, Callable[[str, str], Callable[[str], str]]] = {
 
 
 def create_translator(
-    backend: str = "mymemory",
+    backend: str = "nllb",
     source_lang: str = "en",
     target_lang: str = "km",
     llm_config: dict[str, Any] | None = None,
@@ -940,7 +940,7 @@ def translate_segments(
     segments: list[dict[str, Any]],
     source_lang: str = "en",
     target_lang: str = "km",
-    backend: str = "mymemory",
+    backend: str = "nllb",
     translator_fn: Callable[[str], str] | None = None,
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, Any] | None = None,
@@ -1047,7 +1047,7 @@ def retranslate_segments(
     segments: list[dict[str, Any]],
     source_lang: str = "en",
     target_lang: str = "km",
-    backend: str = "mymemory",
+    backend: str = "nllb",
     translator_fn: Callable[[str], str] | None = None,
     glossary: dict[str, str] | None = None,
     indices: list[int] | None = None,
@@ -1137,7 +1137,7 @@ def translate_transcript_data(
     transcript_data: dict[str, Any],
     source_lang: str | None = None,
     target_lang: str = "km",
-    backend: str = "mymemory",
+    backend: str = "nllb",
     translator_fn: Callable[[str], str] | None = None,
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, Any] | None = None,

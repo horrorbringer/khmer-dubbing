@@ -29,7 +29,7 @@ def parse_indices(raw: str | None) -> list[int] | None:
 
 def retranslate_file(
     translated_json: Path,
-    backend: str = "mymemory",
+    backend: str = "nllb",
     source_lang: str | None = None,
     target_lang: str = "km",
     glossary: dict[str, str] | None = None,
@@ -90,9 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        default="mymemory",
+        default="nllb",
         choices=["mymemory", "google", "nllb", "llm"],
-        help="Translation backend (default: mymemory).",
+        help="Translation backend (default: nllb).",
     )
     parser.add_argument(
         "--llm-config",
