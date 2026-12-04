@@ -66,7 +66,13 @@ def is_torch_cuda_available() -> bool:
     try:
         import torch
 
-        return bool(torch.cuda.is_available())
+        if not torch.cuda.is_available():
+            return False
+        # Verify a kernel can actually execute on this GPU (catches unsupported
+        # older architectures like Maxwell sm_50 on modern PyTorch CUDA builds).
+        x = torch.zeros(1, device="cuda")
+        _ = (x + 1).item()
+        return True
     except Exception:
         return False
 
