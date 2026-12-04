@@ -2372,8 +2372,11 @@ export default function App() {
             ? antdTheme.darkAlgorithm
             : antdTheme.defaultAlgorithm,
         token: {
-          colorPrimary: "#1677ff",
-          borderRadius: 6,
+          colorPrimary: theme === "dark" ? "#3b82f6" : "#2563eb",
+          colorBgContainer: theme === "dark" ? "#11151d" : "#ffffff",
+          colorBgElevated: theme === "dark" ? "#171c27" : "#ffffff",
+          colorBorder: theme === "dark" ? "#222938" : "#e5e9f0",
+          borderRadius: 7,
           fontSize: 13,
           fontFamily:
             '"Kantumruy Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Khmer", "Khmer OS Battambang", sans-serif',
