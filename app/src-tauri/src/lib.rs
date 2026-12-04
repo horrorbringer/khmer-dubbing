@@ -2411,6 +2411,14 @@ async fn download_and_launch_update(
             .spawn()
             .map_err(|e| format!("Failed to launch update installer '{installer_path}': {e}"))?;
 
+        // Exit cleanly after returning the path so Windows NSIS can overwrite
+        // the running binary without file-lock prompts.
+        let exit_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            exit_handle.exit(0);
+        });
+
         Ok(installer_path)
     })
     .await
@@ -2444,6 +2452,8 @@ fn show_main_window(window: tauri::WebviewWindow) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // Safety fallback: ensure the window always appears even if the
             // frontend takes unusually long or encounters an early error.

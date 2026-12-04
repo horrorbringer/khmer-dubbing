@@ -17,6 +17,7 @@ import {
   createDefaultAsrCloudConfigs,
   findAndReplaceKhmerText,
   formatElapsedSec,
+  formatUpdateBytes,
   getFastLineIndices,
   getSpeakerPreviewSampleText,
   loadAsrCloudConfigs,
@@ -27,6 +28,7 @@ import {
   parseRealtimePipelineLog,
   renameSpeakerInSegments,
   saveStudioToolDefaults,
+  shouldPromptUpdateModal,
 } from "../types";
 import { StudioLogo } from "./Icons";
 import { SettingsModal } from "./SettingsModal";
@@ -866,6 +868,29 @@ describe("SettingsModal & StudioLogo", () => {
       expect(model.label).toMatch(/\((?:[^)]*\d[^)]*)\)$/);
       expect(model.hint.length).toBeGreaterThan(10);
     }
+  });
+
+  it("formats updater download sizes and respects skipped update versions", () => {
+    expect(formatUpdateBytes(0)).toBe("0 B");
+    expect(formatUpdateBytes(512 * 1024)).toBe("512 KB");
+    expect(formatUpdateBytes(24.5 * 1024 * 1024)).toBe("24.5 MB");
+
+    const info = {
+      updateAvailable: true,
+      currentVersion: "0.1.9",
+      latestVersion: "0.1.10",
+      tagName: "v0.1.10",
+      releaseUrl: "https://example.com",
+      downloadUrl: "native-updater",
+      assetName: "Signed Tauri Update",
+      assetSize: 0,
+      notes: "Bug fixes",
+    };
+    expect(shouldPromptUpdateModal(info, "")).toBe(true);
+    expect(shouldPromptUpdateModal(info, "0.1.10")).toBe(false);
+    expect(shouldPromptUpdateModal(info, "v0.1.10")).toBe(false);
+    expect(shouldPromptUpdateModal(info, "0.1.9")).toBe(true);
+    expect(shouldPromptUpdateModal({ ...info, updateAvailable: false }, "")).toBe(false);
   });
 });
 

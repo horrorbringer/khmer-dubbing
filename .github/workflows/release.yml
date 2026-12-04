@@ -58,17 +58,27 @@ jobs:
 
       - name: Install frontend dependencies and build NSIS installer
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           cd app
           npm ci
-          npm run tauri build -- --bundles nsis
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY not set; building without updater signature."
+            npm run tauri build -- --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          } else {
+            npm run tauri build -- --bundles nsis
+          }
 
       - name: Publish Windows Release Assets
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             app/src-tauri/target/release/bundle/nsis/*-setup.exe
+            app/src-tauri/target/release/bundle/nsis/*-setup.exe.sig
 
   build-macos:
     runs-on: macos-latest
@@ -98,17 +108,28 @@ jobs:
           touch app/src-tauri/runtime/.keep
 
       - name: Install frontend dependencies and build macOS DMG
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           cd app
           npm ci
-          npm run tauri build -- --bundles dmg
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY not set; building without updater signature."
+            npm run tauri build -- --bundles dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          else
+            npm run tauri build -- --bundles dmg,app
+          fi
 
       - name: Publish macOS Release Assets
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             app/src-tauri/target/release/bundle/dmg/*.dmg
+            app/src-tauri/target/release/bundle/macos/*.app.tar.gz
+            app/src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
 
   build-linux:
     runs-on: ubuntu-22.04
@@ -147,15 +168,97 @@ jobs:
           touch app/src-tauri/runtime/.keep
 
       - name: Install frontend dependencies and build Linux packages
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           cd app
           npm ci
-          npm run tauri build -- --bundles deb,appimage
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY not set; building without updater signature."
+            npm run tauri build -- --bundles deb,appimage --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          else
+            npm run tauri build -- --bundles deb,appimage
+          fi
 
       - name: Publish Linux Release Assets
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             app/src-tauri/target/release/bundle/deb/*.deb
             app/src-tauri/target/release/bundle/appimage/*.AppImage
+            app/src-tauri/target/release/bundle/appimage/*.AppImage.sig
+
+  publish-updater-manifest:
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Build and upload Tauri updater latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          version = tag.lstrip("v")
+
+          release_json = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+              text=True,
+          )
+          release = json.loads(release_json)
+          assets = release.get("assets", [])
+          by_name = {a["name"]: a["browser_download_url"] for a in assets}
+
+          def read_sig(sig_name: str) -> str:
+              url = by_name.get(sig_name)
+              if not url:
+                  return ""
+              req = urllib.request.Request(url, headers={"User-Agent": "khmer-dub-release"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return resp.read().decode("utf-8").strip()
+
+          platforms = {}
+          for name, url in by_name.items():
+              if name.endswith("-setup.exe") and f"{name}.sig" in by_name:
+                  sig = read_sig(f"{name}.sig")
+                  if sig:
+                      platforms["windows-x86_64"] = {"signature": sig, "url": url}
+              elif name.endswith(".AppImage") and f"{name}.sig" in by_name:
+                  sig = read_sig(f"{name}.sig")
+                  if sig:
+                      platforms["linux-x86_64"] = {"signature": sig, "url": url}
+              elif name.endswith(".app.tar.gz") and f"{name}.sig" in by_name:
+                  sig = read_sig(f"{name}.sig")
+                  if sig:
+                      platforms["darwin-aarch64"] = {"signature": sig, "url": url}
+                      platforms["darwin-x86_64"] = {"signature": sig, "url": url}
+
+          if not platforms:
+              print("No signed updater assets found; skipping latest.json upload.")
+              raise SystemExit(0)
+
+          manifest = {
+              "version": version,
+              "notes": (release.get("body") or f"Khmer Dub Studio {tag}").strip(),
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+
+          subprocess.check_call(["gh", "release", "upload", tag, "latest.json", "--clobber"])
+          print("Uploaded latest.json with platforms:", sorted(platforms.keys()))
+          PY

@@ -3,9 +3,9 @@ export function StudioLogo({ size = 26 }: { size?: number }) {
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
       <defs>
         <linearGradient id="kds-grad" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#2563EB" />
-          <stop offset="45%" stopColor="#1677FF" />
-          <stop offset="100%" stopColor="#0B1B44" />
+          <stop offset="0%" stopColor="#1c1c20" />
+          <stop offset="55%" stopColor="#111113" />
+          <stop offset="100%" stopColor="#09090b" />
         </linearGradient>
         <radialGradient
           id="kds-glow"
@@ -13,27 +13,27 @@ export function StudioLogo({ size = 26 }: { size?: number }) {
           cy="0"
           r="1"
           gradientUnits="userSpaceOnUse"
-          gradientTransform="translate(28 22) rotate(45) scale(36)"
+          gradientTransform="translate(32 24) rotate(90) scale(30)"
         >
-          <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.32" />
-          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
+          <stop offset="0%" stopColor="#FAB283" stopOpacity="0.18" />
+          <stop offset="100%" stopColor="#FAB283" stopOpacity="0" />
         </radialGradient>
         <linearGradient id="kds-gold" x1="32" y1="16" x2="32" y2="50" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FEF08A" />
-          <stop offset="45%" stopColor="#FBBF24" />
-          <stop offset="100%" stopColor="#F59E0B" />
+          <stop offset="0%" stopColor="#FDD2B5" />
+          <stop offset="50%" stopColor="#FAB283" />
+          <stop offset="100%" stopColor="#E08B55" />
         </linearGradient>
       </defs>
-      <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#kds-grad)" />
-      <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#kds-glow)" />
-      <rect x="3" y="3" width="58" height="58" rx="13.5" stroke="#ffffff" strokeOpacity="0.22" strokeWidth="1" />
-      <path d="M20.5 17 L48.5 32 L20.5 47 Z" fill="#ffffff" fillOpacity="0.14" />
-      <rect x="15.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#ffffff" />
-      <rect x="22.625" y="21.5" width="4.25" height="23" rx="2.125" fill="#ffffff" />
+      <rect x="2.5" y="2.5" width="59" height="59" rx="13" fill="url(#kds-grad)" />
+      <rect x="2.5" y="2.5" width="59" height="59" rx="13" fill="url(#kds-glow)" />
+      <rect x="3" y="3" width="58" height="58" rx="12.5" stroke="#3F3F46" strokeOpacity="0.85" strokeWidth="1.2" />
+      <path d="M20.5 17 L48.5 32 L20.5 47 Z" fill="#FAB283" fillOpacity="0.1" />
+      <rect x="15.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#A1A1AA" />
+      <rect x="22.625" y="21.5" width="4.25" height="23" rx="2.125" fill="#EDEDED" />
       <rect x="29.875" y="16.25" width="4.25" height="33.5" rx="2.125" fill="url(#kds-gold)" />
-      <rect x="37.125" y="21.5" width="4.25" height="23" rx="2.125" fill="#ffffff" />
-      <rect x="44.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#ffffff" />
-      <path d="M32 10.2 L33.7 12.6 L32 14.3 L30.3 12.6 Z" fill="#FDE047" />
+      <rect x="37.125" y="21.5" width="4.25" height="23" rx="2.125" fill="#EDEDED" />
+      <rect x="44.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#A1A1AA" />
+      <path d="M32 10.2 L33.7 12.6 L32 14.3 L30.3 12.6 Z" fill="#FAB283" />
     </svg>
   );
 }

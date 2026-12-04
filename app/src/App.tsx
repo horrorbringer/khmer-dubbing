@@ -62,9 +62,13 @@ import {
   theme as antdTheme,
 } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check as checkNativeUpdate, type Update as NativeUpdate } from "@tauri-apps/plugin-updater";
+import appPackageJson from "../package.json";
 import { BatchQueueDrawer } from "./components/BatchQueueDrawer";
 import { GlossaryModal } from "./components/GlossaryModal";
 import { StudioLogo } from "./components/Icons";
@@ -111,6 +115,7 @@ import {
   DEFAULT_STUDIO_TOOL_SETTINGS,
   EDGE_VOICES,
   LLM_PROVIDER_DEFAULTS,
+  SKIPPED_UPDATE_STORAGE_KEY,
   SOURCE_LANGUAGES,
   STAGES,
   autoFixTimingOverlaps,
@@ -123,6 +128,7 @@ import {
   findAndReplaceKhmerText,
   formatElapsedSec,
   formatTimecode,
+  formatUpdateBytes,
   getBaseName,
   getFastLineIndices,
   getSegmentWarning,
@@ -139,6 +145,7 @@ import {
   resolveSpeakerVoicesFromGenders,
   saveVoiceProfiles,
   saveStudioToolDefaults,
+  shouldPromptUpdateModal,
   splitTextNearRatio,
 } from "./types";
 
@@ -264,9 +271,22 @@ export default function App() {
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
+  const [appVersion, setAppVersion] = useState<string>(appPackageJson.version || "0.1.10");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateProgressPct, setUpdateProgressPct] = useState<number | null>(null);
+  const [updateDownloadedBytes, setUpdateDownloadedBytes] = useState(0);
+  const [updateTotalBytes, setUpdateTotalBytes] = useState(0);
+  const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string>(() => {
+    try {
+      return localStorage.getItem(SKIPPED_UPDATE_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const nativeUpdateRef = useRef<NativeUpdate | null>(null);
   const [showSpeakerBar, setShowSpeakerBar] = useState(false);
   const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>(() => {
     try {
@@ -828,9 +848,13 @@ export default function App() {
       })
       .catch(() => {});
 
-    void invoke<UpdateInfo>("check_for_updates")
-      .then((info) => setUpdateInfo(info))
+    void getVersion()
+      .then((ver) => {
+        if (ver) setAppVersion(ver);
+      })
       .catch(() => {});
+
+    void performUpdateCheck(true);
 
     const unlistenSetup = listen<SetupEvent>("setup-progress", (event) => {
       setSetupLogs((prev) => [...prev.slice(-150), event.payload.message]);
@@ -1993,30 +2017,147 @@ export default function App() {
     await invoke("reveal_in_explorer", { path });
   }
 
-  async function handleCheckForUpdates() {
-    setCheckingUpdate(true);
-    setErrorMsg("");
+  async function performUpdateCheck(silent: boolean) {
+    if (!silent) {
+      setCheckingUpdate(true);
+      setErrorMsg("");
+    }
     try {
+      let currentVer = appVersion;
+      try {
+        const v = await getVersion();
+        if (v) {
+          currentVer = v;
+          setAppVersion(v);
+        }
+      } catch {
+        // Fallback to package.json version when running in browser dev/test
+      }
+
+      // 1. Prefer official signed Tauri v2 updater (latest.json)
+      try {
+        const nativeUpdate = await checkNativeUpdate();
+        if (nativeUpdate) {
+          nativeUpdateRef.current = nativeUpdate;
+          const info: UpdateInfo = {
+            updateAvailable: true,
+            currentVersion: nativeUpdate.currentVersion || currentVer,
+            latestVersion: nativeUpdate.version,
+            tagName: `v${nativeUpdate.version}`,
+            releaseUrl: "https://github.com/horrorbringer/khmer-dubbing/releases/latest",
+            downloadUrl: "native-updater",
+            assetName: "Signed Tauri Update",
+            assetSize: 0,
+            notes: nativeUpdate.body || "",
+          };
+          setUpdateInfo(info);
+          if (!silent || shouldPromptUpdateModal(info, skippedUpdateVersion)) {
+            setShowUpdateModal(true);
+          }
+          if (!silent) {
+            setStatusLabel(`Update available: v${info.latestVersion}`);
+          }
+          return;
+        }
+        nativeUpdateRef.current = null;
+        const upToDate: UpdateInfo = {
+          updateAvailable: false,
+          currentVersion: currentVer,
+          latestVersion: currentVer,
+          tagName: `v${currentVer}`,
+          releaseUrl: "https://github.com/horrorbringer/khmer-dubbing/releases/latest",
+          downloadUrl: "",
+          assetName: "",
+          assetSize: 0,
+          notes: "",
+        };
+        setUpdateInfo(upToDate);
+        if (!silent) {
+          setStatusLabel(`Up to date (v${currentVer})`);
+        }
+        return;
+      } catch {
+        // Native updater manifest (latest.json) not published yet or unavailable;
+        // gracefully fall back to GitHub Releases API check.
+        nativeUpdateRef.current = null;
+      }
+
+      // 2. Fallback: legacy GitHub Releases check
       const info = await invoke<UpdateInfo>("check_for_updates");
       setUpdateInfo(info);
-      setStatusLabel(
-        info.updateAvailable
-          ? `Update available: v${info.latestVersion}`
-          : `Up to date (v${info.currentVersion})`,
-      );
+      if (info.updateAvailable && (!silent || shouldPromptUpdateModal(info, skippedUpdateVersion))) {
+        setShowUpdateModal(true);
+      }
+      if (!silent) {
+        setStatusLabel(
+          info.updateAvailable
+            ? `Update available: v${info.latestVersion}`
+            : `Up to date (v${info.currentVersion})`,
+        );
+      }
     } catch (err) {
-      setErrorMsg(`Update check failed: ${String(err)}`);
+      if (!silent) {
+        setErrorMsg(`Update check failed: ${String(err)}`);
+      }
     } finally {
-      setCheckingUpdate(false);
+      if (!silent) {
+        setCheckingUpdate(false);
+      }
     }
+  }
+
+  async function handleCheckForUpdates() {
+    await performUpdateCheck(false);
+  }
+
+  function handleSkipUpdateVersion(version: string) {
+    const cleaned = version.trim().replace(/^v/i, "");
+    setSkippedUpdateVersion(cleaned);
+    try {
+      localStorage.setItem(SKIPPED_UPDATE_STORAGE_KEY, cleaned);
+    } catch {
+      // ignore storage errors
+    }
+    setShowUpdateModal(false);
   }
 
   async function handleInstallUpdate() {
     if (!updateInfo?.downloadUrl || installingUpdate) return;
     setInstallingUpdate(true);
     setErrorMsg("");
-    setStatusLabel(`Downloading v${updateInfo.latestVersion} installer...`);
+    setUpdateProgressPct(0);
+    setUpdateDownloadedBytes(0);
+    setUpdateTotalBytes(0);
+    setStatusLabel(`Downloading v${updateInfo.latestVersion} update...`);
     try {
+      const nativeUpdate = nativeUpdateRef.current;
+      if (nativeUpdate) {
+        let downloaded = 0;
+        let total = 0;
+        await nativeUpdate.downloadAndInstall((event) => {
+          if (event.event === "Started") {
+            total = event.data.contentLength ?? 0;
+            setUpdateTotalBytes(total);
+            setUpdateProgressPct(0);
+          } else if (event.event === "Progress") {
+            downloaded += event.data.chunkLength;
+            setUpdateDownloadedBytes(downloaded);
+            if (total > 0) {
+              const pct = Math.min(99, Math.round((downloaded / total) * 100));
+              setUpdateProgressPct(pct);
+              setStatusLabel(`Downloading v${updateInfo.latestVersion}... ${pct}%`);
+            }
+          } else if (event.event === "Finished") {
+            setUpdateProgressPct(100);
+            setStatusLabel(`Installing v${updateInfo.latestVersion} & restarting...`);
+          }
+        });
+        await relaunch();
+        return;
+      }
+
+      // Fallback: download installer binary & launch it (app exits cleanly after 400ms)
+      setUpdateProgressPct(null);
       await invoke<string>("download_and_launch_update", {
         url: updateInfo.downloadUrl,
         filename: updateInfo.assetName || null,
@@ -2024,6 +2165,7 @@ export default function App() {
       setStatusLabel(`Launched installer v${updateInfo.latestVersion}`);
     } catch (err) {
       setErrorMsg(`Update install failed: ${String(err)}`);
+      setUpdateProgressPct(null);
     } finally {
       setInstallingUpdate(false);
     }
@@ -3082,7 +3224,7 @@ export default function App() {
                   icon={<CloudDownloadOutlined />}
                   type="primary"
                   ghost
-                  onClick={() => openSettings("runtime")}
+                  onClick={() => setShowUpdateModal(true)}
                   aria-label={`Update to v${updateInfo.latestVersion}`}
                 />
               </Tooltip>
@@ -4701,12 +4843,114 @@ export default function App() {
             setShowSettingsModal(false);
             setShowSetupWizard(true);
           }}
+          appVersion={appVersion}
           updateInfo={updateInfo}
           checkingUpdate={checkingUpdate}
           installingUpdate={installingUpdate}
+          updateProgressPct={updateProgressPct}
+          updateDownloadedBytes={updateDownloadedBytes}
+          updateTotalBytes={updateTotalBytes}
           onCheckForUpdates={() => void handleCheckForUpdates()}
           onInstallUpdate={() => void handleInstallUpdate()}
         />
+
+        {/* NATIVE UPDATE AVAILABLE MODAL */}
+        <Modal
+          open={showUpdateModal && Boolean(updateInfo?.updateAvailable)}
+          onCancel={() => {
+            if (!installingUpdate) setShowUpdateModal(false);
+          }}
+          closable={!installingUpdate}
+          maskClosable={!installingUpdate}
+          width={480}
+          title={
+            <Space size={10} align="center">
+              <StudioLogo size={24} />
+              <span>Update Available</span>
+              {updateInfo && (
+                <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                  v{updateInfo.currentVersion || appVersion} → v{updateInfo.latestVersion}
+                </Tag>
+              )}
+            </Space>
+          }
+          footer={
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <Button
+                type="text"
+                size="small"
+                disabled={installingUpdate}
+                onClick={() =>
+                  updateInfo?.latestVersion &&
+                  handleSkipUpdateVersion(updateInfo.latestVersion)
+                }
+              >
+                Skip v{updateInfo?.latestVersion}
+              </Button>
+              <Space size={8}>
+                <Button
+                  disabled={installingUpdate}
+                  onClick={() => setShowUpdateModal(false)}
+                >
+                  Later
+                </Button>
+                <Button
+                  type="primary"
+                  icon={<CloudDownloadOutlined />}
+                  loading={installingUpdate}
+                  disabled={!updateInfo?.downloadUrl}
+                  onClick={() => void handleInstallUpdate()}
+                >
+                  {installingUpdate ? "Updating..." : "Update & Restart"}
+                </Button>
+              </Space>
+            </div>
+          }
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+              A newer version of <strong>Khmer Dub Studio</strong> is ready to install.
+              {nativeUpdateRef.current
+                ? " The signed update will download in the background and restart automatically."
+                : " The installer will download and launch automatically."}
+            </Typography.Text>
+
+            {installingUpdate && (
+              <div>
+                <Progress
+                  percent={
+                    updateProgressPct !== null
+                      ? Math.min(100, Math.max(0, Math.round(updateProgressPct)))
+                      : 100
+                  }
+                  status="active"
+                  size="small"
+                />
+                <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                  {updateTotalBytes > 0
+                    ? `${formatUpdateBytes(updateDownloadedBytes)} / ${formatUpdateBytes(updateTotalBytes)}`
+                    : statusLabel}
+                </Typography.Text>
+              </div>
+            )}
+
+            {updateInfo?.notes && (
+              <div
+                className="settings-release-notes"
+                style={{ maxHeight: 200, overflowY: "auto" }}
+              >
+                {updateInfo.notes}
+              </div>
+            )}
+          </div>
+        </Modal>
 
         {/* ANT DESIGN BATCH FOLDER QUEUE DRAWER */}
         <BatchQueueDrawer

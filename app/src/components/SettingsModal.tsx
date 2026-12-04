@@ -21,6 +21,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Progress,
   Segmented,
   Select,
   Space,
@@ -46,6 +47,7 @@ import {
   LLM_TONE_OPTIONS,
   SOURCE_LANGUAGES,
   createDefaultAsrCloudConfigs,
+  formatUpdateBytes,
 } from "../types";
 import { StudioLogo } from "./Icons";
 
@@ -135,6 +137,7 @@ interface SettingsModalProps {
   onLlmConfigChange: (updater: (prev: LlmConfig) => LlmConfig) => void;
 
   // Runtime & Updates
+  appVersion?: string;
   envStatus: EnvStatus | null;
   setupChecking: boolean;
   onRecheckEnv: () => void;
@@ -142,6 +145,9 @@ interface SettingsModalProps {
   updateInfo: UpdateInfo | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
+  updateProgressPct?: number | null;
+  updateDownloadedBytes?: number;
+  updateTotalBytes?: number;
   onCheckForUpdates: () => void;
   onInstallUpdate: () => void;
 }
@@ -228,12 +234,16 @@ export function SettingsModal({
   llmConfig,
   onLlmConfigChange,
   envStatus,
+  appVersion = "0.1.10",
   setupChecking,
   onRecheckEnv,
   onOpenSetupWizard,
   updateInfo,
   checkingUpdate,
   installingUpdate,
+  updateProgressPct = null,
+  updateDownloadedBytes = 0,
+  updateTotalBytes = 0,
   onCheckForUpdates,
   onInstallUpdate,
 }: SettingsModalProps) {
@@ -1237,7 +1247,7 @@ export function SettingsModal({
                     Khmer Dub Studio
                   </Typography.Text>
                   <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                    v{updateInfo?.currentVersion || "0.1.2"}
+                    v{updateInfo?.currentVersion || appVersion}
                   </Tag>
                   <Tag style={{ marginInlineEnd: 0 }}>LOCAL</Tag>
                 </Space>
@@ -1374,7 +1384,7 @@ export function SettingsModal({
               style={{ justifyContent: "space-between", width: "100%" }}
             >
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                Current: v{updateInfo?.currentVersion || "0.1.2"}
+                Current: v{updateInfo?.currentVersion || appVersion}
                 {updateInfo
                   ? updateInfo.updateAvailable
                     ? ` · New: v${updateInfo.latestVersion}`
@@ -1389,10 +1399,28 @@ export function SettingsModal({
                   loading={installingUpdate}
                   onClick={onInstallUpdate}
                 >
-                  Download &amp; Install v{updateInfo.latestVersion}
+                  {installingUpdate
+                    ? "Downloading..."
+                    : `Update & Restart (v${updateInfo.latestVersion})`}
                 </Button>
               )}
             </Space>
+
+            {installingUpdate && updateProgressPct !== null && (
+              <div style={{ marginTop: 8 }}>
+                <Progress
+                  percent={Math.min(100, Math.max(0, Math.round(updateProgressPct)))}
+                  size="small"
+                  status="active"
+                />
+                {updateTotalBytes > 0 && (
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    {formatUpdateBytes(updateDownloadedBytes)} /{" "}
+                    {formatUpdateBytes(updateTotalBytes)}
+                  </Typography.Text>
+                )}
+              </div>
+            )}
 
             {updateInfo?.updateAvailable && updateInfo.notes && (
               <div className="settings-release-notes">{updateInfo.notes}</div>

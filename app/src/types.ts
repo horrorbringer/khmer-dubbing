@@ -1364,3 +1364,30 @@ export function saveVoiceProfiles(profiles: VoiceCastProfile[]): void {
     // ignore storage errors
   }
 }
+
+export const SKIPPED_UPDATE_STORAGE_KEY = "khmer-dub-skipped-update";
+
+export function formatUpdateBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+export function shouldPromptUpdateModal(
+  info: UpdateInfo | null,
+  skippedVersion: string,
+): boolean {
+  if (!info || !info.updateAvailable) return false;
+  const latest = (info.latestVersion || "").trim().replace(/^v/i, "");
+  const skipped = (skippedVersion || "").trim().replace(/^v/i, "");
+  if (!latest) return false;
+  return latest !== skipped;
+}
