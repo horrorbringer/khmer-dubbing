@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -74,6 +75,16 @@ def ensure_diarization_models(
     return seg_model, emb_model
 
 
+
+
+def _num_threads() -> int:
+    """Pick a sensible ONNX Runtime CPU thread count for diarization models."""
+    try:
+        return max(1, min(8, (os.cpu_count() or 2)))
+    except Exception:
+        return 2
+
+
 def _create_diarizer(
     seg_model: Path,
     emb_model: Path,
@@ -87,13 +98,17 @@ def _create_diarizer(
         num_clusters=num_speakers if num_speakers and num_speakers > 0 else -1,
         threshold=threshold,
     )
+    threads = _num_threads()
     config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
                 model=str(seg_model)
-            )
+            ),
+            num_threads=threads,
         ),
-        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(emb_model)),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(emb_model), num_threads=threads
+        ),
         clustering=clustering,
         min_duration_on=0.2,
         min_duration_off=0.5,
@@ -103,13 +118,33 @@ def _create_diarizer(
     return sherpa_onnx.OfflineSpeakerDiarization(config)
 
 
+def _create_embedding_extractor(emb_model: Path) -> Any:
+    """Create a standalone sherpa_onnx speaker-embedding extractor."""
+    import sherpa_onnx
+
+    config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+        model=str(emb_model), num_threads=_num_threads()
+    )
+    if not config.validate():
+        raise ValueError("Invalid sherpa-onnx speaker embedding configuration.")
+    return sherpa_onnx.SpeakerEmbeddingExtractor(config)
+
+
 def diarize_audio(
     audio_path: Path,
     num_speakers: int | None = None,
-    threshold: float = 0.5,
+    threshold: float = 0.65,
     models_dir: Path = DEFAULT_MODELS_DIR,
+    refine: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run local speaker diarization on a 16 kHz mono WAV file."""
+    """Run local speaker diarization on a 16 kHz mono WAV file.
+
+    Returns time-sorted turns ``{"start", "end", "speaker"}``. When ``refine`` is
+    enabled the raw sherpa-onnx clustering is post-processed with a gender-aware
+    pass (pitch + speaker embeddings) that splits mixed male/female clusters,
+    re-assigns outlier chunks, and merges over-split speakers; refined turns also
+    carry a speaker-level ``"gender"`` field ("male"/"female") when known.
+    """
     if not audio_path.is_file():
         raise FileNotFoundError(f"Input audio file not found: {audio_path}")
 
@@ -122,7 +157,7 @@ def diarize_audio(
         threshold=threshold,
     )
     result = diarizer.process(samples).sort_by_start_time()
-    return [
+    turns = [
         {
             "start": round(float(seg.start), 3),
             "end": round(float(seg.end), 3),
@@ -130,6 +165,41 @@ def diarize_audio(
         }
         for seg in result
     ]
+    if not refine or not turns:
+        return turns
+
+    try:
+        extractor = _create_embedding_extractor(emb_model)
+    except Exception as exc:  # pragma: no cover - depends on local runtime
+        print(
+            f"[diarize] Speaker refinement skipped (embedding model unavailable: {exc}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return turns
+
+    def _embed(chunk: np.ndarray) -> np.ndarray | None:
+        stream = extractor.create_stream()
+        stream.accept_waveform(16000, np.ascontiguousarray(chunk, dtype=np.float32))
+        stream.input_finished()
+        if not extractor.is_ready(stream):
+            return None
+        return np.asarray(extractor.compute(stream), dtype=np.float32)
+
+    try:
+        return refine_speaker_turns(
+            samples,
+            turns,
+            embed_fn=_embed,
+            num_speakers=num_speakers,
+        )
+    except Exception as exc:  # never let refinement break the pipeline
+        print(
+            f"[diarize] Speaker refinement failed ({exc}); using raw diarization.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return turns
 
 
 def assign_speakers(
@@ -172,40 +242,72 @@ def assign_speakers(
     return updated
 
 
-def estimate_pitch_hz(
+def speaker_genders_from_turns(speaker_turns: list[dict[str, Any]]) -> dict[str, str]:
+    """Collect speaker-level gender labels emitted by refined diarization turns."""
+    genders: dict[str, str] = {}
+    for turn in speaker_turns:
+        gender = turn.get("gender")
+        if gender in ("male", "female"):
+            genders[str(turn["speaker"])] = str(gender)
+    return genders
+
+
+# --------------------------------------------------------------------------- #
+# Pitch (F0) estimation
+# --------------------------------------------------------------------------- #
+
+PITCH_FMIN_HZ = 65.0
+PITCH_FMAX_HZ = 350.0
+
+
+def _yin_f0_track(
     samples: np.ndarray,
     sample_rate: int = 16000,
-    fmin: float = 75.0,
-    fmax: float = 350.0,
-) -> float | None:
-    """Estimate median fundamental pitch (F0 in Hz) of voiced speech via YIN."""
-    if samples.size < 1024 or sample_rate <= 0:
-        return None
-    clipped = samples[: int(15 * sample_rate)].astype(np.float32, copy=False)
-    peak = float(np.max(np.abs(clipped)))
-    if peak < 1e-4:
-        return None
+    fmin: float = PITCH_FMIN_HZ,
+    fmax: float = PITCH_FMAX_HZ,
+    max_frames: int = 1200,
+) -> np.ndarray:
+    """Return per-frame F0 values (Hz) of voiced frames using the YIN algorithm.
 
-    rms_thresh = max(0.008, peak * 0.08)
-    window = 512
+    Frames are spread evenly over the whole signal (capped at ``max_frames``) so
+    long inputs are represented fairly instead of only their first seconds.
+    """
+    if samples.size < 1024 or sample_rate <= 0:
+        return np.zeros(0, dtype=np.float64)
+    x = samples.astype(np.float32, copy=False)
+    if float(np.max(np.abs(x))) < 1e-4:
+        return np.zeros(0, dtype=np.float64)
+
+    window = int(round(0.032 * sample_rate))
     min_lag = max(2, int(sample_rate / fmax))
-    max_lag = min(window - 2, int(sample_rate / fmin))
+    max_lag = min(window - 2, int(np.ceil(sample_rate / fmin)))
     frame_len = window + max_lag
-    hop = 256
-    if clipped.size < frame_len or min_lag >= max_lag:
-        return None
+    hop = max(1, window // 2)
+    if x.size < frame_len or min_lag >= max_lag:
+        return np.zeros(0, dtype=np.float64)
+
+    starts = np.arange(0, x.size - frame_len + 1, hop)
+    if starts.size > max_frames:
+        starts = starts[np.linspace(0, starts.size - 1, max_frames).astype(int)]
+
+    # Energy gate relative to the loud part of this signal (robust to clicks).
+    rms = np.array(
+        [float(np.sqrt(np.mean(np.square(x[s : s + window], dtype=np.float64)))) for s in starts]
+    )
+    loud = float(np.percentile(rms, 90)) if rms.size else 0.0
+    rms_thresh = max(0.004, 0.2 * loud)
 
     f0_values: list[float] = []
     idx = np.arange(1, max_lag + 1, dtype=np.float64)
-    for start in range(0, clipped.size - frame_len + 1, hop):
-        frame = clipped[start : start + frame_len]
+    for start, frame_rms in zip(starts, rms):
+        if frame_rms < rms_thresh:
+            continue
+        frame = x[start : start + frame_len].astype(np.float64)
         frame = frame - float(np.mean(frame))
         a = frame[:window]
-        if float(np.sqrt(np.mean(a * a))) < rms_thresh:
-            continue
 
         a_sq = float(np.dot(a, a))
-        cs = np.concatenate(([0.0], np.cumsum(frame * frame, dtype=np.float64)))
+        cs = np.concatenate(([0.0], np.cumsum(frame * frame)))
         b_sq = cs[window:] - cs[:-window]
         xcorr = np.correlate(frame, a, mode="valid")
         d = np.maximum(0.0, a_sq + b_sq - 2.0 * xcorr)
@@ -217,29 +319,63 @@ def estimate_pitch_hz(
         cmndf[1:][valid] = d[1:][valid] * idx[valid] / rsum[valid]
 
         search = cmndf[min_lag : max_lag + 1]
-        below = np.flatnonzero(search < 0.22)
+        below = np.flatnonzero(search < 0.2)
         if below.size > 0:
             tau = int(below[0]) + min_lag
             while tau + 1 <= max_lag and cmndf[tau + 1] < cmndf[tau]:
                 tau += 1
         else:
             best = int(np.argmin(search))
-            if search[best] >= 0.35:
+            if search[best] >= 0.3:
                 continue
             tau = best + min_lag
 
+        tau_f = float(tau)
         if min_lag < tau < max_lag:
             denom = 2.0 * (2.0 * cmndf[tau] - cmndf[tau - 1] - cmndf[tau + 1])
             if abs(denom) > 1e-12:
-                tau = tau + (cmndf[tau - 1] - cmndf[tau + 1]) / denom
+                tau_f = tau + (cmndf[tau - 1] - cmndf[tau + 1]) / denom
 
-        f0 = sample_rate / float(tau)
+        f0 = sample_rate / tau_f
         if fmin <= f0 <= fmax:
             f0_values.append(f0)
+    return np.asarray(f0_values, dtype=np.float64)
 
-    if len(f0_values) < 5:
+
+def _robust_pitch_from_track(f0_values: np.ndarray, min_frames: int = 5) -> float | None:
+    """Robust median F0 with octave-error correction and outlier trimming."""
+    if f0_values.size < min_frames:
         return None
-    return float(np.median(f0_values))
+    log_f0 = np.log2(f0_values)
+    center = float(np.median(log_f0))
+    # Fold octave jumps (pitch-halving/doubling errors) back towards the center.
+    diff = log_f0 - center
+    log_f0 = np.where(np.abs(diff - 1.0) < 0.3, log_f0 - 1.0, log_f0)
+    log_f0 = np.where(np.abs(diff + 1.0) < 0.3, log_f0 + 1.0, log_f0)
+    center = float(np.median(log_f0))
+    kept = log_f0[np.abs(log_f0 - center) < 0.5]
+    if kept.size < min_frames:
+        return None
+    return float(2.0 ** np.median(kept))
+
+
+def estimate_pitch_hz(
+    samples: np.ndarray,
+    sample_rate: int = 16000,
+    fmin: float = PITCH_FMIN_HZ,
+    fmax: float = PITCH_FMAX_HZ,
+) -> float | None:
+    """Estimate the robust median fundamental pitch (F0 in Hz) of voiced speech."""
+    track = _yin_f0_track(samples, sample_rate=sample_rate, fmin=fmin, fmax=fmax)
+    return _robust_pitch_from_track(track)
+
+
+def _pitch_gender_logit(pitch_hz: float | None) -> float:
+    """Soft gender evidence from pitch: >0 favours female, <0 favours male."""
+    if pitch_hz is None or pitch_hz <= 0:
+        return 0.0
+    value = (np.log2(pitch_hz) - np.log2(DEFAULT_GENDER_PITCH_THRESHOLD_HZ)) / 0.12
+    return float(np.clip(value, -4.0, 4.0))
 
 
 def classify_gender_from_pitch(
@@ -257,27 +393,37 @@ def detect_speaker_pitches(
     segments: list[dict[str, Any]],
     sample_rate: int = 16000,
 ) -> dict[str, float]:
-    """Estimate median pitch (Hz) per speaker label from a 16 kHz mono WAV."""
+    """Estimate robust median pitch (Hz) per speaker label from a 16 kHz mono WAV.
+
+    F0 frames are tracked per segment (each segment contributes evenly spread
+    frames) and pooled per speaker, so a speaker's pitch reflects all of their
+    speech rather than only the first few seconds.
+    """
     if not audio_path.is_file() or not segments:
         return {}
     samples = load_pcm16_mono_wav(audio_path, expected_rate=sample_rate)
     if samples.size == 0:
         return {}
 
-    slices_by_speaker: dict[str, list[np.ndarray]] = {}
+    tracks_by_speaker: dict[str, list[np.ndarray]] = {}
     for seg in segments:
         spk = str(seg.get("speaker") or "SPEAKER_00")
         start_idx = max(0, int(round(float(seg.get("start", 0.0)) * sample_rate)))
         end_idx = min(samples.size, int(round(float(seg.get("end", 0.0)) * sample_rate)))
-        if end_idx > start_idx:
-            slices_by_speaker.setdefault(spk, []).append(samples[start_idx:end_idx])
+        if end_idx - start_idx < 1024:
+            continue
+        seconds = (end_idx - start_idx) / sample_rate
+        track = _yin_f0_track(
+            samples[start_idx:end_idx],
+            sample_rate=sample_rate,
+            max_frames=max(40, int(seconds * 20)),
+        )
+        if track.size:
+            tracks_by_speaker.setdefault(spk, []).append(track)
 
     pitches: dict[str, float] = {}
-    for spk, chunks in slices_by_speaker.items():
-        if not chunks:
-            continue
-        combined = np.concatenate(chunks)
-        pitch_hz = estimate_pitch_hz(combined, sample_rate=sample_rate)
+    for spk, tracks in tracks_by_speaker.items():
+        pitch_hz = _robust_pitch_from_track(np.concatenate(tracks))
         if pitch_hz is not None:
             pitches[spk] = round(pitch_hz, 1)
     return pitches
@@ -296,3 +442,525 @@ def detect_speaker_genders(
         if gender is not None:
             genders[spk] = gender
     return genders
+
+
+# --------------------------------------------------------------------------- #
+# Gender-aware speaker refinement
+# --------------------------------------------------------------------------- #
+
+UNIT_TARGET_SECONDS = 2.0  # long turns are cut into ~2 s analysis units
+UNIT_MIN_SECONDS = 1.0
+EMBED_MIN_SECONDS = 0.6
+STRONG_GENDER_LOGIT = 1.8  # |logit| above this = confident gender for a unit
+SPLIT_GENDER_LOGIT = 1.2  # |logit| for detecting mixed male+female clusters
+SPLIT_MAX_SIMILARITY = 0.60  # only split by gender when embeddings also differ
+JOIN_SIMILARITY = 0.45  # min cosine sim to move a unit into an existing speaker
+REASSIGN_MARGIN = 0.12  # cosine-sim margin required to re-assign a unit
+REASSIGN_UNCONDITIONAL_SIM = 0.70  # strong same-speaker match overrides noisy pitch
+MERGE_SIMILARITY = 0.58  # same-gender speakers above this centroid sim are merged
+SAME_SPEAKER_SIMILARITY = 0.70  # unambiguous same-speaker centroid sim (overrides noisy pitch)
+MIN_SPEAKER_SECONDS = 1.0  # floor for folding tiny noise clusters
+MAX_AUTO_SPEAKERS = 6  # cap auto-detected speakers to avoid 15+ ghost speakers
+MAX_AUTO_PER_GENDER = 4  # cap same-gender auto speakers (merges closest same-gender pairs)
+
+
+def _cos(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.dot(a, b))
+
+
+def _normalize(vec: np.ndarray) -> np.ndarray | None:
+    norm = float(np.linalg.norm(vec))
+    if not np.isfinite(norm) or norm < 1e-8:
+        return None
+    return (vec / norm).astype(np.float32)
+
+
+def _split_turns_into_units(
+    turns: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Cut diarization turns into short analysis units (keeps label + turn id)."""
+    units: list[dict[str, Any]] = []
+    for turn_id, turn in enumerate(turns):
+        start = float(turn["start"])
+        end = float(turn["end"])
+        dur = end - start
+        if dur <= 0:
+            continue
+        pieces = max(1, int(round(dur / UNIT_TARGET_SECONDS)))
+        while pieces > 1 and dur / pieces < UNIT_MIN_SECONDS:
+            pieces -= 1
+        step = dur / pieces
+        for k in range(pieces):
+            u_start = start + k * step
+            u_end = end if k == pieces - 1 else start + (k + 1) * step
+            units.append(
+                {
+                    "start": u_start,
+                    "end": u_end,
+                    "dur": u_end - u_start,
+                    "label": str(turn["speaker"]),
+                    "turn": turn_id,
+                }
+            )
+    return units
+
+
+def _embedding_gender_logits(
+    embs: np.ndarray,
+    has_emb: np.ndarray,
+    pitch_hz: np.ndarray,
+    pitch_logits: np.ndarray,
+    pitch_weights: np.ndarray,
+) -> np.ndarray | None:
+    """Self-trained gender direction in speaker-embedding space.
+
+    Units whose pitch is unambiguous (and below 300 Hz to avoid octave-doubled
+    noise) act as pseudo-labels; the difference of the female/male embedding
+    means gives a direction that captures timbre (vocal tract) cues, which lets
+    ambiguous-pitch units (high male / low female voices, music-contaminated
+    pitch) be classified by how they actually sound.
+    """
+    plausible = (pitch_hz > 0.0) & (pitch_hz < 300.0)
+    conf = (
+        has_emb
+        & plausible
+        & (pitch_weights >= 0.5)
+        & (np.abs(pitch_logits) >= STRONG_GENDER_LOGIT)
+    )
+    fem = conf & (pitch_logits > 0)
+    mal = conf & (pitch_logits < 0)
+    if fem.sum() < 2 or mal.sum() < 2:
+        return None
+    mu_f = _normalize(embs[fem].mean(axis=0))
+    mu_m = _normalize(embs[mal].mean(axis=0))
+    if mu_f is None or mu_m is None or _cos(mu_f, mu_m) > 0.85:
+        return None
+    diff = (embs @ mu_f) - (embs @ mu_m)
+    logits = np.clip(6.0 * diff, -3.5, 3.5)
+    logits[~has_emb] = 0.0
+    return logits
+
+
+def refine_speaker_turns(
+    samples: np.ndarray,
+    turns: list[dict[str, Any]],
+    embed_fn: Any,
+    num_speakers: int | None = None,
+    sample_rate: int = 16000,
+) -> list[dict[str, Any]]:
+    """Gender-aware post-processing of raw diarization turns.
+
+    Steps:
+      1. Cut turns into ~2 s units; compute a speaker embedding and F0 per unit.
+      2. Score each unit's gender from pitch, plus a self-trained timbre
+         (embedding) direction when both genders are present.
+      3. Pull confidently opposite-gender units out of each speaker cluster
+         (into the closest same-gender speaker, or a new speaker).
+      4. Re-assign units that are clearly closer to another compatible speaker.
+      5. Merge over-split same-gender speakers and fold tiny speakers.
+      6. Relabel speakers by first appearance and rebuild contiguous turns,
+         tagging each turn with its speaker-level gender.
+    """
+    units = _split_turns_into_units(turns)
+    if not units:
+        return turns
+
+    n = len(units)
+    dim = 0
+    raw_embs: list[np.ndarray | None] = []
+    f0_tracks: list[np.ndarray] = []
+    for unit in units:
+        a = max(0, int(round(unit["start"] * sample_rate)))
+        b = min(samples.size, int(round(unit["end"] * sample_rate)))
+        chunk = samples[a:b]
+        emb = None
+        if chunk.size >= int(EMBED_MIN_SECONDS * sample_rate):
+            raw = embed_fn(chunk)
+            if raw is not None:
+                emb = _normalize(np.asarray(raw, dtype=np.float32))
+                if emb is not None:
+                    dim = emb.size
+        raw_embs.append(emb)
+        f0_tracks.append(
+            _yin_f0_track(chunk, sample_rate=sample_rate, max_frames=200)
+            if chunk.size
+            else np.zeros(0)
+        )
+
+    has_emb = np.array([e is not None for e in raw_embs], dtype=bool)
+    embs = np.zeros((n, max(dim, 1)), dtype=np.float32)
+    for i, emb in enumerate(raw_embs):
+        if emb is not None:
+            embs[i] = emb
+    durs = np.array([u["dur"] for u in units], dtype=np.float64)
+
+    # --- 2. gender evidence per unit ---------------------------------------
+    hop_seconds = 0.016
+    pitch_hz = np.array(
+        [_robust_pitch_from_track(t, min_frames=4) or 0.0 for t in f0_tracks]
+    )
+    voiced_sec = np.array([t.size * hop_seconds for t in f0_tracks])
+    pitch_logits = np.array([_pitch_gender_logit(p if p > 0 else None) for p in pitch_hz])
+    pitch_weights = np.clip(voiced_sec / 0.6, 0.0, 1.0)
+    emb_logits = _embedding_gender_logits(
+        embs, has_emb, pitch_hz, pitch_logits, pitch_weights
+    )
+    gender_logit = pitch_weights * pitch_logits
+    if emb_logits is not None:
+        gender_logit = gender_logit + 0.9 * emb_logits
+    gender_logit = np.clip(gender_logit, -5.0, 5.0)
+
+    labels = [u["label"] for u in units]
+    new_label_counter = [0]
+
+    def _new_label() -> str:
+        new_label_counter[0] += 1
+        return f"_NEW_{new_label_counter[0]:02d}"
+
+    def _stats() -> dict[str, dict[str, Any]]:
+        stats: dict[str, dict[str, Any]] = {}
+        for i, lab in enumerate(labels):
+            st = stats.setdefault(
+                lab, {"dur": 0.0, "g": 0.0, "emb": np.zeros(embs.shape[1]), "ew": 0.0}
+            )
+            st["dur"] += durs[i]
+            st["g"] += durs[i] * gender_logit[i]
+            if has_emb[i]:
+                st["emb"] = st["emb"] + durs[i] * embs[i]
+                st["ew"] += durs[i]
+        for st in stats.values():
+            st["gender_score"] = st["g"] / max(st["dur"], 1e-9)
+            st["centroid"] = _normalize(st["emb"]) if st["ew"] > 0 else None
+        return stats
+
+    def _gender_of(score: float, strong: float = 0.75) -> int:
+        if score >= strong:
+            return 1
+        if score <= -strong:
+            return -1
+        return 0
+
+    def _merge(src: str, dst: str) -> None:
+        for i in range(n):
+            if labels[i] == src:
+                labels[i] = dst
+
+    def _compatible(sa: dict[str, Any], sb: dict[str, Any]) -> bool:
+        ga, gb = _gender_of(sa["gender_score"]), _gender_of(sb["gender_score"])
+        return ga == 0 or gb == 0 or ga == gb
+
+    # --- 3a. split mixed male+female clusters (including 50/50 mixes) --------
+    for lab in sorted(set(labels)):
+        idxs = [i for i in range(n) if labels[i] == lab]
+        mal_idx = [i for i in idxs if gender_logit[i] <= -SPLIT_GENDER_LOGIT]
+        fem_idx = [i for i in idxs if gender_logit[i] >= SPLIT_GENDER_LOGIT]
+        if (
+            sum(durs[i] for i in mal_idx) < MIN_SPEAKER_SECONDS
+            or sum(durs[i] for i in fem_idx) < MIN_SPEAKER_SECONDS
+        ):
+            continue
+        c_m = (
+            _normalize(sum(durs[i] * embs[i] for i in mal_idx if has_emb[i]))
+            if any(has_emb[i] for i in mal_idx)
+            else None
+        )
+        c_f = (
+            _normalize(sum(durs[i] * embs[i] for i in fem_idx if has_emb[i]))
+            if any(has_emb[i] for i in fem_idx)
+            else None
+        )
+        # Only split if embeddings also show two distinct voices (not pitch drift).
+        if c_m is not None and c_f is not None and _cos(c_m, c_f) >= SPLIT_MAX_SIMILARITY:
+            continue
+        new_lab = _new_label()
+        # Keep the larger gender group under the original label, move the other.
+        move_female = sum(durs[i] for i in mal_idx) >= sum(durs[i] for i in fem_idx)
+        for i in idxs:
+            if i in fem_idx:
+                is_fem = True
+            elif i in mal_idx:
+                is_fem = False
+            elif has_emb[i] and c_m is not None and c_f is not None:
+                is_fem = _cos(embs[i], c_f) > _cos(embs[i], c_m)
+            else:
+                is_fem = gender_logit[i] > 0.0
+            if is_fem == move_female:
+                labels[i] = new_lab
+
+    # --- 3b. pull isolated opposite-gender units out of skewed clusters ------
+    stats = _stats()
+    cluster_gender = {lab: _gender_of(st["gender_score"]) for lab, st in stats.items()}
+    split_targets: dict[tuple[str, int], str] = {}
+    for i in range(n):
+        g_unit = 1 if gender_logit[i] >= STRONG_GENDER_LOGIT else (
+            -1 if gender_logit[i] <= -STRONG_GENDER_LOGIT else 0
+        )
+        g_cluster = cluster_gender.get(labels[i], 0)
+        if g_unit == 0 or g_cluster == 0 or g_unit == g_cluster:
+            continue
+        cur_c = stats[labels[i]]["centroid"]
+        if has_emb[i] and cur_c is not None and _cos(embs[i], cur_c) >= SPLIT_MAX_SIMILARITY:
+            continue
+        best_label, best_sim = None, -1.0
+        if has_emb[i]:
+            for lab, st in stats.items():
+                if lab == labels[i] or cluster_gender.get(lab, 0) != g_unit:
+                    continue
+                if st["centroid"] is None:
+                    continue
+                sim = _cos(embs[i], st["centroid"])
+                if sim > best_sim:
+                    best_label, best_sim = lab, sim
+        if best_label is not None and best_sim >= JOIN_SIMILARITY:
+            labels[i] = best_label
+        else:
+            key = (labels[i], g_unit)
+            if key not in split_targets:
+                split_targets[key] = _new_label()
+            labels[i] = split_targets[key]
+
+    # --- 4. merge unambiguous same-speaker fragments first -------------------
+    # High ERes2Net centroid similarity (>= 0.76) indicates the same physical
+    # speaker even if one short fragment had a noisy/octave-doubled pitch.
+    while True:
+        stats = _stats()
+        if len(stats) <= 1:
+            break
+        best_pair, best_sim = None, -2.0
+        keys = sorted(stats)
+        for ai in range(len(keys)):
+            for bi in range(ai + 1, len(keys)):
+                sa, sb = stats[keys[ai]], stats[keys[bi]]
+                if sa["centroid"] is None or sb["centroid"] is None:
+                    continue
+                sim = _cos(sa["centroid"], sb["centroid"])
+                if sim > best_sim:
+                    best_pair, best_sim = (keys[ai], keys[bi]), sim
+        if best_pair is None or best_sim < SAME_SPEAKER_SIMILARITY:
+            break
+        a_lab, b_lab = best_pair
+        if stats[a_lab]["dur"] >= stats[b_lab]["dur"]:
+            _merge(b_lab, a_lab)
+        else:
+            _merge(a_lab, b_lab)
+
+    # --- 5. re-assign clear outliers (k-means style, gender-aware) -----------
+    for _ in range(2):
+        stats = _stats()
+        moved = 0
+        for i in range(n):
+            if not has_emb[i] or durs[i] < UNIT_MIN_SECONDS:
+                continue
+            g_unit = 1 if gender_logit[i] >= STRONG_GENDER_LOGIT else (
+                -1 if gender_logit[i] <= -STRONG_GENDER_LOGIT else 0
+            )
+            cur = labels[i]
+            cur_c = stats[cur]["centroid"]
+            cur_sim = _cos(embs[i], cur_c) if cur_c is not None else -1.0
+            best_label, best_sim = cur, cur_sim
+            for lab, st in stats.items():
+                if lab == cur or st["centroid"] is None:
+                    continue
+                sim = _cos(embs[i], st["centroid"])
+                g_lab = _gender_of(st["gender_score"])
+                if (
+                    sim < REASSIGN_UNCONDITIONAL_SIM
+                    and g_unit != 0
+                    and g_lab != 0
+                    and g_lab != g_unit
+                ):
+                    continue
+                if sim > best_sim:
+                    best_label, best_sim = lab, sim
+            margin = 0.10 if best_sim >= REASSIGN_UNCONDITIONAL_SIM else REASSIGN_MARGIN
+            if (
+                best_label != cur
+                and best_sim >= JOIN_SIMILARITY
+                and best_sim - cur_sim >= margin
+            ):
+                labels[i] = best_label
+                moved += 1
+        if moved == 0:
+            break
+
+    # --- 6. merge over-split speakers / fold tiny speakers -------------------
+    total_speech_sec = float(np.sum(durs))
+    # Scale the tiny-speaker threshold with clip length (1.0s on short clips, up
+    # to 3.5s on multi-minute videos) so 1-line stray clusters don't linger.
+    min_speaker_sec = min(3.5, max(MIN_SPEAKER_SECONDS, 0.03 * total_speech_sec))
+
+    while True:
+        stats = _stats()
+        if len(stats) <= 1:
+            break
+        best_compat, best_compat_sim = None, -2.0
+        best_any, best_any_sim = None, -2.0
+        keys = sorted(stats)
+        for ai in range(len(keys)):
+            for bi in range(ai + 1, len(keys)):
+                sa, sb = stats[keys[ai]], stats[keys[bi]]
+                if sa["centroid"] is None or sb["centroid"] is None:
+                    continue
+                sim = _cos(sa["centroid"], sb["centroid"])
+                if sim > best_any_sim:
+                    best_any, best_any_sim = (keys[ai], keys[bi]), sim
+                if _compatible(sa, sb) and sim > best_compat_sim:
+                    best_compat, best_compat_sim = (keys[ai], keys[bi]), sim
+
+        explicit_too_many = (
+            num_speakers is not None and num_speakers > 0 and len(stats) > num_speakers
+        )
+        # In auto mode, also cap over-fragmented speakers (only merging
+        # gender-compatible pairs so men and women are never combined).
+        male_cnt = sum(1 for st in stats.values() if _gender_of(st["gender_score"]) == -1)
+        fem_cnt = sum(1 for st in stats.values() if _gender_of(st["gender_score"]) == 1)
+        auto_too_many = num_speakers is None and (
+            len(stats) > MAX_AUTO_SPEAKERS
+            or male_cnt > MAX_AUTO_PER_GENDER
+            or fem_cnt > MAX_AUTO_PER_GENDER
+        )
+        if best_compat is not None and (
+            best_compat_sim >= MERGE_SIMILARITY or explicit_too_many or auto_too_many
+        ):
+            a_lab, b_lab = best_compat
+        elif explicit_too_many and best_any is not None:
+            a_lab, b_lab = best_any
+        else:
+            break
+        if stats[a_lab]["dur"] >= stats[b_lab]["dur"]:
+            _merge(b_lab, a_lab)
+        else:
+            _merge(a_lab, b_lab)
+
+    # Fold speakers with almost no speech into their most similar/nearby speaker.
+    while True:
+        stats = _stats()
+        if len(stats) <= 1:
+            break
+        tiny = [lab for lab, st in stats.items() if st["dur"] < min_speaker_sec]
+        if not tiny:
+            break
+        lab = min(tiny, key=lambda k: stats[k]["dur"])
+        st = stats[lab]
+        candidates = [k for k in stats if k != lab and _compatible(st, stats[k])]
+        if not candidates:
+            # Don't fold a real opposite-gender cameo (> 1.0s) into the wrong
+            # gender just because it is shorter than min_speaker_sec.
+            if st["dur"] >= MIN_SPEAKER_SECONDS:
+                break
+            candidates = [k for k in stats if k != lab]
+        if st["centroid"] is not None:
+            scored = [
+                (_cos(st["centroid"], stats[k]["centroid"]), k)
+                for k in candidates
+                if stats[k]["centroid"] is not None
+            ]
+            target = max(scored)[1] if scored else candidates[0]
+        else:
+            idxs = [i for i in range(n) if labels[i] == lab]
+            mid = 0.5 * (units[idxs[0]]["start"] + units[idxs[-1]]["end"])
+            target = min(
+                candidates,
+                key=lambda k: min(
+                    abs(0.5 * (units[i]["start"] + units[i]["end"]) - mid)
+                    for i in range(n)
+                    if labels[i] == k
+                ),
+            )
+        _merge(lab, target)
+
+    # --- 7. relabel, final speaker-level gender, rebuild turns ---------------
+    stats = _stats()
+    order: list[str] = []
+    for i in sorted(range(n), key=lambda k: units[k]["start"]):
+        if labels[i] not in order:
+            order.append(labels[i])
+    rename = {lab: f"SPEAKER_{idx:02d}" for idx, lab in enumerate(order)}
+
+    # Pooled pitch per clean speaker + clean speaker-level timbre score.
+    pooled_pitch: dict[str, float | None] = {}
+    for lab in order:
+        tracks = [f0_tracks[i] for i in range(n) if labels[i] == lab and f0_tracks[i].size]
+        pooled_pitch[lab] = (
+            _robust_pitch_from_track(np.concatenate(tracks)) if tracks else None
+        )
+
+    # Train a clean speaker-level gender direction if both genders have anchors.
+    spk_timbre: dict[str, float] = {}
+    fem_c = [
+        stats[lab]["centroid"]
+        for lab in order
+        if stats[lab]["centroid"] is not None
+        and pooled_pitch[lab] is not None
+        and 180.0 <= pooled_pitch[lab] < 300.0
+    ]
+    mal_c = [
+        stats[lab]["centroid"]
+        for lab in order
+        if stats[lab]["centroid"] is not None
+        and pooled_pitch[lab] is not None
+        and pooled_pitch[lab] <= 150.0
+    ]
+    if fem_c and mal_c:
+        mu_f = _normalize(np.mean(fem_c, axis=0))
+        mu_m = _normalize(np.mean(mal_c, axis=0))
+        if mu_f is not None and mu_m is not None and _cos(mu_f, mu_m) <= 0.85:
+            for lab in order:
+                c = stats[lab]["centroid"]
+                if c is not None:
+                    diff = _cos(c, mu_f) - _cos(c, mu_m)
+                    spk_timbre[lab] = float(np.clip(6.0 * diff, -3.0, 3.0))
+
+    speaker_gender: dict[str, str] = {}
+    for lab in order:
+        pitch = pooled_pitch[lab]
+        p_logit = _pitch_gender_logit(pitch)
+        t_logit = spk_timbre.get(lab, 0.0)
+        # Timbre resolves borderline pitch (145-185 Hz) without overturning a
+        # clear male (<135 Hz) or clear female (>200 Hz) voice.
+        combined = p_logit + 0.55 * t_logit
+        if abs(combined) >= 0.15:
+            gender: str | None = "female" if combined > 0 else "male"
+        else:
+            gender = classify_gender_from_pitch(pitch)
+        if gender is not None:
+            speaker_gender[rename[lab]] = gender
+
+    refined: list[dict[str, Any]] = []
+    for i in range(n):
+        spk = rename[labels[i]]
+        unit = units[i]
+        prev = refined[-1] if refined else None
+        if (
+            prev is not None
+            and prev["speaker"] == spk
+            and prev["_turn"] == unit["turn"]
+            and abs(prev["end"] - unit["start"]) < 1e-6
+        ):
+            prev["end"] = unit["end"]
+            continue
+        refined.append(
+            {"start": unit["start"], "end": unit["end"], "speaker": spk, "_turn": unit["turn"]}
+        )
+
+    out: list[dict[str, Any]] = []
+    for turn in sorted(refined, key=lambda t: (t["start"], t["end"])):
+        item: dict[str, Any] = {
+            "start": round(float(turn["start"]), 3),
+            "end": round(float(turn["end"]), 3),
+            "speaker": turn["speaker"],
+        }
+        if turn["speaker"] in speaker_gender:
+            item["gender"] = speaker_gender[turn["speaker"]]
+        out.append(item)
+
+    raw_count = len({str(t["speaker"]) for t in turns})
+    summary = ", ".join(f"{spk}={g}" for spk, g in sorted(speaker_gender.items()))
+    print(
+        f"[diarize] Gender-aware refinement: {raw_count} raw speaker(s) -> "
+        f"{len(order)} speaker(s) [{summary}]"
+        f"{' (timbre model active)' if emb_logits is not None else ''}.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return out

@@ -673,9 +673,9 @@ describe("SettingsModal & StudioLogo", () => {
     ).toBeInTheDocument();
   }, 15000);
 
-  it("defaults source language to zh and includes Edge Neural voice presets", () => {
+  it("defaults source language to zh and includes curated Edge Neural voice presets", () => {
     expect(DEFAULT_STUDIO_TOOL_SETTINGS.sourceLang).toBe("zh");
-    expect(EDGE_VOICES.length).toBeGreaterThanOrEqual(12);
+    expect(EDGE_VOICES).toHaveLength(6);
     expect(new Set(EDGE_VOICES.map((v) => v.id)).size).toBe(EDGE_VOICES.length);
     expect(EDGE_VOICES.some((v) => v.id === "km-KH-PisethNeural:narrator")).toBe(
       true,
@@ -683,8 +683,12 @@ describe("SettingsModal & StudioLogo", () => {
     expect(EDGE_VOICES.some((v) => v.id === "km-KH-SreymomNeural:bright")).toBe(
       true,
     );
-    expect(EDGE_VOICES.some((v) => v.id === "km-KH-SreymomNeural:calm")).toBe(true);
-    expect(EDGE_VOICES.some((v) => v.id === "km-KH-PisethNeural:deep")).toBe(true);
+    expect(EDGE_VOICES.some((v) => v.id === "km-KH-SreymomNeural:soft")).toBe(
+      true,
+    );
+    expect(EDGE_VOICES.some((v) => v.id === "km-KH-PisethNeural:energetic")).toBe(
+      true,
+    );
   });
 
   it("offers Khmer as a source language and a speed/size guide for local Whisper", () => {

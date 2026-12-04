@@ -15,6 +15,7 @@ from pipeline.diarize import (
     classify_gender_from_pitch,
     detect_speaker_pitches,
     diarize_audio,
+    speaker_genders_from_turns,
 )
 from pipeline.transcribe import (
     ASR_BACKENDS,
@@ -60,6 +61,7 @@ def _transcribe_and_optionally_diarize(
 
     speaker_wav = diarize_wav_path if (diarize_wav_path and diarize_wav_path.is_file()) else wav_path
     transcript = transcribe_audio(wav_path, **transcribe_kwargs)  # type: ignore[arg-type]
+    turn_genders: dict[str, str] = {}
     if diarize:
         source_label = "isolated vocals" if speaker_wav != wav_path else "raw audio"
         print(
@@ -68,7 +70,23 @@ def _transcribe_and_optionally_diarize(
             flush=True,
         )
         turns = diarize_audio(speaker_wav, num_speakers=num_speakers)
+        turn_genders = speaker_genders_from_turns(turns)
         transcript["segments"] = assign_speakers(transcript["segments"], turns)
+        # Compact speaker IDs if any turn-only speaker dropped out during alignment.
+        seen_spks: list[str] = []
+        for seg in transcript["segments"]:
+            spk = str(seg.get("speaker") or "SPEAKER_00")
+            if spk not in seen_spks:
+                seen_spks.append(spk)
+        if len(seen_spks) >= 2 and all(s.startswith("SPEAKER_") for s in seen_spks):
+            expected = [f"SPEAKER_{i:02d}" for i in range(len(seen_spks))]
+            if seen_spks != expected:
+                remap = dict(zip(seen_spks, expected))
+                for seg in transcript["segments"]:
+                    seg["speaker"] = remap.get(str(seg.get("speaker")), seg["speaker"])
+                turn_genders = {
+                    remap[k]: v for k, v in turn_genders.items() if k in remap
+                }
         transcript["diarized"] = True
         print(
             f"[m1] Speaker diarization complete ({len(turns)} turn(s)).",
@@ -85,16 +103,23 @@ def _transcribe_and_optionally_diarize(
         gender = classify_gender_from_pitch(pitch_hz)
         if gender is not None:
             speaker_genders[spk] = gender
+    # Prefer genders from gender-aware diarization (pitch + timbre evidence).
+    used_speakers = {str(seg.get("speaker")) for seg in transcript["segments"]}
+    for spk, gender in turn_genders.items():
+        if spk in used_speakers:
+            speaker_genders[spk] = gender
     if pitches:
         transcript["speaker_pitches"] = pitches
     if speaker_genders:
         transcript["speaker_genders"] = speaker_genders
         summary = ", ".join(
-            f"{spk}={gender} ({pitches[spk]:.0f} Hz)"
+            f"{spk}={gender}"
+            + (f" ({pitches[spk]:.0f} Hz)" if spk in pitches else "")
             for spk, gender in sorted(speaker_genders.items())
         )
+        source = "pitch + timbre" if turn_genders else "F0 pitch"
         print(
-            f"[m1] Detected voice gender (F0 pitch): {summary}",
+            f"[m1] Detected voice gender ({source}): {summary}",
             file=sys.stderr,
             flush=True,
         )

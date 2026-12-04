@@ -572,7 +572,7 @@ def test_edge_voice_presets_resolve_base_voice_and_prosody(tmp_path: Path) -> No
     )
     assert tts.resolve_edge_voice_preset(
         "km-KH-SreymomNeural:bright", pitch_hz=3, rate_pct=-2
-    ) == ("km-KH-SreymomNeural", 17, 3)
+    ) == ("km-KH-SreymomNeural", 13, 2)
 
     segments = [
         {
@@ -607,9 +607,7 @@ def test_edge_voice_presets_resolve_base_voice_and_prosody(tmp_path: Path) -> No
 
 def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
     presets = tts.EDGE_VOICE_PRESETS
-    assert len(presets) >= 10  # 4 originals + at least 6 new presets
-    assert set(presets) >= {
-        # Original IDs must stay intact for saved sessions and shared links.
+    assert set(presets) == {
         "km-KH-SreymomNeural:bright",
         "km-KH-SreymomNeural:soft",
         "km-KH-PisethNeural:narrator",
@@ -620,9 +618,9 @@ def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
     for virtual_id, (base_voice, pitch_hz, rate_pct) in presets.items():
         assert virtual_id.startswith(f"{base_voice}:")
         assert base_voice in {"km-KH-SreymomNeural", "km-KH-PisethNeural"}
-        # Stay inside natural-sounding Edge TTS bounds.
-        assert -40 <= pitch_hz <= 40, virtual_id
-        assert -25 <= rate_pct <= 25, virtual_id
+        # Stay inside mild, natural-sounding Edge TTS bounds.
+        assert -12 <= pitch_hz <= 12, virtual_id
+        assert -8 <= rate_pct <= 8, virtual_id
         assert tts.resolve_edge_voice_preset(virtual_id) == (
             base_voice,
             pitch_hz,
@@ -631,6 +629,18 @@ def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
         # Deltas must be valid signed strings accepted by edge-tts.
         assert tts._format_edge_delta(pitch_hz, "Hz") == f"{pitch_hz:+d}Hz"
         assert tts._format_edge_delta(rate_pct, "%") == f"{rate_pct:+d}%"
+
+    # Retired preset IDs still resolve cleanly for older saved sessions.
+    assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:deep") == (
+        "km-KH-PisethNeural",
+        -10,
+        -4,
+    )
+    assert tts.resolve_edge_voice_preset("km-KH-SreymomNeural:cheerful") == (
+        "km-KH-SreymomNeural",
+        10,
+        4,
+    )
 
     # Unknown IDs still pass through untouched (plain Edge voice names).
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural", 3, -2) == (

@@ -39,22 +39,15 @@ _GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
         "center_hz": 120.0,
         "deep_hz": 112.0,
         "high_hz": 135.0,
-        "deep_preset": "km-KH-PisethNeural:deep",
-        "high_preset": "km-KH-PisethNeural:youthful",
+        "deep_preset": "km-KH-PisethNeural:narrator",
+        "high_preset": "km-KH-PisethNeural:energetic",
         "palette": [
-            "km-KH-PisethNeural:deep",
-            "km-KH-PisethNeural:storyteller",
             "km-KH-PisethNeural:narrator",
             "km-KH-PisethNeural",
-            "km-KH-PisethNeural:newsreader",
             "km-KH-PisethNeural:energetic",
-            "km-KH-PisethNeural:youthful",
         ],
         "ranks": {
-            3: [0, 3, 6],
-            4: [0, 2, 3, 6],
-            5: [0, 2, 3, 5, 6],
-            6: [0, 1, 2, 3, 5, 6],
+            3: [0, 1, 2],
         },
     },
     "female": {
@@ -64,45 +57,37 @@ _GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
         "high_hz": 225.0,
         "deep_preset": "km-KH-SreymomNeural:soft",
         "high_preset": "km-KH-SreymomNeural:bright",
-        "extreme_high_preset": "km-KH-SreymomNeural:cheerful",
         "palette": [
-            "km-KH-SreymomNeural:storyteller",
             "km-KH-SreymomNeural:soft",
-            "km-KH-SreymomNeural:calm",
             "km-KH-SreymomNeural",
-            "km-KH-SreymomNeural:newsreader",
             "km-KH-SreymomNeural:bright",
-            "km-KH-SreymomNeural:cheerful",
         ],
         "ranks": {
-            3: [1, 3, 5],
-            4: [0, 1, 3, 5],
-            5: [0, 1, 3, 5, 6],
-            6: [0, 1, 2, 3, 5, 6],
+            3: [0, 1, 2],
         },
     },
 }
-# Edge TTS accepts roughly -100..+100Hz pitch and -100..+100% rate deltas, but
-# anything beyond ~40Hz / ~25% starts to sound robotic or chipmunked. Every
-# preset below stays well inside those natural-sounding bounds.
+# Curated natural-sounding Edge TTS presets (mild pitch/rate deltas only so
+# voices stay clear and avoid robotic/chipmunk artifacts).
 EDGE_VOICE_PRESETS: dict[str, tuple[str, int, int]] = {
-    # -- original presets (IDs kept stable for saved sessions) --
-    "km-KH-SreymomNeural:bright": ("km-KH-SreymomNeural", 14, 5),
+    "km-KH-SreymomNeural:bright": ("km-KH-SreymomNeural", 10, 4),
     "km-KH-SreymomNeural:soft": ("km-KH-SreymomNeural", -8, -4),
     "km-KH-PisethNeural:narrator": ("km-KH-PisethNeural", -10, -4),
-    "km-KH-PisethNeural:energetic": ("km-KH-PisethNeural", 10, 6),
-    # -- additional female character / style presets --
-    "km-KH-SreymomNeural:cheerful": ("km-KH-SreymomNeural", 16, 10),
-    "km-KH-SreymomNeural:calm": ("km-KH-SreymomNeural", -6, -12),
-    "km-KH-SreymomNeural:newsreader": ("km-KH-SreymomNeural", 2, 4),
-    "km-KH-SreymomNeural:storyteller": ("km-KH-SreymomNeural", -10, -8),
-    "km-KH-SreymomNeural:documentary": ("km-KH-SreymomNeural", -8, -10),
-    # -- additional male character / style presets --
-    "km-KH-PisethNeural:deep": ("km-KH-PisethNeural", -22, -6),
-    "km-KH-PisethNeural:youthful": ("km-KH-PisethNeural", 16, 10),
-    "km-KH-PisethNeural:calm": ("km-KH-PisethNeural", -8, -10),
-    "km-KH-PisethNeural:newsreader": ("km-KH-PisethNeural", 0, 4),
-    "km-KH-PisethNeural:storyteller": ("km-KH-PisethNeural", -14, -8),
+    "km-KH-PisethNeural:energetic": ("km-KH-PisethNeural", 10, 5),
+}
+# Fallback mapping so older saved sessions referencing retired presets still
+# resolve cleanly to the nearest natural voice.
+_LEGACY_EDGE_VOICE_ALIASES: dict[str, str] = {
+    "km-KH-SreymomNeural:cheerful": "km-KH-SreymomNeural:bright",
+    "km-KH-SreymomNeural:calm": "km-KH-SreymomNeural:soft",
+    "km-KH-SreymomNeural:storyteller": "km-KH-SreymomNeural:soft",
+    "km-KH-SreymomNeural:documentary": "km-KH-SreymomNeural:soft",
+    "km-KH-SreymomNeural:newsreader": "km-KH-SreymomNeural",
+    "km-KH-PisethNeural:deep": "km-KH-PisethNeural:narrator",
+    "km-KH-PisethNeural:calm": "km-KH-PisethNeural:narrator",
+    "km-KH-PisethNeural:storyteller": "km-KH-PisethNeural:narrator",
+    "km-KH-PisethNeural:newsreader": "km-KH-PisethNeural",
+    "km-KH-PisethNeural:youthful": "km-KH-PisethNeural:energetic",
 }
 
 
@@ -113,6 +98,7 @@ def resolve_edge_voice_preset(
 ) -> tuple[str, int, int]:
     """Resolve virtual Edge voice presets into (base_voice, pitch_hz, rate_pct)."""
     cleaned = str(voice or DEFAULT_EDGE_VOICE).strip() or DEFAULT_EDGE_VOICE
+    cleaned = _LEGACY_EDGE_VOICE_ALIASES.get(cleaned, cleaned)
     preset = EDGE_VOICE_PRESETS.get(cleaned)
     if preset is None:
         return cleaned, int(round(pitch_hz)), int(round(rate_pct))
