@@ -32,6 +32,7 @@ def _transcribe_and_optionally_diarize(
     num_speakers: int | None,
     asr_backend: str = "local",
     asr_base_url: str | None = None,
+    diarize_wav_path: Path | None = None,
 ) -> dict[str, object]:
     """Run ASR transcription and optionally assign speaker labels."""
     resolved_backend = normalize_asr_backend(asr_backend)
@@ -57,10 +58,16 @@ def _transcribe_and_optionally_diarize(
     if ("base_url" in sig_params and asr_base_url) or asr_base_url is not None:
         transcribe_kwargs["base_url"] = asr_base_url
 
+    speaker_wav = diarize_wav_path if (diarize_wav_path and diarize_wav_path.is_file()) else wav_path
     transcript = transcribe_audio(wav_path, **transcribe_kwargs)  # type: ignore[arg-type]
     if diarize:
-        print("[m1] Running speaker diarization (sherpa-onnx)...", file=sys.stderr, flush=True)
-        turns = diarize_audio(wav_path, num_speakers=num_speakers)
+        source_label = "isolated vocals" if speaker_wav != wav_path else "raw audio"
+        print(
+            f"[m1] Running speaker diarization (sherpa-onnx, {source_label})...",
+            file=sys.stderr,
+            flush=True,
+        )
+        turns = diarize_audio(speaker_wav, num_speakers=num_speakers)
         transcript["segments"] = assign_speakers(transcript["segments"], turns)
         transcript["diarized"] = True
         print(
@@ -70,7 +77,7 @@ def _transcribe_and_optionally_diarize(
         )
 
     try:
-        pitches = detect_speaker_pitches(wav_path, transcript["segments"])
+        pitches = detect_speaker_pitches(speaker_wav, transcript["segments"])
     except Exception:
         pitches = {}
     speaker_genders: dict[str, str] = {}
@@ -105,6 +112,7 @@ def run_m1(
     num_speakers: int | None = None,
     asr_backend: str = "local",
     asr_base_url: str | None = None,
+    isolate_vocals: bool = False,
 ) -> Path:
     """Extract audio from a video file and write transcript.json."""
     resolved_video = video_path.resolve()
@@ -121,6 +129,26 @@ def run_m1(
     )
 
     def _run_on_wav(wav_path: Path) -> dict[str, object]:
+        diarize_wav: Path | None = None
+        if diarize and isolate_vocals:
+            try:
+                from pipeline.vocals import extract_vocals_16k_from_video
+
+                print(
+                    "[m1] Isolating clean vocals for higher-accuracy speaker diarization...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                diarize_wav = extract_vocals_16k_from_video(
+                    resolved_video,
+                    wav_path.with_name("vocals_16k.wav"),
+                )
+            except Exception as exc:
+                print(
+                    f"[m1] Vocal isolation skipped ({exc}); falling back to raw audio.",
+                    file=sys.stderr,
+                    flush=True,
+                )
         return _transcribe_and_optionally_diarize(
             wav_path,
             model_size=model_size,
@@ -129,6 +157,7 @@ def run_m1(
             num_speakers=num_speakers,
             asr_backend=asr_backend,
             asr_base_url=asr_base_url,
+            diarize_wav_path=diarize_wav,
         )
 
     if audio_path is not None:

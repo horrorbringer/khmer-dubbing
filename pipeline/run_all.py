@@ -62,6 +62,7 @@ def _get_asr_cache_path(
     num_speakers: int | None,
     asr_backend: str = "local",
     asr_base_url: str | None = None,
+    remove_vocals: bool = False,
 ) -> Path:
     """Return persistent cache path for raw Stage 1 ASR/diarized transcript JSON."""
     stat = resolved_video.stat()
@@ -100,6 +101,7 @@ def _run_prepare(
     llm_config: dict[str, object] | None = None,
     asr_backend: str = "local",
     asr_base_url: str | None = None,
+    remove_vocals: bool = False,
 ) -> Path:
     transcript_json = staging_dir / "transcript.json"
     resolved_asr_model = resolve_asr_model(asr_backend, asr_model)
@@ -152,6 +154,7 @@ def _run_prepare(
             num_speakers=num_speakers,
             asr_backend=asr_backend,
             asr_base_url=asr_base_url,
+            isolate_vocals=remove_vocals,
         )
         try:
             shutil.copy2(transcript_json, asr_cache_path)
@@ -432,6 +435,7 @@ def run_pipeline(
                     llm_config=llm_config,
                     asr_backend=asr_backend,
                     asr_base_url=asr_base_url,
+                    remove_vocals=remove_vocals,
                 )
             payload = json.loads(target_translated.read_text(encoding="utf-8"))
             _emit_event(
@@ -516,6 +520,7 @@ def run_pipeline(
                 llm_config=llm_config,
                 asr_backend=asr_backend,
                 asr_base_url=asr_base_url,
+                remove_vocals=remove_vocals,
             )
         return _run_render(
             resolved_video=resolved_video,
