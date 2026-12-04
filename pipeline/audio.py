@@ -160,7 +160,10 @@ def trim_wav_silence(
     if start == 0 and end == arr.size:
         return wav_path
 
-    return write_pcm16_mono_wav(arr[start:end], wav_path, sample_rate=sample_rate)
+    # Apply a tiny 4 ms raised-cosine ramp so trimmed segment previews never pop.
+    micro_fade = max(0, int(round(0.004 * sample_rate)))
+    trimmed = _apply_edge_fades(arr[start:end], micro_fade)
+    return write_pcm16_mono_wav(trimmed, wav_path, sample_rate=sample_rate)
 
 
 def load_pcm16_mono_wav(audio_path: Path, expected_rate: int = 16000) -> np.ndarray:
@@ -199,16 +202,30 @@ def write_pcm16_mono_wav(
     return output_wav_path
 
 
+def _remove_dc_offset(samples: np.ndarray) -> np.ndarray:
+    """Remove residual DC bias from speech waveforms without touching pure-DC test signals."""
+    if samples.size < 16:
+        return samples
+    f = samples.astype(np.float32, copy=False)
+    mean = float(np.mean(f))
+    std = float(np.std(f))
+    if std > 1e-4 and abs(mean) > 1.0 and abs(mean) < 0.5 * std:
+        return np.clip(np.rint(f - mean), -32768, 32767).astype(np.int16)
+    return samples
+
+
 def _apply_edge_fades(samples: np.ndarray, fade_samples: int) -> np.ndarray:
-    """Apply brief linear fade-in and fade-out ramps to prevent boundary clicks."""
+    """Apply smooth raised-cosine (half-Hann) fade-in/out ramps to prevent boundary clicks."""
     if fade_samples <= 0 or samples.size < 4:
         return samples
     ramp_len = min(fade_samples, samples.size // 4)
     if ramp_len <= 0:
         return samples
 
-    faded = samples.astype(np.float32, copy=True)
-    ramp = np.linspace(0.0, 1.0, ramp_len, endpoint=True, dtype=np.float32)
+    faded = _remove_dc_offset(samples).astype(np.float32, copy=True)
+    # Raised-cosine S-curve has zero slope at both ends for click-free edges.
+    t = np.linspace(0.0, np.pi, ramp_len, endpoint=True, dtype=np.float32)
+    ramp = 0.5 * (1.0 - np.cos(t))
     faded[:ramp_len] *= ramp
     faded[-ramp_len:] *= ramp[::-1]
     return np.clip(np.rint(faded), -32768, 32767).astype(np.int16)
@@ -219,13 +236,19 @@ def assemble_timeline_wav(
     output_wav_path: Path,
     total_duration: float = 0.0,
     sample_rate: int = 24000,
-    fade_ms: float = 12.0,
+    fade_ms: float = 15.0,
 ) -> Path:
-    """Place standardized mono PCM WAV segments onto a single silent timeline."""
+    """Place standardized mono PCM WAV segments onto a single silent timeline.
+
+    Uses raised-cosine edge fades and float32 additive blending (with a brief
+    micro-crossfade on colliding/back-to-back segments) so dubbed speech never
+    clicks, pops, or hard-clips between lines.
+    """
     placed: list[tuple[int, np.ndarray]] = []
     cursor_sample = 0
     max_end_sample = max(0, int(round(total_duration * sample_rate)))
     fade_samples = max(0, int(round((fade_ms / 1000.0) * sample_rate)))
+    crossfade_samples = fade_samples // 2
 
     for start_sec, seg_path in segment_entries:
         with wave.open(str(seg_path), "rb") as wf:
@@ -239,15 +262,22 @@ def assemble_timeline_wav(
                 )
             raw = wf.readframes(wf.getnframes())
         arr = _apply_edge_fades(np.frombuffer(raw, dtype=np.int16), fade_samples)
-        start_sample = max(cursor_sample, max(0, int(round(start_sec * sample_rate))))
+        desired_start = max(0, int(round(start_sec * sample_rate)))
+        if cursor_sample > 0 and desired_start <= cursor_sample:
+            # Blend colliding/back-to-back lines smoothly over a brief micro-crossfade.
+            overlap = min(crossfade_samples, cursor_sample, len(arr) // 4)
+            start_sample = max(0, cursor_sample - overlap)
+        else:
+            start_sample = desired_start
         end_sample = start_sample + len(arr)
         placed.append((start_sample, arr))
         cursor_sample = end_sample
         if end_sample > max_end_sample:
             max_end_sample = end_sample
 
-    timeline = np.zeros(max_end_sample, dtype=np.int16)
+    timeline = np.zeros(max_end_sample, dtype=np.float32)
     for start_sample, arr in placed:
-        timeline[start_sample : start_sample + len(arr)] = arr
+        timeline[start_sample : start_sample + len(arr)] += arr.astype(np.float32)
 
-    return write_pcm16_mono_wav(timeline, output_wav_path, sample_rate=sample_rate)
+    pcm = np.clip(np.rint(timeline), -32768, 32767).astype(np.int16)
+    return write_pcm16_mono_wav(pcm, output_wav_path, sample_rate=sample_rate)

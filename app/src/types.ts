@@ -954,6 +954,82 @@ export function formatElapsedSec(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+/**
+ * Parse a raw Python pipeline log line into a friendly real-time sub-status
+ * label and optional within-stage completion fraction (0..1).
+ */
+export function parseRealtimePipelineLog(logLine: string): {
+  detail: string | null;
+  subFraction: number | null;
+} {
+  const line = String(logLine || "").trim();
+  if (!line) return { detail: null, subFraction: null };
+
+  // Ignore top-level stage banners like "[1/4] ..." when extracting counters.
+  const withoutStageTag = line.replace(/^\[[1-4]\/[1-4]\]\s*/, "");
+  let subFraction: number | null = null;
+  let counterText = "";
+  const ratioMatch = withoutStageTag.match(/\b(\d+)\s*\/\s*(\d+)\b/);
+  if (ratioMatch) {
+    const done = Number(ratioMatch[1]);
+    const total = Number(ratioMatch[2]);
+    if (total > 0 && done >= 0 && done <= total) {
+      subFraction = done / total;
+      counterText = `${done}/${total}`;
+    }
+  }
+
+  const low = withoutStageTag.toLowerCase();
+  if (low.includes("isolating clean vocals") || low.includes("audio_separator")) {
+    return { detail: "Isolating vocals…", subFraction: subFraction ?? 0.25 };
+  }
+  if (low.includes("speaker diarization") || low.includes("gender-aware refinement")) {
+    return { detail: "Detecting speakers & gender…", subFraction: subFraction ?? 0.8 };
+  }
+  if (low.includes("loading whisper") || low.includes("starting") && low.includes("transcription")) {
+    return { detail: "Transcribing speech…", subFraction: subFraction ?? 0.45 };
+  }
+  if (low.includes("translat") || low.includes("re-translat") || low.includes("batch")) {
+    return {
+      detail: counterText ? `Translating ${counterText}…` : "Translating to Khmer…",
+      subFraction,
+    };
+  }
+  if (low.includes("synthesiz") || low.includes("edge") || low.includes("tts")) {
+    return {
+      detail: counterText ? `Voicing ${counterText}…` : "Generating Khmer voice…",
+      subFraction,
+    };
+  }
+  if (low.includes("merg") || low.includes("mux") || low.includes("burning")) {
+    return { detail: "Muxing video & audio…", subFraction: subFraction ?? 0.65 };
+  }
+  if (counterText) {
+    return { detail: `Progress ${counterText}`, subFraction };
+  }
+  return { detail: null, subFraction: null };
+}
+
+/**
+ * Compute a smooth overall progress percentage (5..98) from the active stage
+ * and optional within-stage fraction.
+ */
+export function computePipelineProgressPct(
+  currentStep: number,
+  totalSteps: number,
+  subFraction: number | null = null,
+): number {
+  const safeTotal = Math.max(1, totalSteps);
+  if (currentStep <= 0) return 10;
+  const completedSteps = Math.max(0, Math.min(safeTotal - 1, currentStep - 1));
+  const within =
+    subFraction !== null && Number.isFinite(subFraction)
+      ? Math.max(0.08, Math.min(0.95, subFraction))
+      : 0.35;
+  const pct = Math.round(((completedSteps + within) / safeTotal) * 100);
+  return Math.max(8, Math.min(97, pct));
+}
+
 export interface FolderVideoItem {
   path: string;
   name: string;

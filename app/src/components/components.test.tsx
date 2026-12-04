@@ -11,6 +11,7 @@ import {
   STUDIO_DEFAULTS_STORAGE_KEY,
   autoFixTimingOverlaps,
   buildProjectFilePayload,
+  computePipelineProgressPct,
   countKhmerMatches,
   countTimingIssues,
   createDefaultAsrCloudConfigs,
@@ -23,6 +24,7 @@ import {
   matchesSpeakerFilter,
   mergeSpeakerInSegments,
   parseProjectFilePayload,
+  parseRealtimePipelineLog,
   renameSpeakerInSegments,
   saveStudioToolDefaults,
 } from "../types";
@@ -842,6 +844,16 @@ describe("SettingsModal & StudioLogo", () => {
     expect(formatElapsedSec(0)).toBe("0:00");
     expect(formatElapsedSec(65)).toBe("1:05");
     expect(formatElapsedSec(-3)).toBe("0:00");
+
+    expect(parseRealtimePipelineLog("[m3] Synthesizing 14/39 segments")).toEqual({
+      detail: "Voicing 14/39…",
+      subFraction: 14 / 39,
+    });
+    expect(parseRealtimePipelineLog("[m1] Running speaker diarization")).toEqual({
+      detail: "Detecting speakers & gender…",
+      subFraction: 0.8,
+    });
+    expect(computePipelineProgressPct(3, 4, 0.5)).toBe(63);
   });
 
   it("offers Khmer as a source language and a speed/size guide for local Whisper", () => {

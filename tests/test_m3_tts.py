@@ -254,6 +254,36 @@ def test_trim_wav_silence_and_edge_fades(tmp_path: Path) -> None:
     assert abs(samples[0]) < 0.005
 
 
+def test_raised_cosine_fades_dc_removal_and_back_to_back_crossfade(tmp_path: Path) -> None:
+    sr = 24000
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    # AC speech-like sine wave with a noticeable DC offset (+1500).
+    biased = np.clip(
+        np.rint(10000.0 * np.sin(2.0 * np.pi * 220.0 * t) + 1500.0), -32768, 32767
+    ).astype(np.int16)
+    seg_a = tmp_path / "a.wav"
+    seg_b = tmp_path / "b.wav"
+    audio.write_pcm16_mono_wav(biased, seg_a, sample_rate=sr)
+    audio.write_pcm16_mono_wav(biased, seg_b, sample_rate=sr)
+
+    # DC offset should be centered close to 0 after _apply_edge_fades.
+    faded = audio._apply_edge_fades(biased, int(0.015 * sr))
+    assert abs(float(np.mean(faded))) < 25.0
+    assert faded[0] == 0 and faded[-1] == 0
+
+    # Back-to-back segments (seg_b requested at 0.4s while seg_a ends at 0.5s)
+    # should blend smoothly over a micro-crossfade without clipping or sudden jumps.
+    out = tmp_path / "crossfade.wav"
+    audio.assemble_timeline_wav(
+        [(0.0, seg_a), (0.4, seg_b)], out, total_duration=1.1, sample_rate=sr, fade_ms=16.0
+    )
+    mixed = audio.load_pcm16_mono_wav(out, expected_rate=sr)
+    assert float(np.max(np.abs(mixed))) <= 1.0
+    # Max sample-to-sample jump across the seam stays smooth (no hard click).
+    seam = mixed[sr // 2 - 400 : sr // 2 + 400]
+    assert float(np.max(np.abs(np.diff(seam)))) < 0.08
+
+
 def test_synthesize_segments_and_preview_pass_rate_and_pitch(tmp_path: Path) -> None:
     seen: list[tuple[int, int]] = []
 

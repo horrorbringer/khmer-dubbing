@@ -117,6 +117,7 @@ import {
   buildDubOutputPath,
   buildProjectFilePayload,
   compareEpisodeNames,
+  computePipelineProgressPct,
   countKhmerMatches,
   countTimingIssues,
   findAndReplaceKhmerText,
@@ -133,6 +134,7 @@ import {
   matchesSpeakerFilter,
   mergeSpeakerInSegments,
   parseProjectFilePayload,
+  parseRealtimePipelineLog,
   renameSpeakerInSegments,
   resolveSpeakerVoicesFromGenders,
   saveVoiceProfiles,
@@ -214,6 +216,8 @@ export default function App() {
   const [currentStep, setCurrentStep] = useState(0);
   const [statusLabel, setStatusLabel] = useState("Ready");
   const [runElapsedSec, setRunElapsedSec] = useState(0);
+  const [liveStageDetail, setLiveStageDetail] = useState<string | null>(null);
+  const [liveSubFraction, setLiveSubFraction] = useState<number | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState("");
   const [finishedVideo, setFinishedVideo] = useState("");
@@ -829,10 +833,15 @@ export default function App() {
       latestStepRef.current = event.payload.step;
       setCurrentStep(event.payload.step);
       setStatusLabel(event.payload.label);
+      setLiveStageDetail(null);
+      setLiveSubFraction(null);
       enqueueLog(`[${event.payload.step}/${event.payload.total}] ${event.payload.label}`);
     });
 
     const unlistenLog = listen<string>("pipeline-log", (event) => {
+      const parsed = parseRealtimePipelineLog(event.payload);
+      if (parsed.detail) setLiveStageDetail(parsed.detail);
+      if (parsed.subFraction !== null) setLiveSubFraction(parsed.subFraction);
       enqueueLog(event.payload);
     });
 
@@ -974,6 +983,8 @@ export default function App() {
   useEffect(() => {
     if (!running && !retranslating) {
       setRunElapsedSec(0);
+      setLiveStageDetail(null);
+      setLiveSubFraction(null);
       return;
     }
     const startedAt = Date.now();
@@ -2681,25 +2692,120 @@ export default function App() {
     envStatus &&
     (!envStatus.pythonOk || !envStatus.ffmpegOk || !envStatus.pipelineOk);
 
+  const translatedLineCount = useMemo(
+    () => segments.filter((s) => s.km_text.trim().length > 0).length,
+    [segments],
+  );
+
+  const liveProgressPct = useMemo(() => {
+    const total = runningMode === "prepare" ? 2 : STAGES.length;
+    return computePipelineProgressPct(currentStep, total, liveSubFraction);
+  }, [currentStep, runningMode, liveSubFraction]);
+
+  function handleStagePillClick(step: number) {
+    if (running || retranslating) return;
+    if (step === 1) {
+      if (!videoPath.trim()) {
+        void handlePickVideo();
+      } else {
+        void runPipeline("prepare");
+      }
+      return;
+    }
+    if (step === 2) {
+      if (canRetryTranslate) {
+        void runPipeline("prepare");
+      } else if (segments.length > 0 && translatedJsonPath) {
+        void handleRetranslate();
+      }
+      return;
+    }
+    if (step === 3) {
+      if (segments.length > 0) {
+        setShowSpeakerBar(true);
+      }
+      return;
+    }
+    if (step === 4) {
+      if (finishedVideo) {
+        setMonitorMode("dubbed");
+      } else if (segments.length > 0 && videoPath.trim()) {
+        void runPipeline("render");
+      }
+    }
+  }
+
   const stageStepItems = STAGES.map((s) => {
+    const isError =
+      Boolean(errorMsg) &&
+      !running &&
+      ((s.step === 2 && canRetryTranslate) || currentStep === s.step);
     const isDone =
-      Boolean(finishedVideo) ||
-      currentStep > s.step ||
-      (currentStep === s.step && !running && s.step === 2 && segments.length > 0);
-    const isActive = currentStep === s.step && running;
+      !isError &&
+      (Boolean(finishedVideo) ||
+        currentStep > s.step ||
+        (currentStep === s.step && !running && s.step === 2 && segments.length > 0));
+    const isActive =
+      (currentStep === s.step && running) ||
+      (s.step === 2 && retranslating);
+
+    let meta = "";
+    if (isActive) {
+      meta = liveStageDetail || `${formatElapsedSec(runElapsedSec)}…`;
+    } else if (isError) {
+      meta = s.step === 2 && canRetryTranslate ? "Click to retry" : "Failed";
+    } else if (s.step === 1) {
+      meta =
+        segments.length > 0
+          ? `${segments.length} lines · ${speakers.length} spk`
+          : videoPath
+            ? "Click to transcribe"
+            : "Open a video";
+    } else if (s.step === 2) {
+      meta =
+        segments.length > 0
+          ? `${translatedLineCount}/${segments.length} Khmer`
+          : "After transcript";
+    } else if (s.step === 3) {
+      meta = finishedVideo
+        ? `${speakers.length} voice${speakers.length === 1 ? "" : "s"} ✓`
+        : segments.length > 0
+          ? `${speakers.length} voice${speakers.length === 1 ? "" : "s"}`
+          : "After translate";
+    } else {
+      meta = finishedVideo
+        ? "Dubbed MP4 ✓"
+        : segments.length > 0
+          ? "Click to export"
+          : "Final render";
+    }
+
+    const canClick =
+      !running &&
+      !retranslating &&
+      (s.step === 1 ||
+        (s.step === 2 && (canRetryTranslate || (segments.length > 0 && Boolean(translatedJsonPath)))) ||
+        (s.step === 3 && segments.length > 0) ||
+        (s.step === 4 && (Boolean(finishedVideo) || (segments.length > 0 && Boolean(videoPath.trim())))));
+
     return {
       step: s.step,
       title:
         s.step === 1
-          ? "Transcript"
+          ? "Transcribe"
           : s.step === 3
             ? "Khmer Voice"
             : s.name,
       fullTitle: s.name,
-      status: (isDone ? "finish" : isActive ? "process" : "wait") as
-        | "finish"
-        | "process"
-        | "wait",
+      meta,
+      canClick,
+      status: (isError
+        ? "error"
+        : isActive
+          ? "process"
+          : isDone
+            ? "finish"
+            : "wait") as "finish" | "process" | "error" | "wait",
     };
   });
 
@@ -3274,21 +3380,31 @@ export default function App() {
                 {stageStepItems.map((item, idx) => {
                   const isCurrent = idx === activeStageIndex && item.status === "wait";
                   return (
-                    <div
+                    <button
+                      type="button"
                       key={item.step}
                       role="listitem"
-                      title={`Stage ${item.step} of 4: ${item.fullTitle}`}
+                      disabled={!item.canClick}
+                      onClick={() => handleStagePillClick(item.step)}
+                      title={`Stage ${item.step} of 4: ${item.fullTitle} — ${item.meta}`}
                       className={`stage-pill stage-pill-${item.status} ${isCurrent ? "stage-pill-current" : ""}`}
                     >
-                      <span className="stage-pill-badge">
-                        {item.status === "finish" ? (
-                          <CheckCircleOutlined />
-                        ) : (
-                          item.step
-                        )}
+                      <span className="stage-pill-top">
+                        <span className="stage-pill-badge">
+                          {item.status === "process" ? (
+                            <SyncOutlined spin />
+                          ) : item.status === "error" ? (
+                            <WarningOutlined />
+                          ) : item.status === "finish" ? (
+                            <CheckCircleOutlined />
+                          ) : (
+                            item.step
+                          )}
+                        </span>
+                        <span className="stage-pill-label">{item.title}</span>
                       </span>
-                      <span className="stage-pill-label">{item.title}</span>
-                    </div>
+                      <span className="stage-pill-meta">{item.meta}</span>
+                    </button>
                   );
                 })}
               </div>
@@ -4208,8 +4324,8 @@ export default function App() {
                   <SyncOutlined spin />
                   <span>
                     {currentStep > 0
-                      ? `Stage ${currentStep}/${STAGES.length} · ${statusLabel}`
-                      : statusLabel}
+                      ? `Stage ${currentStep}/${STAGES.length} · ${liveStageDetail || statusLabel}`
+                      : liveStageDetail || statusLabel}
                   </span>
                   <span className="status-pill-timer">
                     {formatElapsedSec(runElapsedSec)}
@@ -4218,10 +4334,7 @@ export default function App() {
                     <Progress
                       size="small"
                       status="active"
-                      percent={Math.min(
-                        96,
-                        Math.max(18, Math.round((currentStep / STAGES.length) * 90)),
-                      )}
+                      percent={liveProgressPct}
                     />
                   </div>
                 </div>
@@ -4256,6 +4369,10 @@ export default function App() {
                 currentStep={currentStep}
                 statusLabel={statusLabel}
                 latestLog={logs[logs.length - 1] ?? ""}
+                runningMode={runningMode}
+                liveProgressPct={liveProgressPct}
+                liveStageDetail={liveStageDetail}
+                elapsedSec={runElapsedSec}
                 onPickVideo={handlePickVideoStable}
                 onTranscribe={handleTranscribeStable}
                 onLoadJson={handleLoadJsonStable}

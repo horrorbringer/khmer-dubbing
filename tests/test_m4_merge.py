@@ -44,6 +44,12 @@ def test_build_merge_cmd_replace_and_duck_modes() -> None:
     )
     assert "-filter_complex" not in replace_cmd
     assert "copy" in replace_cmd
+    # Automatic studio vocal polish chain is applied by default.
+    assert "-af" in replace_cmd
+    af_expr = replace_cmd[replace_cmd.index("-af") + 1]
+    assert "highpass=f=80" in af_expr
+    assert "acompressor=" in af_expr
+    assert "alimiter=" in af_expr
 
     duck_cmd = merge.build_merge_cmd(
         Path("in.mp4"),

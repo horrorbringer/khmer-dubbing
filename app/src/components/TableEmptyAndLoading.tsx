@@ -5,7 +5,7 @@ import {
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { Button, Empty, Progress, Space, Steps, Typography } from "antd";
-import { STAGES, getBaseName } from "../types";
+import { STAGES, formatElapsedSec, getBaseName } from "../types";
 
 interface TableEmptyStateProps {
   running: boolean;
@@ -13,6 +13,10 @@ interface TableEmptyStateProps {
   currentStep: number;
   statusLabel: string;
   latestLog: string;
+  runningMode?: "prepare" | "render" | "full" | null;
+  liveProgressPct?: number;
+  liveStageDetail?: string | null;
+  elapsedSec?: number;
   onPickVideo: () => void;
   onTranscribe: () => void;
   onLoadJson: () => void;
@@ -26,6 +30,10 @@ export function TableEmptyAndLoading({
   currentStep,
   statusLabel,
   latestLog,
+  runningMode,
+  liveProgressPct,
+  liveStageDetail,
+  elapsedSec = 0,
   onPickVideo,
   onTranscribe,
   onLoadJson,
@@ -33,10 +41,25 @@ export function TableEmptyAndLoading({
   onOpenLogs,
 }: TableEmptyStateProps) {
   if (running) {
+    const visibleStages = runningMode === "full" ? STAGES : STAGES.slice(0, 2);
     const progressPct =
-      currentStep <= 0
-        ? 18
-        : Math.min(95, Math.round((currentStep / STAGES.length) * 85));
+      typeof liveProgressPct === "number"
+        ? liveProgressPct
+        : currentStep <= 0
+          ? 15
+          : Math.min(95, Math.round((currentStep / visibleStages.length) * 85));
+
+    const stageSubtitle =
+      liveStageDetail ||
+      (currentStep >= 4
+        ? "Mixing dubbed audio & muxing final MP4"
+        : currentStep === 3
+          ? "Synthesizing Khmer voices for each speaker"
+          : currentStep === 2
+            ? "Translating transcript into natural spoken Khmer"
+            : videoPath
+              ? `Analyzing ${getBaseName(videoPath)} with speech recognition & speaker detection`
+              : "Running local AI dubbing pipeline");
 
     return (
       <div className="transcribe-loading-wrap">
@@ -57,9 +80,8 @@ export function TableEmptyAndLoading({
               {statusLabel || "Processing video..."}
             </Typography.Title>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {videoPath
-                ? `Analyzing ${getBaseName(videoPath)} with Whisper ASR & Khmer translation`
-                : "Running local AI dubbing pipeline"}
+              {stageSubtitle}
+              {elapsedSec > 0 ? ` · ${formatElapsedSec(elapsedSec)}` : ""}
             </Typography.Text>
           </div>
 
@@ -67,12 +89,17 @@ export function TableEmptyAndLoading({
             <Progress percent={progressPct} status="active" size="small" />
           </div>
 
-          <div style={{ width: "min(420px, 100%)" }}>
+          <div style={{ width: "min(460px, 100%)" }}>
             <Steps
               size="small"
-              current={Math.max(0, Math.min(1, currentStep - 1))}
-              items={STAGES.slice(0, 2).map((stage) => ({
-                title: stage.name,
+              current={Math.max(0, Math.min(visibleStages.length - 1, currentStep - 1))}
+              items={visibleStages.map((stage) => ({
+                title:
+                  stage.step === 1
+                    ? "Transcribe"
+                    : stage.step === 3
+                      ? "Khmer Voice"
+                      : stage.name,
                 status:
                   currentStep > stage.step
                     ? "finish"

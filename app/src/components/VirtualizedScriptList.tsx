@@ -45,6 +45,10 @@ interface VirtualizedScriptListProps {
   currentStep: number;
   statusLabel: string;
   latestLog: string;
+  runningMode?: "prepare" | "render" | "full" | null;
+  liveProgressPct?: number;
+  liveStageDetail?: string | null;
+  elapsedSec?: number;
   onPickVideo: () => void;
   onTranscribe: () => void;
   onLoadJson: () => void;
@@ -109,6 +113,10 @@ export const VirtualizedScriptList = forwardRef<
     currentStep,
     statusLabel,
     latestLog,
+    runningMode,
+    liveProgressPct,
+    liveStageDetail,
+    elapsedSec,
     onPickVideo,
     onTranscribe,
     onLoadJson,
@@ -263,6 +271,10 @@ export const VirtualizedScriptList = forwardRef<
           currentStep={currentStep}
           statusLabel={statusLabel}
           latestLog={latestLog}
+          runningMode={runningMode}
+          liveProgressPct={liveProgressPct}
+          liveStageDetail={liveStageDetail}
+          elapsedSec={elapsedSec}
           onPickVideo={onPickVideo}
           onTranscribe={onTranscribe}
           onLoadJson={onLoadJson}

@@ -506,19 +506,70 @@ body,
 
 .stage-pill {
   display: flex;
-  flex-direction: row;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
   justify-content: center;
-  gap: 5px;
+  gap: 2px;
   min-width: 0;
-  padding: 5px 6px;
-  border-radius: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-dim);
   font-size: 11px;
   font-weight: 500;
-  text-align: center;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.stage-pill:hover:not(:disabled) {
+  border-color: var(--border-bright);
+  background: var(--bg-hover);
+}
+
+.stage-pill:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.stage-pill:disabled {
+  cursor: default;
+  opacity: 0.9;
+}
+
+.stage-pill-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+
+.stage-pill-meta {
+  font-size: 9.5px;
+  font-weight: 400;
+  color: var(--text-dim);
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-left: 21px;
+  line-height: 1.25;
+}
+
+.stage-pill-error {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.08);
+  color: var(--error);
+}
+
+.stage-pill-error .stage-pill-badge {
+  background: var(--error);
+  color: #ffffff;
+}
+
+.stage-pill-error .stage-pill-meta {
+  color: var(--error);
 }
 
 .stage-pill-badge {

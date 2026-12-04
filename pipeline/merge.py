@@ -49,14 +49,29 @@ def escape_subtitles_filter_path(subtitle_path: Path) -> str:
     )
 
 
+# Automatic studio vocal chain applied to dubbed Khmer speech so neural TTS
+# sounds warmer, clearer over background music, and evenly leveled with zero
+# manual tweaking required.
+STUDIO_VOCAL_POLISH_FILTERS: tuple[str, ...] = (
+    "highpass=f=80",
+    "equalizer=f=180:t=q:w=1.2:g=1.5",
+    "equalizer=f=3200:t=q:w=1.4:g=2.0",
+    "acompressor=threshold=-20dB:ratio=2.5:attack=12:release=140:makeup=2.5dB",
+    "alimiter=limit=0.95:attack=5:release=50",
+)
+
+
 def _build_dub_audio_filters(
     dub_volume: float = 1.0,
     normalize_dub: bool = False,
+    studio_polish: bool = True,
 ) -> list[str]:
-    """Build optional foreground dub loudness/gain filters."""
+    """Build foreground dub vocal polish, loudness, and gain filters."""
     if not 0.1 <= dub_volume <= 3.0:
         raise ValueError(f"dub_volume must be between 0.1 and 3.0, got {dub_volume}.")
     filters: list[str] = []
+    if studio_polish:
+        filters.extend(STUDIO_VOCAL_POLISH_FILTERS)
     if normalize_dub:
         filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
     if abs(dub_volume - 1.0) > 1e-3:
