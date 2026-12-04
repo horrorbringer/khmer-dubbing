@@ -626,12 +626,14 @@ body,
 
 .table-head {
   display: grid;
-  grid-template-columns: 46px 132px 122px 1fr 146px 78px;
-  gap: 8px;
-  padding: 8px 10px;
-  font-size: 0.7rem;
+  grid-template-columns: 44px 136px 124px 1fr 148px 78px;
+  gap: 12px;
+  padding: 9px 14px;
+  font-size: 0.66rem;
   font-weight: 600;
-  color: var(--text-main);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-dim);
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
   flex-shrink: 0;
@@ -644,12 +646,16 @@ body,
 
 .table-row {
   display: grid;
-  grid-template-columns: 46px 132px 122px 1fr 146px 78px;
-  gap: 8px;
-  padding: 8px 10px;
+  grid-template-columns: 44px 136px 124px 1fr 148px 78px;
+  gap: 12px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   align-items: start;
-  transition: background 0.15s;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.table-row:nth-child(even) {
+  background: rgba(128, 128, 128, 0.025);
 }
 
 .table-row:hover {
@@ -671,41 +677,45 @@ body,
   align-items: center;
   gap: 6px;
   font-size: 0.74rem;
-  color: var(--text-muted);
-  padding-top: 4px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+  padding-top: 5px;
 }
 
 .col-time {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .time-inputs {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  gap: 5px;
 }
 
 .time-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 0.69rem;
+  font-size: 0.68rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   color: var(--text-dim);
 }
 
 .col-text {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
 }
 
 .row-km-input {
   font-family: "Kantumruy Pro", "Noto Sans Khmer", "Khmer OS Battambang", sans-serif !important;
-  font-size: 0.92rem !important;
-  line-height: 1.75 !important;
+  font-size: 0.95rem !important;
+  line-height: 1.8 !important;
 }
 
 .col-audio {
