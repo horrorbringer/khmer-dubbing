@@ -327,7 +327,7 @@ export const ScriptRow = memo(function ScriptRow({
           </Typography.Text>
         )}
         <Input.TextArea
-          autoSize={{ minRows: 2, maxRows: 4 }}
+          autoSize={{ minRows: 1, maxRows: 4 }}
           className="row-km-input"
           value={seg.km_text}
           onChange={(e) => onUpdateSegment(idx, { km_text: e.target.value })}
@@ -352,19 +352,19 @@ export const ScriptRow = memo(function ScriptRow({
       </div>
 
       <div className="col-voice">
-        <Space orientation="vertical" size={4} style={{ width: "100%" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, width: "100%" }}>
           {ttsBackend === "edge" ? (
             <Select
               size="small"
               value={speakerVoice}
               onChange={(val) => onSpeakerVoiceChange(speakerKey, val)}
               disabled={running}
-              style={{ width: "100%" }}
+              style={{ flex: 1, minWidth: 0 }}
               popupMatchSelectWidth={false}
               options={EDGE_VOICE_OPTIONS}
             />
           ) : (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12, flex: 1 }}>
               {ttsBackend === "gtts" ? "gTTS Khmer" : "MMS Offline"}
             </Typography.Text>
           )}
@@ -439,22 +439,25 @@ export const ScriptRow = memo(function ScriptRow({
               </div>
             }
           >
-            <Button
-              size="small"
-              block
-              icon={<SlidersOutlined />}
-              type={hasTuning ? "primary" : "default"}
-              ghost={hasTuning}
-              disabled={running}
-              onClick={(e) => e.stopPropagation()}
-              style={{ fontSize: 11 }}
+            <Tooltip
+              title={
+                !hasTuning
+                  ? "Tune line speed & pitch"
+                  : `Rate ${rate >= 0 ? "+" : ""}${rate}% · Pitch ${pitch >= 0 ? "+" : ""}${pitch}Hz`
+              }
             >
-              {!hasTuning
-                ? "Rate / Pitch"
-                : `${rate >= 0 ? "+" : ""}${rate}% / ${pitch >= 0 ? "+" : ""}${pitch}Hz`}
-            </Button>
+              <Button
+                size="small"
+                icon={<SlidersOutlined />}
+                type={hasTuning ? "primary" : "default"}
+                ghost={hasTuning}
+                disabled={running}
+                onClick={(e) => e.stopPropagation()}
+                aria-label="Rate / Pitch"
+              />
+            </Tooltip>
           </Popover>
-        </Space>
+        </div>
       </div>
 
       <div className="col-audio">

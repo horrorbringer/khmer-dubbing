@@ -648,7 +648,7 @@ body,
   display: grid;
   grid-template-columns: 44px 136px 124px 1fr 148px 78px;
   gap: 12px;
-  padding: 10px 14px;
+  padding: 7px 14px;
   border-bottom: 1px solid var(--border);
   align-items: start;
   transition: background 0.14s ease, box-shadow 0.14s ease;
@@ -714,8 +714,8 @@ body,
 
 .row-km-input {
   font-family: "Kantumruy Pro", "Noto Sans Khmer", "Khmer OS Battambang", sans-serif !important;
-  font-size: 0.95rem !important;
-  line-height: 1.8 !important;
+  font-size: 0.92rem !important;
+  line-height: 1.55 !important;
 }
 
 .col-audio {
