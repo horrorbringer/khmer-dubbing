@@ -626,7 +626,7 @@ body,
 
 .table-head {
   display: grid;
-  grid-template-columns: 44px 136px 124px 1fr 148px 78px;
+  grid-template-columns: 44px 136px 132px 1fr 104px;
   gap: 12px;
   padding: 9px 14px;
   font-size: 0.66rem;
@@ -646,7 +646,7 @@ body,
 
 .table-row {
   display: grid;
-  grid-template-columns: 44px 136px 124px 1fr 148px 78px;
+  grid-template-columns: 44px 136px 132px 1fr 104px;
   gap: 12px;
   padding: 7px 14px;
   border-bottom: 1px solid var(--border);

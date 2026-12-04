@@ -3542,8 +3542,7 @@ export default function App() {
                 <div>#</div>
                 <div>START / END</div>
                 <div>SPEAKER</div>
-                <div>DUB TEXT (SOURCE + KHMER)</div>
-                <div>VOICE PROFILE</div>
+                <div>DUB TEXT</div>
                 <div>AUDIO</div>
               </div>
 

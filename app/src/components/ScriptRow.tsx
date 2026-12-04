@@ -351,24 +351,23 @@ export const ScriptRow = memo(function ScriptRow({
         )}
       </div>
 
-      <div className="col-voice">
-        <div style={{ display: "flex", alignItems: "center", gap: 4, width: "100%" }}>
-          {ttsBackend === "edge" ? (
-            <Select
+      <div className="col-audio">
+        <Space size={4}>
+          <Tooltip title="Preview Khmer TTS">
+            <Button
               size="small"
-              value={speakerVoice}
-              onChange={(val) => onSpeakerVoiceChange(speakerKey, val)}
-              disabled={running}
-              style={{ flex: 1, minWidth: 0 }}
-              popupMatchSelectWidth={false}
-              options={EDGE_VOICE_OPTIONS}
+              type="primary"
+              ghost
+              icon={<CaretRightOutlined />}
+              loading={isPreviewLoading}
+              disabled={running || retranslating || !seg.km_text.trim()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onPreviewSegment(idx);
+              }}
+              aria-label={`Preview line ${idx + 1}`}
             />
-          ) : (
-            <Typography.Text type="secondary" style={{ fontSize: 12, flex: 1 }}>
-              {ttsBackend === "gtts" ? "gTTS Khmer" : "MMS Offline"}
-            </Typography.Text>
-          )}
-
+          </Tooltip>
           <Popover
             trigger="click"
             placement="left"
@@ -457,26 +456,6 @@ export const ScriptRow = memo(function ScriptRow({
               />
             </Tooltip>
           </Popover>
-        </div>
-      </div>
-
-      <div className="col-audio">
-        <Space size={4}>
-          <Tooltip title="Preview Khmer TTS">
-            <Button
-              size="small"
-              type="primary"
-              ghost
-              icon={<CaretRightOutlined />}
-              loading={isPreviewLoading}
-              disabled={running || retranslating || !seg.km_text.trim()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onPreviewSegment(idx);
-              }}
-              aria-label={`Preview line ${idx + 1}`}
-            />
-          </Tooltip>
           <Dropdown
             trigger={["click"]}
             placement="bottomRight"
