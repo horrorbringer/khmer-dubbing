@@ -352,7 +352,7 @@ export const ScriptRow = memo(function ScriptRow({
       </div>
 
       <div className="col-voice">
-        <Space direction="vertical" size={4} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={4} style={{ width: "100%" }}>
           {ttsBackend === "edge" ? (
             <Select
               size="small"

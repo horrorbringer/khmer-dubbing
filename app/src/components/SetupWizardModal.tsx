@@ -80,7 +80,7 @@ export function SetupWizardModal({
       onCancel={() => {
         if (!installing) onClose();
       }}
-      maskClosable={!installing}
+      mask={{ closable: !installing }}
       closable={!installing}
       width={620}
       title={
