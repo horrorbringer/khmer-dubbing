@@ -10,8 +10,31 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.audio import run_ffmpeg
+from pipeline.device import resolve_torch_device
 
 DEFAULT_VOCAL_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
+
+
+def _configure_safe_separator_device(separator: Any) -> None:
+    """Force CPU on audio-separator when PyTorch CUDA kernels cannot execute.
+
+    `audio_separator.Separator` only checks `torch.cuda.is_available()`, which
+    returns True on older GPUs (e.g. Maxwell GTX 950M sm_50) whose architecture
+    is not compiled into modern PyTorch CUDA builds, causing a runtime crash.
+    """
+    if resolve_torch_device() == "cuda":
+        return
+    if hasattr(separator, "torch_device"):
+        try:
+            import torch
+
+            cpu = torch.device("cpu")
+            separator.torch_device = cpu
+            separator.torch_device_cpu = cpu
+        except Exception:
+            pass
+    if hasattr(separator, "onnx_execution_provider"):
+        separator.onnx_execution_provider = ["CPUExecutionProvider"]
 
 
 def get_cached_instrumental_path(
@@ -101,6 +124,7 @@ def separate_instrumental(
             output_single_stem="Instrumental",
             sample_rate=44100,
         )
+        _configure_safe_separator_device(separator)
         separator.load_model(model_filename=model_filename)
         generated = separator.separate(
             str(input_audio_path),
@@ -200,6 +224,7 @@ def separate_stems(
             output_format="WAV",
             sample_rate=44100,
         )
+        _configure_safe_separator_device(separator)
         separator.load_model(model_filename=model_filename)
         generated = separator.separate(
             str(input_audio_path),

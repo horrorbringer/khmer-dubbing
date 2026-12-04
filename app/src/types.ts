@@ -511,6 +511,85 @@ export function mergeSpeakerInSegments(
   return { segments: movedCount > 0 ? next : segments, movedCount };
 }
 
+export const DEFAULT_KHMER_VOICE_PREVIEW_TEXT =
+  "សួស្តី! នេះជាសំឡេងខ្មែរសម្រាប់ការបញ្ចូលសំឡេង។";
+
+/**
+ * Rename a speaker across all segments while guarding against empty names or
+ * collisions with another existing speaker.
+ */
+export function renameSpeakerInSegments(
+  segments: Segment[],
+  oldName: string,
+  newName: string,
+  existingSpeakers: readonly string[],
+): {
+  ok: boolean;
+  reason?: string;
+  newName: string;
+  segments: Segment[];
+  renamedCount: number;
+} {
+  const src = String(oldName || "").trim();
+  const dst = String(newName || "").trim();
+  if (!src || !dst) {
+    return { ok: false, reason: "Speaker name cannot be empty.", newName: dst, segments, renamedCount: 0 };
+  }
+  if (src === dst) {
+    return { ok: true, newName: dst, segments, renamedCount: 0 };
+  }
+  if (existingSpeakers.includes(dst)) {
+    return {
+      ok: false,
+      reason: `"${dst}" already exists — use Merge to combine speakers.`,
+      newName: dst,
+      segments,
+      renamedCount: 0,
+    };
+  }
+  let renamedCount = 0;
+  const next = segments.map((seg) => {
+    if (seg.speaker === src) {
+      renamedCount += 1;
+      return { ...seg, speaker: dst };
+    }
+    return seg;
+  });
+  return {
+    ok: true,
+    newName: dst,
+    segments: renamedCount > 0 ? next : segments,
+    renamedCount,
+  };
+}
+
+/**
+ * Pick a short Khmer sample line for previewing a speaker's assigned voice.
+ */
+export function getSpeakerPreviewSampleText(
+  segments: readonly Segment[],
+  speaker: string,
+): string {
+  for (const seg of segments) {
+    if (seg.speaker === speaker && seg.km_text && seg.km_text.trim()) {
+      const cleaned = seg.km_text.trim();
+      return cleaned.length > 120 ? cleaned.slice(0, 120) : cleaned;
+    }
+  }
+  return DEFAULT_KHMER_VOICE_PREVIEW_TEXT;
+}
+
+/**
+ * Filter segments to a specific speaker (or return all if speakerFilter is null/empty).
+ */
+export function matchesSpeakerFilter(
+  seg: Pick<Segment, "speaker">,
+  speakerFilter: string | null | undefined,
+): boolean {
+  if (!speakerFilter) return true;
+  return (seg.speaker || "SPEAKER_00") === speakerFilter;
+}
+
 export const SOURCE_LANGUAGES = [
   { id: "auto", label: "Auto-detect" },
   { id: "en", label: "English (en)" },

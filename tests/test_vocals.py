@@ -55,3 +55,26 @@ def test_separate_instrumental_writes_output_wav(tmp_path: Path) -> None:
 def test_separate_instrumental_missing_input(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         vocals.separate_instrumental(tmp_path / "nope.wav", tmp_path / "out.wav")
+
+
+def test_configure_safe_separator_device_forces_cpu_when_cuda_unusable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeSep:
+        def __init__(self) -> None:
+            self.torch_device = "cuda:0"
+            self.torch_device_cpu = "cpu"
+            self.onnx_execution_provider = ["CUDAExecutionProvider"]
+
+    monkeypatch.setattr(vocals, "resolve_torch_device", lambda: "cpu")
+    sep = FakeSep()
+    vocals._configure_safe_separator_device(sep)
+    assert str(sep.torch_device) == "cpu"
+    assert sep.onnx_execution_provider == ["CPUExecutionProvider"]
+
+    # When CUDA is actually usable, leave separator's GPU config untouched.
+    monkeypatch.setattr(vocals, "resolve_torch_device", lambda: "cuda")
+    sep_gpu = FakeSep()
+    vocals._configure_safe_separator_device(sep_gpu)
+    assert sep_gpu.torch_device == "cuda:0"
+    assert sep_gpu.onnx_execution_provider == ["CUDAExecutionProvider"]

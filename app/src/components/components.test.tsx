@@ -4,14 +4,18 @@ import type { EnvStatus, LlmConfig, Segment } from "../types";
 import {
   ASR_CLOUD_STORAGE_KEY,
   ASR_LOCAL_MODELS,
+  DEFAULT_KHMER_VOICE_PREVIEW_TEXT,
   DEFAULT_STUDIO_TOOL_SETTINGS,
   EDGE_VOICES,
   SOURCE_LANGUAGES,
   STUDIO_DEFAULTS_STORAGE_KEY,
   createDefaultAsrCloudConfigs,
+  getSpeakerPreviewSampleText,
   loadAsrCloudConfigs,
   loadStudioToolDefaults,
+  matchesSpeakerFilter,
   mergeSpeakerInSegments,
+  renameSpeakerInSegments,
   saveStudioToolDefaults,
 } from "../types";
 import { StudioLogo } from "./Icons";
@@ -714,6 +718,42 @@ describe("SettingsModal & StudioLogo", () => {
     const noop = mergeSpeakerInSegments(segs, "SPEAKER_00", "SPEAKER_00");
     expect(noop.movedCount).toBe(0);
     expect(noop.segments).toBe(segs);
+  });
+
+  it("renames speakers safely and picks Khmer preview sample text", () => {
+    const segs: Segment[] = [
+      { start: 0, end: 2, speaker: "SPEAKER_00", source_text: "Hi", km_text: "សួស្តីបង" },
+      { start: 2, end: 4, speaker: "SPEAKER_01", source_text: "Hey", km_text: "" },
+    ];
+    const renamed = renameSpeakerInSegments(segs, "SPEAKER_00", "  Hero  ", [
+      "SPEAKER_00",
+      "SPEAKER_01",
+    ]);
+    expect(renamed.ok).toBe(true);
+    expect(renamed.newName).toBe("Hero");
+    expect(renamed.renamedCount).toBe(1);
+    expect(renamed.segments[0].speaker).toBe("Hero");
+    expect(segs[0].speaker).toBe("SPEAKER_00");
+
+    // Rejects collision with an existing speaker.
+    const dup = renameSpeakerInSegments(segs, "SPEAKER_00", "SPEAKER_01", [
+      "SPEAKER_00",
+      "SPEAKER_01",
+    ]);
+    expect(dup.ok).toBe(false);
+    expect(dup.reason).toMatch(/already exists/i);
+
+    // Picks speaker's first Khmer line, or falls back to default Khmer greeting.
+    expect(getSpeakerPreviewSampleText(segs, "SPEAKER_00")).toBe("សួស្តីបង");
+    expect(getSpeakerPreviewSampleText(segs, "SPEAKER_01")).toBe(
+      DEFAULT_KHMER_VOICE_PREVIEW_TEXT,
+    );
+
+    // Speaker filter matches exact speaker or allows all when null.
+    expect(segs.filter((s) => matchesSpeakerFilter(s, null))).toHaveLength(2);
+    expect(segs.filter((s) => matchesSpeakerFilter(s, "SPEAKER_01"))).toEqual([
+      segs[1],
+    ]);
   });
 
   it("offers Khmer as a source language and a speed/size guide for local Whisper", () => {

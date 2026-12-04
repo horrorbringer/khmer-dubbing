@@ -14,6 +14,7 @@ import {
   ExpandAltOutlined,
   ExportOutlined,
   FileTextOutlined,
+  FilterOutlined,
   FolderAddOutlined,
   FolderOpenOutlined,
   HistoryOutlined,
@@ -117,10 +118,13 @@ import {
   getBaseName,
   getSegmentWarning,
   getSpeakerPalette,
+  getSpeakerPreviewSampleText,
   loadAsrCloudConfigs,
   loadStudioToolDefaults,
   loadVoiceProfiles,
+  matchesSpeakerFilter,
   mergeSpeakerInSegments,
+  renameSpeakerInSegments,
   resolveSpeakerVoicesFromGenders,
   saveVoiceProfiles,
   saveStudioToolDefaults,
@@ -176,6 +180,9 @@ export default function App() {
   const [undoStack, setUndoStack] = useState<Segment[][]>([]);
   const [redoStack, setRedoStack] = useState<Segment[][]>([]);
   const [customSpeakers, setCustomSpeakers] = useState<string[]>([]);
+  const [renamingSpeaker, setRenamingSpeaker] = useState<string | null>(null);
+  const [renameSpeakerDraft, setRenameSpeakerDraft] = useState("");
+  const [previewingSpeaker, setPreviewingSpeaker] = useState<string | null>(null);
   const [speakerVoices, setSpeakerVoices] = useState<Record<string, string>>({
     SPEAKER_00: EDGE_VOICES[0].id,
   });
@@ -234,6 +241,7 @@ export default function App() {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [warningsOnly, setWarningsOnly] = useState(false);
+  const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
   const [showLogsDrawer, setShowLogsDrawer] = useState(false);
   const [showBatchDrawer, setShowBatchDrawer] = useState(false);
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
@@ -360,6 +368,9 @@ export default function App() {
     return segments
       .map((seg, idx) => ({ seg, idx }))
       .filter(({ seg, idx }) => {
+        if (!matchesSpeakerFilter(seg, speakerFilter)) {
+          return false;
+        }
         if (warningsOnly && !getSegmentWarning(seg, previewMeta[idx], segments[idx + 1])) {
           return false;
         }
@@ -370,7 +381,7 @@ export default function App() {
           (seg.speaker || "").toLowerCase().includes(q)
         );
       });
-  }, [segments, searchQuery, warningsOnly, previewMeta]);
+  }, [segments, searchQuery, warningsOnly, speakerFilter, previewMeta]);
 
   const activePlaybackSegment = useMemo(() => {
     return (
@@ -1499,13 +1510,74 @@ export default function App() {
   }
 
   function handleAddSpeaker() {
-    const nextIdx = speakers.length;
-    const newId = `SPEAKER_${String(nextIdx).padStart(2, "0")}`;
+    let nextIdx = speakers.length;
+    let newId = `SPEAKER_${String(nextIdx).padStart(2, "0")}`;
+    while (speakers.includes(newId)) {
+      nextIdx += 1;
+      newId = `SPEAKER_${String(nextIdx).padStart(2, "0")}`;
+    }
     setCustomSpeakers((prev) => [...prev, newId]);
     setSpeakerVoices((prev) => ({
       ...prev,
       [newId]: nextIdx % 2 === 1 ? EDGE_VOICES[1].id : EDGE_VOICES[0].id,
     }));
+  }
+
+  function handleRenameSpeaker(oldName: string, rawNewName: string) {
+    setRenamingSpeaker(null);
+    const trimmed = rawNewName.trim();
+    if (!trimmed || trimmed === oldName) {
+      return;
+    }
+    const result = renameSpeakerInSegments(segments, oldName, trimmed, speakers);
+    if (!result.ok) {
+      setErrorMsg(result.reason || "Could not rename speaker.");
+      return;
+    }
+    setErrorMsg("");
+    if (result.renamedCount > 0) {
+      pushUndoSnapshot(segments);
+      setSegments(result.segments);
+    }
+    speakerVoicesEditedRef.current = true;
+    setCustomSpeakers((prev) =>
+      prev.map((spk) => (spk === oldName ? result.newName : spk)),
+    );
+    setSpeakerVoices((prev) => {
+      const voice = prev[oldName] || ttsVoice;
+      const next = { ...prev, [result.newName]: voice };
+      delete next[oldName];
+      return next;
+    });
+    setSpeakerFilter((prev) => (prev === oldName ? result.newName : prev));
+    setStatusLabel(`Renamed ${oldName} → ${result.newName}`);
+  }
+
+  async function handlePreviewSpeakerVoice(spk: string) {
+    const voice = speakerVoices[spk] || ttsVoice;
+    const sampleText = getSpeakerPreviewSampleText(segments, spk);
+    setPreviewingSpeaker(spk);
+    setErrorMsg("");
+    try {
+      const res = await invoke<PreviewResult>("preview_segment_tts", {
+        text: sampleText,
+        slotDuration: 0,
+        backend: ttsBackend,
+        voice,
+        rate: 0,
+        pitch: 0,
+      });
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+      }
+      const audio = new Audio(convertFileSrc(res.wavPath));
+      previewAudioRef.current = audio;
+      await audio.play();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setPreviewingSpeaker(null);
+    }
   }
 
   function handleMergeSpeaker(sourceSpeaker: string, targetSpeaker: string) {
@@ -1529,6 +1601,7 @@ export default function App() {
       delete next[sourceSpeaker];
       return next;
     });
+    setSpeakerFilter((prev) => (prev === sourceSpeaker ? targetSpeaker : prev));
     setStatusLabel(
       movedCount > 0
         ? `Merged ${sourceSpeaker} → ${targetSpeaker} (${movedCount} line${movedCount === 1 ? "" : "s"})`
@@ -3133,6 +3206,18 @@ export default function App() {
                   Warnings ({warningIndices.length})
                 </Button>
 
+                {speakerFilter && (
+                  <Tag
+                    color="blue"
+                    closable
+                    onClose={() => setSpeakerFilter(null)}
+                    style={{ marginInlineEnd: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
+                  >
+                    <FilterOutlined />
+                    {speakerFilter} ({speakerLineCounts[speakerFilter] ?? 0})
+                  </Tag>
+                )}
+
                 <Select
                   size="small"
                   value={ttsBackend}
@@ -3326,24 +3411,75 @@ export default function App() {
                     const palette = getSpeakerPalette(spk, speakers);
                     const lineCount = speakerLineCounts[spk] ?? 0;
                     const mergeTargets = speakers.filter((other) => other !== spk);
+                    const isRenaming = renamingSpeaker === spk;
                     return (
                       <Space key={spk} size={4}>
-                        <Badge
-                          color={palette.dot}
-                          text={
-                            <span>
-                              {spk}
-                              {segments.length > 0 && (
-                                <Typography.Text
-                                  type="secondary"
-                                  style={{ fontSize: 11, marginLeft: 3 }}
-                                >
-                                  ({lineCount})
-                                </Typography.Text>
-                              )}
+                        {isRenaming ? (
+                          <Input
+                            size="small"
+                            autoFocus
+                            value={renameSpeakerDraft}
+                            onChange={(e) => setRenameSpeakerDraft(e.target.value)}
+                            onPressEnter={() =>
+                              handleRenameSpeaker(spk, renameSpeakerDraft)
+                            }
+                            onBlur={() =>
+                              handleRenameSpeaker(spk, renameSpeakerDraft)
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                setRenamingSpeaker(null);
+                              }
+                            }}
+                            style={{ width: 112 }}
+                            maxLength={32}
+                            aria-label={`Rename ${spk}`}
+                          />
+                        ) : (
+                          <Tooltip title="Click to rename speaker">
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => {
+                                if (running) return;
+                                setRenamingSpeaker(spk);
+                                setRenameSpeakerDraft(spk);
+                              }}
+                              onKeyDown={(e) => {
+                                if (
+                                  !running &&
+                                  (e.key === "Enter" || e.key === " ")
+                                ) {
+                                  e.preventDefault();
+                                  setRenamingSpeaker(spk);
+                                  setRenameSpeakerDraft(spk);
+                                }
+                              }}
+                              style={{
+                                cursor: running ? "default" : "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                              }}
+                            >
+                              <Badge
+                                color={palette.dot}
+                                text={
+                                  <span>
+                                    {spk}
+                                    {segments.length > 0 && (
+                                      <Typography.Text
+                                        type="secondary"
+                                        style={{ fontSize: 11, marginLeft: 3 }}
+                                      >
+                                        ({lineCount})
+                                      </Typography.Text>
+                                    )}
+                                  </span>
+                                }
+                              />
                             </span>
-                          }
-                        />
+                          </Tooltip>
+                        )}
                         <Select
                           size="small"
                           value={speakerVoices[spk] || ttsVoice}
@@ -3362,6 +3498,39 @@ export default function App() {
                             label: v.label,
                           }))}
                         />
+                        <Tooltip title={`Preview ${spk}'s Khmer voice`}>
+                          <Button
+                            size="small"
+                            type="text"
+                            icon={<SoundOutlined />}
+                            loading={previewingSpeaker === spk}
+                            disabled={running || (previewingSpeaker !== null && previewingSpeaker !== spk)}
+                            onClick={() => handlePreviewSpeakerVoice(spk)}
+                            aria-label={`Preview ${spk} voice`}
+                            style={{ paddingInline: 4 }}
+                          />
+                        </Tooltip>
+                        {segments.length > 0 && (
+                          <Tooltip
+                            title={
+                              speakerFilter === spk
+                                ? `Showing only ${spk} — click to show all`
+                                : `Filter script to ${spk}'s lines`
+                            }
+                          >
+                            <Button
+                              size="small"
+                              type={speakerFilter === spk ? "primary" : "text"}
+                              ghost={speakerFilter === spk}
+                              icon={<FilterOutlined />}
+                              onClick={() =>
+                                setSpeakerFilter((prev) => (prev === spk ? null : spk))
+                              }
+                              aria-label={`Filter by ${spk}`}
+                              style={{ paddingInline: 4 }}
+                            />
+                          </Tooltip>
+                        )}
                         {mergeTargets.length > 0 && (
                           <Dropdown
                             trigger={["click"]}
