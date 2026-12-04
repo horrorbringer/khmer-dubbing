@@ -3351,6 +3351,11 @@ export default function App() {
                               speakerVoicesEditedRef.current = true;
                               setTtsVoice(profile.defaultVoice);
                               setSpeakerVoices({ ...profile.speakerVoices });
+                              setCustomSpeakers((prev) =>
+                                Array.from(
+                                  new Set([...prev, ...Object.keys(profile.speakerVoices)]),
+                                ).sort(),
+                              );
                               setStatusLabel(`Applied cast "${profile.name}"`);
                             },
                           })),
@@ -3400,6 +3405,11 @@ export default function App() {
                                     speakerVoicesEditedRef.current = true;
                                     setTtsVoice(profile.defaultVoice);
                                     setSpeakerVoices({ ...profile.speakerVoices });
+                                    setCustomSpeakers((prev) =>
+                                      Array.from(
+                                        new Set([...prev, ...Object.keys(profile.speakerVoices)]),
+                                      ).sort(),
+                                    );
                                     setStatusLabel(`Applied voice cast "${profile.name}"`);
                                   },
                                 })),
