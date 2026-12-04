@@ -2882,24 +2882,22 @@ export default function App() {
                     {renderQc.summary}
                   </Typography.Text>
                 </div>
-                <Space size={[4, 4]} wrap>
-                  {renderQc.checks.map((check) => (
-                    <Tooltip key={check.id} title={check.detail}>
-                      <Tag
-                        className="render-qc-tag"
-                        color={
-                          check.status === "pass"
-                            ? "green"
-                            : check.status === "warn"
-                              ? "gold"
-                              : "red"
-                        }
-                      >
-                        {check.label}
-                      </Tag>
-                    </Tooltip>
-                  ))}
-                </Space>
+                {renderQc.checks.some((c) => c.status !== "pass") && (
+                  <Space size={[4, 4]} wrap>
+                    {renderQc.checks
+                      .filter((check) => check.status !== "pass")
+                      .map((check) => (
+                        <Tooltip key={check.id} title={check.detail}>
+                          <Tag
+                            className="render-qc-tag"
+                            color={check.status === "warn" ? "gold" : "red"}
+                          >
+                            {check.label}
+                          </Tag>
+                        </Tooltip>
+                      ))}
+                  </Space>
+                )}
               </div>
             )}
 
