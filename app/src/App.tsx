@@ -318,9 +318,9 @@ export default function App() {
   );
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
-      return localStorage.getItem("khmer-dub-theme") === "dark" ? "dark" : "light";
+      return localStorage.getItem("khmer-dub-theme") === "light" ? "light" : "dark";
     } catch {
-      return "light";
+      return "dark";
     }
   });
 
@@ -518,6 +518,44 @@ export default function App() {
       setStatusLabel(`Exported audio to ${getBaseName(out)}`);
     } catch (err) {
       setErrorMsg(`Audio export failed: ${String(err)}`);
+    }
+  }
+
+  async function handleExportVerticalShort() {
+    const sourceMedia = finishedVideo || videoPath;
+    if (!sourceMedia) return;
+    const base = getBaseName(sourceMedia).replace(/\.[^/.]+$/, "");
+    const targetPath = await save({
+      title: "Export 9:16 Vertical Short (TikTok / Reels)",
+      defaultPath: `${base}_9x16_short.mp4`,
+      filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+    });
+    if (!targetPath) return;
+    setErrorMsg("");
+    setStatusLabel("Exporting 9:16 vertical short…");
+    try {
+      // Avoid double-burning subtitles if finishedVideo already has burned subs.
+      const attachSubs =
+        !(finishedVideo && burnSubtitles) &&
+        segments.length > 0 &&
+        Boolean(translatedJsonPath.trim());
+      if (attachSubs) {
+        await invoke("save_translated_segments", {
+          path: translatedJsonPath.trim(),
+          segments,
+        });
+      }
+      const out = await invoke<string>("export_vertical_short", {
+        videoPath: sourceMedia,
+        outputPath: targetPath,
+        translatedJson: attachSubs ? translatedJsonPath.trim() : null,
+        dualSubtitles,
+        subtitleFontSize: Math.max(22, subtitleFontSize),
+        subtitleBox: true,
+      });
+      setStatusLabel(`Exported 9:16 short: ${getBaseName(out)}`);
+    } catch (err) {
+      setErrorMsg(`9:16 export failed: ${String(err)}`);
     }
   }
 
@@ -2822,14 +2860,19 @@ export default function App() {
             ? antdTheme.darkAlgorithm
             : antdTheme.defaultAlgorithm,
         token: {
-          colorPrimary: theme === "dark" ? "#3b82f6" : "#2563eb",
-          colorBgContainer: theme === "dark" ? "#11151d" : "#ffffff",
-          colorBgElevated: theme === "dark" ? "#171c27" : "#ffffff",
-          colorBorder: theme === "dark" ? "#222938" : "#e5e9f0",
-          borderRadius: 7,
+          colorPrimary: theme === "dark" ? "#fab283" : "#d97706",
+          colorBgContainer: theme === "dark" ? "#111112" : "#ffffff",
+          colorBgElevated: theme === "dark" ? "#18181b" : "#ffffff",
+          colorBorder: theme === "dark" ? "#26262a" : "#e4e4e7",
+          borderRadius: 5,
           fontSize: 13,
           fontFamily:
             '"Kantumruy Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Khmer", "Khmer OS Battambang", sans-serif',
+        },
+        components: {
+          Button: {
+            primaryColor: theme === "dark" ? "#0a0a0a" : "#ffffff",
+          },
         },
       }}
     >
@@ -3817,6 +3860,13 @@ export default function App() {
                           },
                         ],
                       },
+                      {
+                        key: "export-short-9x16",
+                        icon: <VideoCameraAddOutlined />,
+                        label: "Export 9:16 Short (TikTok / Reels)",
+                        disabled: running || (!finishedVideo && !videoPath),
+                        onClick: () => void handleExportVerticalShort(),
+                      },
                       { type: "divider" },
                       {
                         key: "export-project",
@@ -4390,6 +4440,52 @@ export default function App() {
                 onAddAfter={handleRowAddAfter}
                 onRemoveSegment={handleRowRemoveSegment}
               />
+
+              {segments.length > 0 && (
+                <div className="table-footer-bar">
+                  <div className="table-footer-legend">
+                    <span className="table-footer-item">
+                      <span
+                        className="table-footer-dot"
+                        style={{ background: "var(--success)" }}
+                      />
+                      Ready ({Math.max(0, translatedLineCount - warningIndices.length)})
+                    </span>
+                    <span
+                      className="table-footer-item"
+                      role={warningIndices.length > 0 ? "button" : undefined}
+                      tabIndex={warningIndices.length > 0 ? 0 : undefined}
+                      onClick={
+                        warningIndices.length > 0
+                          ? handleJumpNextWarning
+                          : undefined
+                      }
+                      style={{
+                        cursor: warningIndices.length > 0 ? "pointer" : "default",
+                        color:
+                          warningIndices.length > 0
+                            ? "var(--error)"
+                            : "var(--text-dim)",
+                      }}
+                    >
+                      <span
+                        className="table-footer-dot"
+                        style={{
+                          background:
+                            warningIndices.length > 0
+                              ? "var(--error)"
+                              : "var(--border-bright)",
+                        }}
+                      />
+                      Needs attention ({warningIndices.length})
+                    </span>
+                  </div>
+                  <span>
+                    Showing {filteredRows.length}/{segments.length} lines ·{" "}
+                    {speakers.length} speaker{speakers.length === 1 ? "" : "s"}
+                  </span>
+                </div>
+              )}
             </div>
                   </main>
                 </Splitter.Panel>

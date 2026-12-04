@@ -1290,6 +1290,75 @@ async fn export_audio_track(
 }
 
 #[tauri::command]
+async fn export_vertical_short(
+    app: AppHandle,
+    video_path: String,
+    output_path: String,
+    translated_json: Option<String>,
+    dual_subtitles: bool,
+    subtitle_font_size: u32,
+    subtitle_box: bool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let mut args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.shorts".to_string(),
+            video_path,
+            "-o".to_string(),
+            output_path.clone(),
+            "--subtitle-font-size".to_string(),
+            subtitle_font_size.to_string(),
+        ];
+        if let Some(ref tr) = translated_json {
+            if !tr.trim().is_empty() {
+                args.push("--translated-json".to_string());
+                args.push(tr.clone());
+            }
+        }
+        if dual_subtitles {
+            args.push("--dual-subtitles".to_string());
+        }
+        if !subtitle_box {
+            args.push("--no-subtitle-box".to_string());
+        }
+
+        let mut cmd = Command::new(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PATH", &augmented_path)
+            .env("PYTHONUTF8", "1");
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to run 9:16 vertical short export: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(format!("9:16 vertical short export failed:\n{tail}"));
+        }
+        Ok(output_path)
+    })
+    .await
+    .map_err(|e| format!("Vertical short export task panicked: {e}"))?
+}
+
+#[tauri::command]
 fn export_subtitles_file(
     app: AppHandle,
     translated_json_path: String,
@@ -2400,6 +2469,7 @@ pub fn run() {
             load_translated_json,
             save_project_json,
             export_audio_track,
+            export_vertical_short,
             export_subtitles_file,
             preview_segment_tts,
             preview_segments_batch,
