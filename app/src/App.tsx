@@ -112,8 +112,10 @@ import {
   LLM_PROVIDER_DEFAULTS,
   SOURCE_LANGUAGES,
   STAGES,
+  autoFixTimingOverlaps,
   buildDubOutputPath,
   compareEpisodeNames,
+  countTimingIssues,
   formatTimecode,
   getBaseName,
   getSegmentWarning,
@@ -363,6 +365,21 @@ export default function App() {
     return indices;
   }, [segments, previewMeta]);
 
+  const timingIssueCount = useMemo(
+    () => countTimingIssues(segments),
+    [segments],
+  );
+
+  function handleAutoFixTiming() {
+    const { segments: fixed, fixedCount } = autoFixTimingOverlaps(segments);
+    if (fixedCount === 0) return;
+    pushUndoSnapshot(segments);
+    setSegments(fixed);
+    setStatusLabel(
+      `Fixed timing on ${fixedCount} line${fixedCount === 1 ? "" : "s"}`,
+    );
+  }
+
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return segments
@@ -390,6 +407,22 @@ export default function App() {
       ) ?? null
     );
   }, [segments, currentTime]);
+
+  const previewOverlaySegment = useMemo(() => {
+    if (activePlaybackSegment) return activePlaybackSegment;
+    // When paused between lines with Burn Subs enabled, preview the first
+    // visible line so subtitle font/position/box tweaks are immediately visible.
+    if (!isPlaying && burnSubtitles) {
+      const visible = filteredRows.find(
+        ({ seg }) => seg.km_text.trim() || seg.source_text.trim(),
+      )?.seg;
+      if (visible) return visible;
+      return (
+        segments.find((s) => s.km_text.trim() || s.source_text.trim()) ?? null
+      );
+    }
+    return null;
+  }, [activePlaybackSegment, isPlaying, burnSubtitles, filteredRows, segments]);
 
   const renderedVideoFrame = useMemo(() => {
     const sw = stageBox.w;
@@ -2848,9 +2881,9 @@ export default function App() {
                   />
                   {showSubtitleOverlay &&
                     !(monitorMode === "dubbed" && burnSubtitles && finishedVideo) &&
-                    activePlaybackSegment &&
-                    (activePlaybackSegment.km_text.trim() ||
-                      activePlaybackSegment.source_text.trim()) && (() => {
+                    previewOverlaySegment &&
+                    (previewOverlaySegment.km_text.trim() ||
+                      previewOverlaySegment.source_text.trim()) && (() => {
                       const frameH = Math.max(renderedVideoFrame.height || 288, 120);
                       const scaledFont = Math.max(
                         11,
@@ -2884,23 +2917,23 @@ export default function App() {
                                 : { bottom: `${scaledMargin}px`, top: "auto" }
                             }
                           >
-                            {activePlaybackSegment.km_text.trim() && (
+                            {previewOverlaySegment.km_text.trim() && (
                               <div
                                 className={`sub-km ${burnSubtitles && !subtitleBox ? "sub-km-burn" : ""}`}
                                 style={{ fontSize: `${scaledFont}px` }}
                               >
-                                {activePlaybackSegment.km_text}
+                                {previewOverlaySegment.km_text}
                               </div>
                             )}
                             {dualSubtitles &&
-                              activePlaybackSegment.source_text.trim() && (
+                              previewOverlaySegment.source_text.trim() && (
                                 <div
                                   className={`sub-src ${burnSubtitles && !subtitleBox ? "sub-src-burn" : ""}`}
                                   style={{
                                     fontSize: `${Math.max(10, Math.round(scaledFont * 0.78))}px`,
                                   }}
                                 >
-                                  {activePlaybackSegment.source_text}
+                                  {previewOverlaySegment.source_text}
                                 </div>
                               )}
                           </div>
@@ -3205,6 +3238,19 @@ export default function App() {
                 >
                   Warnings ({warningIndices.length})
                 </Button>
+
+                {timingIssueCount > 0 && (
+                  <Tooltip title="Automatically trim overlapping line boundaries and expand tiny slots (Ctrl+Z to undo)">
+                    <Button
+                      size="small"
+                      icon={<ThunderboltOutlined />}
+                      onClick={handleAutoFixTiming}
+                      disabled={running}
+                    >
+                      Fix Timing ({timingIssueCount})
+                    </Button>
+                  </Tooltip>
+                )}
 
                 {speakerFilter && (
                   <Tag

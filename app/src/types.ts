@@ -590,6 +590,74 @@ export function matchesSpeakerFilter(
   return (seg.speaker || "SPEAKER_00") === speakerFilter;
 }
 
+/**
+ * Count segments that overlap the next segment or have a tiny/inverted slot.
+ */
+export function countTimingIssues(segments: readonly Segment[]): number {
+  let count = 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    const next = segments[i + 1];
+    if (seg.end - seg.start <= 0.15) {
+      count += 1;
+    } else if (next && seg.end > next.start + 0.05) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Cleanly resolve overlapping segment end/start boundaries and expand tiny
+ * (< 0.15s) slots without mutating the input array.
+ */
+export function autoFixTimingOverlaps(
+  segments: readonly Segment[],
+  gapSec = 0.02,
+  minSlotSec = 0.25,
+): { segments: Segment[]; fixedCount: number } {
+  if (segments.length === 0) {
+    return { segments: [], fixedCount: 0 };
+  }
+  const round3 = (v: number) => Math.round(Math.max(0, v) * 1000) / 1000;
+  const next = segments.map((s) => ({ ...s }));
+  let fixedCount = 0;
+
+  for (let i = 0; i < next.length; i += 1) {
+    const seg = next[i];
+    const origStart = seg.start;
+    const origEnd = seg.end;
+
+    if (seg.start < 0) seg.start = 0;
+    if (i > 0 && seg.start < next[i - 1].end + gapSec) {
+      seg.start = round3(next[i - 1].end + gapSec);
+    }
+
+    const upcoming = next[i + 1];
+    if (seg.end - seg.start <= 0.15) {
+      const targetEnd = seg.start + minSlotSec;
+      seg.end = upcoming
+        ? round3(Math.max(seg.start + 0.16, Math.min(targetEnd, upcoming.start - gapSec)))
+        : round3(targetEnd);
+    }
+
+    if (upcoming && seg.end > upcoming.start + 0.05) {
+      const clampedEnd = round3(upcoming.start - gapSec);
+      if (clampedEnd - seg.start >= 0.2) {
+        seg.end = clampedEnd;
+      } else {
+        seg.end = round3(seg.start + minSlotSec);
+      }
+    }
+
+    if (seg.start !== origStart || seg.end !== origEnd) {
+      fixedCount += 1;
+    }
+  }
+
+  return { segments: fixedCount > 0 ? next : [...segments], fixedCount };
+}
+
 export const SOURCE_LANGUAGES = [
   { id: "auto", label: "Auto-detect" },
   { id: "en", label: "English (en)" },

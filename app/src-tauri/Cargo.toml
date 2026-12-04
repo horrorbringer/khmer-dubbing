@@ -1,6 +1,6 @@
 [package]
 name = "khmer-dubbing-app"
-version = "0.1.5"
+version = "0.1.6"
 description = "Desktop UI for the local Khmer video dubbing pipeline"
 edition = "2021"
 

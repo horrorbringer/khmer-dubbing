@@ -1306,53 +1306,88 @@ export function TimelineDock({
                   </Checkbox>
                 )}
                 {burnSubtitles && (
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
-                    <Select
-                      size="small"
-                      value={subtitleFontSize}
-                      onChange={onSubtitleFontSizeChange}
-                      disabled={running}
-                      options={[
-                        { value: 16, label: "16px" },
-                        { value: 20, label: "20px" },
-                        { value: 24, label: "24px" },
-                        { value: 28, label: "28px" },
-                        { value: 34, label: "34px" },
-                      ]}
-                    />
-                    <Select
-                      size="small"
-                      value={subtitleMarginV}
-                      onChange={onSubtitleMarginVChange}
-                      disabled={running}
-                      options={[
-                        { value: 16, label: "Low" },
-                        { value: 28, label: "Std" },
-                        { value: 52, label: "Mid" },
-                        { value: 84, label: "High" },
-                      ]}
-                    />
-                    {onSubtitlePositionChange && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      {(
+                        [
+                          { key: "cinema", label: "Cinema", size: 20, margin: 28, pos: "bottom" as const, box: false },
+                          { key: "mask", label: "Mask", size: 20, margin: 28, pos: "bottom" as const, box: true },
+                          { key: "top", label: "Top", size: 20, margin: 16, pos: "top" as const, box: true },
+                        ] as const
+                      ).map((preset) => {
+                        const active =
+                          subtitleFontSize === preset.size &&
+                          subtitleMarginV === preset.margin &&
+                          subtitlePosition === preset.pos &&
+                          subtitleBox === preset.box;
+                        return (
+                          <Button
+                            key={preset.key}
+                            size="small"
+                            type={active ? "primary" : "default"}
+                            ghost={active}
+                            disabled={running}
+                            style={{ flex: 1, fontSize: 10, paddingInline: 4, height: 22 }}
+                            onClick={() => {
+                              onSubtitleFontSizeChange(preset.size);
+                              onSubtitleMarginVChange(preset.margin);
+                              onSubtitlePositionChange?.(preset.pos);
+                              onSubtitleBoxChange?.(preset.box);
+                            }}
+                          >
+                            {preset.label}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
                       <Select
                         size="small"
-                        value={subtitlePosition}
-                        onChange={onSubtitlePositionChange}
+                        value={subtitleFontSize}
+                        onChange={onSubtitleFontSizeChange}
                         disabled={running}
                         options={[
-                          { value: "bottom", label: "Bottom" },
-                          { value: "top", label: "Top" },
+                          { value: 16, label: "16px" },
+                          { value: 20, label: "20px" },
+                          { value: 24, label: "24px" },
+                          { value: 28, label: "28px" },
+                          { value: 34, label: "34px" },
                         ]}
                       />
-                    )}
-                    {onSubtitleBoxChange && (
-                      <Checkbox
-                        checked={subtitleBox}
-                        onChange={(e) => onSubtitleBoxChange(e.target.checked)}
+                      <Select
+                        size="small"
+                        value={subtitleMarginV}
+                        onChange={onSubtitleMarginVChange}
                         disabled={running}
-                      >
-                        <span style={{ fontSize: 11 }}>Mask Box</span>
-                      </Checkbox>
-                    )}
+                        options={[
+                          { value: 16, label: "Low" },
+                          { value: 28, label: "Std" },
+                          { value: 52, label: "Mid" },
+                          { value: 84, label: "High" },
+                        ]}
+                      />
+                      {onSubtitlePositionChange && (
+                        <Select
+                          size="small"
+                          value={subtitlePosition}
+                          onChange={onSubtitlePositionChange}
+                          disabled={running}
+                          options={[
+                            { value: "bottom", label: "Bottom" },
+                            { value: "top", label: "Top" },
+                          ]}
+                        />
+                      )}
+                      {onSubtitleBoxChange && (
+                        <Checkbox
+                          checked={subtitleBox}
+                          onChange={(e) => onSubtitleBoxChange(e.target.checked)}
+                          disabled={running}
+                        >
+                          <span style={{ fontSize: 11 }}>Mask Box</span>
+                        </Checkbox>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

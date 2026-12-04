@@ -9,6 +9,8 @@ import {
   EDGE_VOICES,
   SOURCE_LANGUAGES,
   STUDIO_DEFAULTS_STORAGE_KEY,
+  autoFixTimingOverlaps,
+  countTimingIssues,
   createDefaultAsrCloudConfigs,
   getSpeakerPreviewSampleText,
   loadAsrCloudConfigs,
@@ -754,6 +756,23 @@ describe("SettingsModal & StudioLogo", () => {
     expect(segs.filter((s) => matchesSpeakerFilter(s, "SPEAKER_01"))).toEqual([
       segs[1],
     ]);
+  });
+
+  it("auto-fixes overlapping segment boundaries and tiny slots cleanly", () => {
+    const messy: Segment[] = [
+      { start: 0.0, end: 2.5, speaker: "SPEAKER_00", source_text: "A", km_text: "ក" },
+      { start: 2.0, end: 2.1, speaker: "SPEAKER_01", source_text: "B", km_text: "ខ" },
+      { start: 3.0, end: 4.0, speaker: "SPEAKER_00", source_text: "C", km_text: "គ" },
+    ];
+    expect(countTimingIssues(messy)).toBe(2);
+    const { segments: fixed, fixedCount } = autoFixTimingOverlaps(messy);
+    expect(fixedCount).toBeGreaterThanOrEqual(2);
+    expect(countTimingIssues(fixed)).toBe(0);
+    expect(fixed[0].end).toBeLessThan(fixed[1].start);
+    expect(fixed[1].end - fixed[1].start).toBeGreaterThan(0.15);
+    expect(fixed[1].end).toBeLessThan(fixed[2].start);
+    // Input array is not mutated.
+    expect(messy[0].end).toBe(2.5);
   });
 
   it("offers Khmer as a source language and a speed/size guide for local Whisper", () => {
