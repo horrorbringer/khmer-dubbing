@@ -859,3 +859,43 @@ export function saveStudioToolDefaults(defaults: StudioToolDefaults): void {
     // ignore storage errors
   }
 }
+
+export interface VoiceCastProfile {
+  id: string;
+  name: string;
+  defaultVoice: string;
+  speakerVoices: Record<string, string>;
+  updatedAt: number;
+}
+
+export const VOICE_PROFILES_STORAGE_KEY = "khmer-dub-voice-profiles";
+
+export function loadVoiceProfiles(): VoiceCastProfile[] {
+  try {
+    const raw = localStorage.getItem(VOICE_PROFILES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is VoiceCastProfile =>
+          Boolean(item) &&
+          typeof item.id === "string" &&
+          typeof item.name === "string" &&
+          typeof item.defaultVoice === "string" &&
+          typeof item.speakerVoices === "object" &&
+          item.speakerVoices !== null,
+      )
+      .slice(0, 30);
+  } catch {
+    return [];
+  }
+}
+
+export function saveVoiceProfiles(profiles: VoiceCastProfile[]): void {
+  try {
+    localStorage.setItem(VOICE_PROFILES_STORAGE_KEY, JSON.stringify(profiles.slice(0, 30)));
+  } catch {
+    // ignore storage errors
+  }
+}

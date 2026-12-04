@@ -23,6 +23,7 @@ import {
   PauseOutlined,
   PlusOutlined,
   RedoOutlined,
+  SaveOutlined,
   ScissorOutlined,
   SearchOutlined,
   SettingOutlined,
@@ -46,6 +47,7 @@ import {
   Dropdown,
   Input,
   type MenuProps,
+  Modal,
   Progress,
   Segmented,
   Select,
@@ -95,6 +97,7 @@ import type {
   StudioSession,
   SubtitleImportResult,
   UpdateInfo,
+  VoiceCastProfile,
   WaveformResult,
 } from "./types";
 import {
@@ -115,7 +118,9 @@ import {
   getSpeakerPalette,
   loadAsrCloudConfigs,
   loadStudioToolDefaults,
+  loadVoiceProfiles,
   resolveSpeakerVoicesFromGenders,
+  saveVoiceProfiles,
   saveStudioToolDefaults,
   splitTextNearRatio,
 } from "./types";
@@ -173,6 +178,11 @@ export default function App() {
     SPEAKER_00: EDGE_VOICES[0].id,
   });
   const speakerVoicesEditedRef = useRef(false);
+  const [voiceProfiles, setVoiceProfiles] = useState<VoiceCastProfile[]>(() =>
+    loadVoiceProfiles(),
+  );
+  const [showSaveProfileModal, setShowSaveProfileModal] = useState(false);
+  const [newProfileName, setNewProfileName] = useState("");
 
   const [running, setRunning] = useState(false);
   const [runningMode, setRunningMode] = useState<
@@ -3324,16 +3334,158 @@ export default function App() {
                   })}
                 </Space>
 
-                <Button
-                  size="small"
-                  icon={<PlusOutlined />}
-                  onClick={handleAddSpeaker}
-                  disabled={running}
-                >
-                  Speaker
-                </Button>
+                <Space size={6}>
+                  <Dropdown
+                    trigger={["click"]}
+                    placement="bottomRight"
+                    disabled={running}
+                    menu={{
+                      items: [
+                        {
+                          key: "save-profile",
+                          icon: <SaveOutlined />,
+                          label: "Save Current Cast…",
+                          onClick: () => {
+                            setNewProfileName("");
+                            setShowSaveProfileModal(true);
+                          },
+                        },
+                        ...(voiceProfiles.length > 0
+                          ? [
+                              { type: "divider" as const },
+                              ...voiceProfiles.map((profile) => ({
+                                key: profile.id,
+                                label: (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 12,
+                                      minWidth: 180,
+                                    }}
+                                  >
+                                    <span>
+                                      {profile.name}{" "}
+                                      <Typography.Text
+                                        type="secondary"
+                                        style={{ fontSize: 11 }}
+                                      >
+                                        ({Object.keys(profile.speakerVoices).length} spk)
+                                      </Typography.Text>
+                                    </span>
+                                    <DeleteOutlined
+                                      style={{ color: "var(--text-dim)", fontSize: 12 }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const next = voiceProfiles.filter(
+                                          (p) => p.id !== profile.id,
+                                        );
+                                        setVoiceProfiles(next);
+                                        saveVoiceProfiles(next);
+                                      }}
+                                    />
+                                  </div>
+                                ),
+                                onClick: () => {
+                                  speakerVoicesEditedRef.current = true;
+                                  setTtsVoice(profile.defaultVoice);
+                                  setSpeakerVoices({ ...profile.speakerVoices });
+                                  setStatusLabel(`Applied voice cast "${profile.name}"`);
+                                },
+                              })),
+                            ]
+                          : [
+                              { type: "divider" as const },
+                              {
+                                key: "empty-profiles",
+                                label: "No saved voice casts yet",
+                                disabled: true,
+                              },
+                            ]),
+                      ],
+                    }}
+                  >
+                    <Button size="small" icon={<TeamOutlined />} disabled={running}>
+                      Cast{voiceProfiles.length > 0 ? ` (${voiceProfiles.length})` : ""}
+                    </Button>
+                  </Dropdown>
+
+                  <Button
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={handleAddSpeaker}
+                    disabled={running}
+                  >
+                    Speaker
+                  </Button>
+                </Space>
               </div>
             )}
+
+            <Modal
+              open={showSaveProfileModal}
+              title="Save Voice Cast Profile"
+              okText="Save Cast"
+              onCancel={() => setShowSaveProfileModal(false)}
+              onOk={() => {
+                const trimmed = newProfileName.trim();
+                if (!trimmed) return;
+                const entry: VoiceCastProfile = {
+                  id: `cast-${Date.now()}`,
+                  name: trimmed,
+                  defaultVoice: ttsVoice,
+                  speakerVoices: { ...speakerVoices },
+                  updatedAt: Date.now(),
+                };
+                const next = [
+                  entry,
+                  ...voiceProfiles.filter(
+                    (p) => p.name.toLowerCase() !== trimmed.toLowerCase(),
+                  ),
+                ];
+                setVoiceProfiles(next);
+                saveVoiceProfiles(next);
+                setShowSaveProfileModal(false);
+                setStatusLabel(`Saved voice cast "${trimmed}"`);
+              }}
+              okButtonProps={{ disabled: !newProfileName.trim() }}
+              width={400}
+            >
+              <Space orientation="vertical" size={8} style={{ width: "100%" }}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  Save the current default voice and {Object.keys(speakerVoices).length}{" "}
+                  speaker assignment(s) to reuse across episodes.
+                </Typography.Text>
+                <Input
+                  autoFocus
+                  placeholder="e.g. Drama Cast A, Podcast 2-Host"
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                  onPressEnter={() => {
+                    const trimmed = newProfileName.trim();
+                    if (!trimmed) return;
+                    const entry: VoiceCastProfile = {
+                      id: `cast-${Date.now()}`,
+                      name: trimmed,
+                      defaultVoice: ttsVoice,
+                      speakerVoices: { ...speakerVoices },
+                      updatedAt: Date.now(),
+                    };
+                    const next = [
+                      entry,
+                      ...voiceProfiles.filter(
+                        (p) => p.name.toLowerCase() !== trimmed.toLowerCase(),
+                      ),
+                    ];
+                    setVoiceProfiles(next);
+                    saveVoiceProfiles(next);
+                    setShowSaveProfileModal(false);
+                    setStatusLabel(`Saved voice cast "${trimmed}"`);
+                  }}
+                />
+              </Space>
+            </Modal>
 
             {/* SEGMENT TABLE */}
             <div className="table-wrap">
