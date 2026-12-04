@@ -870,6 +870,63 @@ export interface VoiceCastProfile {
 
 export const VOICE_PROFILES_STORAGE_KEY = "khmer-dub-voice-profiles";
 
+export const BUILTIN_VOICE_CASTS: VoiceCastProfile[] = [
+  {
+    id: "builtin-cdrama",
+    name: "C-Drama / Movie (4 Speakers)",
+    defaultVoice: "km-KH-PisethNeural",
+    speakerVoices: {
+      SPEAKER_00: "km-KH-PisethNeural",
+      SPEAKER_01: "km-KH-SreymomNeural:soft",
+      SPEAKER_02: "km-KH-PisethNeural:deep",
+      SPEAKER_03: "km-KH-SreymomNeural:bright",
+    },
+    updatedAt: 0,
+  },
+  {
+    id: "builtin-anime",
+    name: "Anime / Action (4 Speakers)",
+    defaultVoice: "km-KH-PisethNeural:youthful",
+    speakerVoices: {
+      SPEAKER_00: "km-KH-PisethNeural:youthful",
+      SPEAKER_01: "km-KH-SreymomNeural:cheerful",
+      SPEAKER_02: "km-KH-PisethNeural:energetic",
+      SPEAKER_03: "km-KH-SreymomNeural:bright",
+    },
+    updatedAt: 0,
+  },
+  {
+    id: "builtin-documentary",
+    name: "Documentary / Narrator",
+    defaultVoice: "km-KH-PisethNeural:narrator",
+    speakerVoices: {
+      SPEAKER_00: "km-KH-PisethNeural:narrator",
+      SPEAKER_01: "km-KH-SreymomNeural:documentary",
+    },
+    updatedAt: 0,
+  },
+  {
+    id: "builtin-storyteller",
+    name: "Storyteller / Movie Recap",
+    defaultVoice: "km-KH-SreymomNeural:storyteller",
+    speakerVoices: {
+      SPEAKER_00: "km-KH-SreymomNeural:storyteller",
+      SPEAKER_01: "km-KH-PisethNeural:storyteller",
+    },
+    updatedAt: 0,
+  },
+  {
+    id: "builtin-podcast",
+    name: "News / Podcast (2 Hosts)",
+    defaultVoice: "km-KH-SreymomNeural:newsreader",
+    speakerVoices: {
+      SPEAKER_00: "km-KH-SreymomNeural:newsreader",
+      SPEAKER_01: "km-KH-PisethNeural:newsreader",
+    },
+    updatedAt: 0,
+  },
+];
+
 export function loadVoiceProfiles(): VoiceCastProfile[] {
   try {
     const raw = localStorage.getItem(VOICE_PROFILES_STORAGE_KEY);

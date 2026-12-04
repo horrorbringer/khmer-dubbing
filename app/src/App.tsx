@@ -105,6 +105,7 @@ import {
   ASR_CLOUD_DEFAULTS,
   ASR_CLOUD_STORAGE_KEY,
   ASR_LOCAL_MODEL_OPTIONS,
+  BUILTIN_VOICE_CASTS,
   DEFAULT_STUDIO_TOOL_SETTINGS,
   EDGE_VOICES,
   LLM_PROVIDER_DEFAULTS,
@@ -3233,6 +3234,28 @@ export default function App() {
                             mergeSegmentWithNext(activeIndex);
                         },
                       },
+                      { type: "divider" },
+                      {
+                        key: "export-subs",
+                        icon: <ExportOutlined />,
+                        label: "Export Subtitles",
+                        disabled:
+                          running || segments.length === 0 || !translatedJsonPath,
+                        children: [
+                          {
+                            key: "srt",
+                            icon: <FileTextOutlined />,
+                            label: "Export .SRT Subtitles",
+                            onClick: () => void handleExportSubtitlesNow("srt"),
+                          },
+                          {
+                            key: "vtt",
+                            icon: <FileTextOutlined />,
+                            label: "Export .VTT Subtitles",
+                            onClick: () => void handleExportSubtitlesNow("vtt"),
+                          },
+                        ],
+                      },
                     ] satisfies MenuProps["items"],
                   }}
                 >
@@ -3243,39 +3266,6 @@ export default function App() {
                     disabled={running}
                   >
                     Tools <DownOutlined style={{ fontSize: 10 }} />
-                  </Button>
-                </Dropdown>
-                <Dropdown
-                  trigger={["click"]}
-                  placement="bottomRight"
-                  disabled={
-                    running || segments.length === 0 || !translatedJsonPath
-                  }
-                  menu={{
-                    items: [
-                      {
-                        key: "srt",
-                        icon: <FileTextOutlined />,
-                        label: "Export .SRT Subtitles",
-                        onClick: () => void handleExportSubtitlesNow("srt"),
-                      },
-                      {
-                        key: "vtt",
-                        icon: <FileTextOutlined />,
-                        label: "Export .VTT Subtitles",
-                        onClick: () => void handleExportSubtitlesNow("vtt"),
-                      },
-                    ] satisfies MenuProps["items"],
-                  }}
-                >
-                  <Button
-                    size="small"
-                    icon={<ExportOutlined />}
-                    disabled={
-                      running || segments.length === 0 || !translatedJsonPath
-                    }
-                  >
-                    Export <DownOutlined style={{ fontSize: 10 }} />
                   </Button>
                 </Dropdown>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -3350,59 +3340,73 @@ export default function App() {
                             setShowSaveProfileModal(true);
                           },
                         },
+                        { type: "divider" as const },
+                        {
+                          type: "group" as const,
+                          key: "builtin-group",
+                          label: "Built-in Khmer Casts",
+                          children: BUILTIN_VOICE_CASTS.map((profile) => ({
+                            key: profile.id,
+                            label: profile.name,
+                            onClick: () => {
+                              speakerVoicesEditedRef.current = true;
+                              setTtsVoice(profile.defaultVoice);
+                              setSpeakerVoices({ ...profile.speakerVoices });
+                              setStatusLabel(`Applied cast "${profile.name}"`);
+                            },
+                          })),
+                        },
                         ...(voiceProfiles.length > 0
                           ? [
                               { type: "divider" as const },
-                              ...voiceProfiles.map((profile) => ({
-                                key: profile.id,
-                                label: (
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      alignItems: "center",
-                                      justifyContent: "space-between",
-                                      gap: 12,
-                                      minWidth: 180,
-                                    }}
-                                  >
-                                    <span>
-                                      {profile.name}{" "}
-                                      <Typography.Text
-                                        type="secondary"
-                                        style={{ fontSize: 11 }}
-                                      >
-                                        ({Object.keys(profile.speakerVoices).length} spk)
-                                      </Typography.Text>
-                                    </span>
-                                    <DeleteOutlined
-                                      style={{ color: "var(--text-dim)", fontSize: 12 }}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        const next = voiceProfiles.filter(
-                                          (p) => p.id !== profile.id,
-                                        );
-                                        setVoiceProfiles(next);
-                                        saveVoiceProfiles(next);
-                                      }}
-                                    />
-                                  </div>
-                                ),
-                                onClick: () => {
-                                  speakerVoicesEditedRef.current = true;
-                                  setTtsVoice(profile.defaultVoice);
-                                  setSpeakerVoices({ ...profile.speakerVoices });
-                                  setStatusLabel(`Applied voice cast "${profile.name}"`);
-                                },
-                              })),
-                            ]
-                          : [
-                              { type: "divider" as const },
                               {
-                                key: "empty-profiles",
-                                label: "No saved voice casts yet",
-                                disabled: true,
+                                type: "group" as const,
+                                key: "saved-group",
+                                label: "Saved Casts",
+                                children: voiceProfiles.map((profile) => ({
+                                  key: profile.id,
+                                  label: (
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        gap: 12,
+                                        minWidth: 180,
+                                      }}
+                                    >
+                                      <span>
+                                        {profile.name}{" "}
+                                        <Typography.Text
+                                          type="secondary"
+                                          style={{ fontSize: 11 }}
+                                        >
+                                          ({Object.keys(profile.speakerVoices).length} spk)
+                                        </Typography.Text>
+                                      </span>
+                                      <DeleteOutlined
+                                        style={{ color: "var(--text-dim)", fontSize: 12 }}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const next = voiceProfiles.filter(
+                                            (p) => p.id !== profile.id,
+                                          );
+                                          setVoiceProfiles(next);
+                                          saveVoiceProfiles(next);
+                                        }}
+                                      />
+                                    </div>
+                                  ),
+                                  onClick: () => {
+                                    speakerVoicesEditedRef.current = true;
+                                    setTtsVoice(profile.defaultVoice);
+                                    setSpeakerVoices({ ...profile.speakerVoices });
+                                    setStatusLabel(`Applied voice cast "${profile.name}"`);
+                                  },
+                                })),
                               },
-                            ]),
+                            ]
+                          : []),
                       ],
                     }}
                   >
