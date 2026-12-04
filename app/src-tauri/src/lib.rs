@@ -2315,10 +2315,31 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn show_main_window(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            // Safety fallback: ensure the window always appears even if the
+            // frontend takes unusually long or encounters an early error.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if let Some(win) = handle.get_webview_window("main") {
+                    if !win.is_visible().unwrap_or(true) {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             check_environment,
             install_python_dependencies,
@@ -2339,7 +2360,8 @@ pub fn run() {
             list_folder_videos,
             check_for_updates,
             download_and_launch_update,
-            reveal_in_explorer
+            reveal_in_explorer,
+            show_main_window
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

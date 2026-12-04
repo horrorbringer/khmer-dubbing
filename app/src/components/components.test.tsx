@@ -11,6 +11,7 @@ import {
   createDefaultAsrCloudConfigs,
   loadAsrCloudConfigs,
   loadStudioToolDefaults,
+  mergeSpeakerInSegments,
   saveStudioToolDefaults,
 } from "../types";
 import { StudioLogo } from "./Icons";
@@ -689,6 +690,30 @@ describe("SettingsModal & StudioLogo", () => {
     expect(EDGE_VOICES.some((v) => v.id === "km-KH-PisethNeural:energetic")).toBe(
       true,
     );
+  });
+
+  it("merges duplicate speakers across all matching segments cleanly", () => {
+    const segs: Segment[] = [
+      { start: 0, end: 2, speaker: "SPEAKER_00", source_text: "A", km_text: "ក" },
+      { start: 2, end: 4, speaker: "SPEAKER_02", source_text: "B", km_text: "ខ" },
+      { start: 4, end: 6, speaker: "SPEAKER_01", source_text: "C", km_text: "គ" },
+      { start: 6, end: 8, speaker: "SPEAKER_02", source_text: "D", km_text: "ឃ" },
+    ];
+    const merged = mergeSpeakerInSegments(segs, "SPEAKER_02", "SPEAKER_00");
+    expect(merged.movedCount).toBe(2);
+    expect(merged.segments.map((s) => s.speaker)).toEqual([
+      "SPEAKER_00",
+      "SPEAKER_00",
+      "SPEAKER_01",
+      "SPEAKER_00",
+    ]);
+    // Original array is not mutated.
+    expect(segs[1].speaker).toBe("SPEAKER_02");
+
+    // Merging a speaker into itself is a no-op.
+    const noop = mergeSpeakerInSegments(segs, "SPEAKER_00", "SPEAKER_00");
+    expect(noop.movedCount).toBe(0);
+    expect(noop.segments).toBe(segs);
   });
 
   it("offers Khmer as a source language and a speed/size guide for local Whisper", () => {

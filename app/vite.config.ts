@@ -14,10 +14,12 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("@tauri-apps")) return "vendor-tauri";
-          if (id.includes("@rc-component") || id.includes("rc-")) {
-            return "vendor-rc";
-          }
-          if (id.includes("antd") || id.includes("@ant-design")) {
+          if (
+            id.includes("antd") ||
+            id.includes("@ant-design") ||
+            id.includes("@rc-component") ||
+            id.includes("rc-")
+          ) {
             return "vendor-antd";
           }
           if (

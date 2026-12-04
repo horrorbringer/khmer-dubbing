@@ -120,6 +120,7 @@ import {
   loadAsrCloudConfigs,
   loadStudioToolDefaults,
   loadVoiceProfiles,
+  mergeSpeakerInSegments,
   resolveSpeakerVoicesFromGenders,
   saveVoiceProfiles,
   saveStudioToolDefaults,
@@ -326,12 +327,23 @@ export default function App() {
   batchQueueRef.current = batchQueue;
 
   const speakers = useMemo(() => {
-    const set = new Set<string>(["SPEAKER_00", ...customSpeakers]);
+    const set = new Set<string>(customSpeakers);
     for (const seg of segments) {
       if (seg.speaker) set.add(seg.speaker);
     }
+    if (set.size === 0) set.add("SPEAKER_00");
     return Array.from(set).sort();
   }, [segments, customSpeakers]);
+
+  const speakerLineCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const seg of segments) {
+      if (seg.speaker) {
+        counts[seg.speaker] = (counts[seg.speaker] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [segments]);
 
   const warningIndices = useMemo(() => {
     const indices: number[] = [];
@@ -1494,6 +1506,34 @@ export default function App() {
       ...prev,
       [newId]: nextIdx % 2 === 1 ? EDGE_VOICES[1].id : EDGE_VOICES[0].id,
     }));
+  }
+
+  function handleMergeSpeaker(sourceSpeaker: string, targetSpeaker: string) {
+    if (!sourceSpeaker || !targetSpeaker || sourceSpeaker === targetSpeaker) {
+      return;
+    }
+    const { segments: nextSegments, movedCount } = mergeSpeakerInSegments(
+      segments,
+      sourceSpeaker,
+      targetSpeaker,
+    );
+    if (movedCount > 0) {
+      pushUndoSnapshot(segments);
+      setSegments(nextSegments);
+    }
+    speakerVoicesEditedRef.current = true;
+    setCustomSpeakers((prev) => prev.filter((spk) => spk !== sourceSpeaker));
+    setSpeakerVoices((prev) => {
+      if (!(sourceSpeaker in prev)) return prev;
+      const next = { ...prev };
+      delete next[sourceSpeaker];
+      return next;
+    });
+    setStatusLabel(
+      movedCount > 0
+        ? `Merged ${sourceSpeaker} → ${targetSpeaker} (${movedCount} line${movedCount === 1 ? "" : "s"})`
+        : `Removed unused ${sourceSpeaker}`,
+    );
   }
 
   async function handlePreviewSegment(index: number) {
@@ -3284,9 +3324,26 @@ export default function App() {
 
                   {speakers.map((spk) => {
                     const palette = getSpeakerPalette(spk, speakers);
+                    const lineCount = speakerLineCounts[spk] ?? 0;
+                    const mergeTargets = speakers.filter((other) => other !== spk);
                     return (
                       <Space key={spk} size={4}>
-                        <Badge color={palette.dot} text={spk} />
+                        <Badge
+                          color={palette.dot}
+                          text={
+                            <span>
+                              {spk}
+                              {segments.length > 0 && (
+                                <Typography.Text
+                                  type="secondary"
+                                  style={{ fontSize: 11, marginLeft: 3 }}
+                                >
+                                  ({lineCount})
+                                </Typography.Text>
+                              )}
+                            </span>
+                          }
+                        />
                         <Select
                           size="small"
                           value={speakerVoices[spk] || ttsVoice}
@@ -3305,6 +3362,59 @@ export default function App() {
                             label: v.label,
                           }))}
                         />
+                        {mergeTargets.length > 0 && (
+                          <Dropdown
+                            trigger={["click"]}
+                            placement="bottomRight"
+                            disabled={running}
+                            menu={{
+                              items: [
+                                {
+                                  type: "group" as const,
+                                  key: `merge-header-${spk}`,
+                                  label: `Merge ${spk} into…`,
+                                  children: mergeTargets.map((target) => {
+                                    const targetPalette = getSpeakerPalette(
+                                      target,
+                                      speakers,
+                                    );
+                                    const targetCount = speakerLineCounts[target] ?? 0;
+                                    return {
+                                      key: target,
+                                      label: (
+                                        <Space size={6}>
+                                          <Badge color={targetPalette.dot} />
+                                          <span>{target}</span>
+                                          {segments.length > 0 && (
+                                            <Typography.Text
+                                              type="secondary"
+                                              style={{ fontSize: 11 }}
+                                            >
+                                              ({targetCount} line
+                                              {targetCount === 1 ? "" : "s"})
+                                            </Typography.Text>
+                                          )}
+                                        </Space>
+                                      ),
+                                      onClick: () => handleMergeSpeaker(spk, target),
+                                    };
+                                  }),
+                                },
+                              ],
+                            }}
+                          >
+                            <Tooltip title={`Merge ${spk} into another speaker`}>
+                              <Button
+                                size="small"
+                                type="text"
+                                icon={<MergeCellsOutlined />}
+                                disabled={running}
+                                aria-label={`Merge ${spk}`}
+                                style={{ paddingInline: 4 }}
+                              />
+                            </Tooltip>
+                          </Dropdown>
+                        )}
                       </Space>
                     );
                   })}

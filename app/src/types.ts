@@ -486,6 +486,31 @@ export function resolveSpeakerVoicesFromGenders(
   return resolved;
 }
 
+/**
+ * Reassign all transcript segments belonging to `sourceSpeaker` to `targetSpeaker`.
+ * Returns a new segment array (or the original if no change) and the count of moved lines.
+ */
+export function mergeSpeakerInSegments(
+  segments: Segment[],
+  sourceSpeaker: string,
+  targetSpeaker: string,
+): { segments: Segment[]; movedCount: number } {
+  const src = String(sourceSpeaker || "").trim();
+  const dst = String(targetSpeaker || "").trim();
+  if (!src || !dst || src === dst) {
+    return { segments, movedCount: 0 };
+  }
+  let movedCount = 0;
+  const next = segments.map((seg) => {
+    if (seg.speaker === src) {
+      movedCount += 1;
+      return { ...seg, speaker: dst };
+    }
+    return seg;
+  });
+  return { segments: movedCount > 0 ? next : segments, movedCount };
+}
+
 export const SOURCE_LANGUAGES = [
   { id: "auto", label: "Auto-detect" },
   { id: "en", label: "English (en)" },
