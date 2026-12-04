@@ -314,6 +314,17 @@ export const ScriptRow = memo(function ScriptRow({
           style={{ width: "100%" }}
           options={speakerOptions}
         />
+        <Typography.Text
+          type="secondary"
+          ellipsis={{ tooltip: EDGE_VOICES.find((v) => v.id === speakerVoice)?.label || speakerVoice }}
+          style={{ fontSize: 11, display: "block", marginTop: 3, paddingLeft: 2 }}
+        >
+          {ttsBackend === "edge"
+            ? (EDGE_VOICES.find((v) => v.id === speakerVoice)?.label || speakerVoice)
+            : ttsBackend === "gtts"
+              ? "gTTS Khmer"
+              : "MMS Offline"}
+        </Typography.Text>
       </div>
 
       <div className="col-text">
