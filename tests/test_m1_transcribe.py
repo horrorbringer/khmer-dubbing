@@ -565,3 +565,77 @@ def test_m1_cli_cloud_asr_preserves_diarize_and_gender(
     assert payload["diarized"] is True
     assert payload["segments"][0]["speaker"] == "SPEAKER_01"
     assert payload["speaker_genders"]["SPEAKER_01"] == "female"
+
+
+def test_transcribe_recovers_missing_speech_from_audible_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 8.0s WAV with audible tone inside 1.5s-5.5s gap that VAD misses on pass 1
+    sr = 16000
+    t = np.linspace(0.0, 8.0, int(sr * 8.0), endpoint=False, dtype=np.float32)
+    samples = np.zeros_like(t)
+    gap_mask = (t >= 2.0) & (t <= 4.5)
+    samples[gap_mask] = 0.25 * np.sin(2.0 * np.pi * 300.0 * t[gap_mask])
+    pcm16 = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+
+    wav_path = tmp_path / "gap_speech.wav"
+    audio.write_pcm16_mono_wav(pcm16, wav_path, sample_rate=sr)
+
+    calls: list[dict[str, object]] = []
+
+    class FakeGapModel:
+        def transcribe(
+            self,
+            audio_data: object,
+            language: str | None = None,
+            vad_filter: bool = True,
+            beam_size: int = 5,
+            word_timestamps: bool = False,
+            vad_parameters: dict[str, object] | None = None,
+            condition_on_previous_text: bool = True,
+            no_speech_threshold: float = 0.6,
+        ):
+            calls.append(
+                {
+                    "vad_filter": vad_filter,
+                    "vad_parameters": vad_parameters,
+                    "condition_on_previous_text": condition_on_previous_text,
+                    "no_speech_threshold": no_speech_threshold,
+                    "len": len(audio_data) if isinstance(audio_data, np.ndarray) else 0,
+                }
+            )
+            if vad_filter:
+                # Primary pass misses the 1.2s-5.8s middle part
+                segs = [
+                    SimpleNamespace(start=0.1, end=1.2, text="Opening line."),
+                    SimpleNamespace(start=5.8, end=7.5, text="Closing line."),
+                ]
+                info = SimpleNamespace(language="en", language_probability=0.95, duration=8.0)
+                return iter(segs), info
+            # Recovery pass on the 1.2s-5.8s slice returns real speech + a hallucination
+            segs = [
+                SimpleNamespace(start=0.8, end=2.3, text="Missed middle dialogue!"),
+                SimpleNamespace(start=2.4, end=3.1, text="Thank you for watching."),
+            ]
+            info = SimpleNamespace(language="en", language_probability=0.9, duration=4.6)
+            return iter(segs), info
+
+    monkeypatch.setattr(transcribe, "_create_whisper_model", lambda **_kw: FakeGapModel())
+
+    result = transcribe.transcribe_audio(wav_path, model_size="base")
+    assert len(calls) == 2
+    assert calls[0]["vad_filter"] is True
+    assert calls[0]["condition_on_previous_text"] is False
+    assert calls[0]["no_speech_threshold"] == 0.75
+    assert isinstance(calls[0]["vad_parameters"], dict)
+    assert calls[0]["vad_parameters"]["threshold"] == 0.30
+    assert calls[1]["vad_filter"] is False
+
+    # Recovered speech merged in chronological order, hallucination dropped
+    assert [s["text"] for s in result["segments"]] == [
+        "Opening line.",
+        "Missed middle dialogue!",
+        "Closing line.",
+    ]
+    assert result["segments"][1]["start"] == 2.0
+    assert result["segments"][1]["end"] == 3.5

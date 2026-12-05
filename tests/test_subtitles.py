@@ -142,3 +142,51 @@ def test_parse_srt_vtt_and_ass_files(tmp_path: Path) -> None:
     vf_arg = cmd[cmd.index("-vf") + 1]
     assert "BorderStyle=3" in vf_arg
     assert "Alignment=6" in vf_arg
+
+
+def test_build_ass_capcut_and_karaoke_styles(tmp_path: Path) -> None:
+    from pipeline import merge
+
+    segments = [
+        {
+            "start": 0.5,
+            "end": 2.5,
+            "speaker": "SPEAKER_00",
+            "source_text": "Hello everyone!",
+            "km_text": "សួស្តីអ្នកទាំងអស់គ្នាថ្ងៃនេះសប្បាយណាស់",
+        }
+    ]
+    capcut_ass = subtitles.build_ass_subtitle_text(
+        segments, style="capcut", dual=True, position="bottom"
+    )
+    assert "[V4+ Styles]" in capcut_ass
+    assert "Kantumruy Pro" in capcut_ass
+    assert "&H004CE0FF" in capcut_ass
+    assert r"\fscx88\fscy88\t(0,110,\fscx106\fscy106)" in capcut_ass
+    assert r"{\kf" in capcut_ass
+    assert r"\N{\rSubSource}Hello everyone!" in capcut_ass
+
+    karaoke_ass = subtitles.build_ass_subtitle_text(
+        segments, style="karaoke", dual=False, position="top"
+    )
+    assert "&H0047E3FF" in karaoke_ass
+    assert ",3,3,0,8," in karaoke_ass  # BorderStyle=3, Alignment=8 (top)
+
+    # CLI exports .ass cleanly and merge.build_merge_cmd skips force_style for .ass
+    src = tmp_path / "translated_km.json"
+    out_ass = tmp_path / "out.ass"
+    src.write_text(json.dumps({"segments": segments}, ensure_ascii=False), encoding="utf-8")
+    assert subtitles.main([str(src), "-o", str(out_ass), "--format", "ass", "--style", "capcut"]) == 0
+    assert out_ass.is_file()
+    assert r"{\kf" in out_ass.read_text(encoding="utf-8")
+
+    ass_cmd = merge.build_merge_cmd(
+        video_path=Path("in.mp4"),
+        dubbed_audio_path=Path("dub.wav"),
+        output_video_path=Path("out.mp4"),
+        subtitle_path=out_ass,
+        burn_subtitles=True,
+    )
+    ass_vf = ass_cmd[ass_cmd.index("-vf") + 1]
+    assert "out.ass" in ass_vf
+    assert "force_style" not in ass_vf

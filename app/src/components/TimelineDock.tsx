@@ -39,8 +39,10 @@ import {
   Typography,
 } from "antd";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PreviewMeta, Segment } from "../types";
+import type { BlurRegion, CutRange, PreviewMeta, Segment } from "../types";
 import {
+  BLUR_REGION_PRESETS,
+  DEFAULT_BLUR_REGION,
   formatRulerTime,
   formatTimecode,
   getSegmentWarning,
@@ -89,6 +91,20 @@ interface TimelineDockProps {
   onSubtitleBoxChange?: (val: boolean) => void;
   subtitlePosition?: "bottom" | "top";
   onSubtitlePositionChange?: (val: "bottom" | "top") => void;
+  subtitleStyle?: "classic" | "capcut" | "karaoke";
+  onSubtitleStyleChange?: (val: "classic" | "capcut" | "karaoke") => void;
+  blurRegion?: BlurRegion;
+  onBlurRegionChange?: (val: BlurRegion) => void;
+  cutRanges?: CutRange[];
+  pendingCutStart?: number | null;
+  cuttingVideo?: boolean;
+  onMarkCutStart?: () => void;
+  onMarkCutEnd?: () => void;
+  onCutIntro?: () => void;
+  onCutOutro?: () => void;
+  onRemoveCutRange?: (idx: number) => void;
+  onClearCutRanges?: () => void;
+  onApplyCuts?: () => void;
   onSeek: (time: number) => void;
   onSelectSegment: (idx: number) => void;
   onUpdateSegmentTiming: (
@@ -531,6 +547,20 @@ export function TimelineDock({
   onSubtitleBoxChange,
   subtitlePosition = "bottom",
   onSubtitlePositionChange,
+  subtitleStyle = "classic",
+  onSubtitleStyleChange,
+  blurRegion = DEFAULT_BLUR_REGION,
+  onBlurRegionChange,
+  cutRanges = [],
+  pendingCutStart = null,
+  cuttingVideo = false,
+  onMarkCutStart,
+  onMarkCutEnd,
+  onCutIntro,
+  onCutOutro,
+  onRemoveCutRange,
+  onClearCutRanges,
+  onApplyCuts,
   onSeek,
   onSelectSegment,
   onUpdateSegmentTiming,
@@ -1269,6 +1299,123 @@ export function TimelineDock({
                 )}
               </div>
 
+              {onMarkCutStart && (
+                <div
+                  className={`tool-card ${cutRanges.length > 0 || pendingCutStart !== null ? "tool-active" : ""}`}
+                  title="Mark unwanted parts (intro, outro, dead air) to cut from the video"
+                >
+                  <div className="tool-card-top">
+                    <ScissorOutlined />
+                    <span>Cut Parts</span>
+                    {cutRanges.length > 0 && (
+                      <Tag
+                        color="error"
+                        style={{
+                          marginLeft: "auto",
+                          marginInlineEnd: 0,
+                          fontSize: 10,
+                          lineHeight: "16px",
+                          paddingInline: 5,
+                        }}
+                      >
+                        -{cutRanges.reduce((sum, r) => sum + Math.max(0, r.end - r.start), 0).toFixed(1)}s
+                      </Tag>
+                    )}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+                    <Button
+                      size="small"
+                      type={pendingCutStart !== null ? "primary" : "default"}
+                      ghost={pendingCutStart !== null}
+                      disabled={running || cuttingVideo || !hasVideo}
+                      style={{ fontSize: 10, height: 22, paddingInline: 4 }}
+                      onClick={onMarkCutStart}
+                      title="Set cut start at current playhead"
+                    >
+                      {pendingCutStart !== null ? `In ${formatTimecode(pendingCutStart)}` : "Cut In"}
+                    </Button>
+                    <Button
+                      size="small"
+                      disabled={
+                        running ||
+                        cuttingVideo ||
+                        !hasVideo ||
+                        pendingCutStart === null ||
+                        Math.abs(currentTime - pendingCutStart) < 0.1
+                      }
+                      style={{ fontSize: 10, height: 22, paddingInline: 4 }}
+                      onClick={onMarkCutEnd}
+                      title="Set cut end at current playhead"
+                    >
+                      Cut Out
+                    </Button>
+                    <Button
+                      size="small"
+                      disabled={running || cuttingVideo || !hasVideo || currentTime < 0.2}
+                      style={{ fontSize: 10, height: 22, paddingInline: 4 }}
+                      onClick={onCutIntro}
+                      title="Cut from 0:00 up to current playhead"
+                    >
+                      Cut Intro
+                    </Button>
+                    <Button
+                      size="small"
+                      disabled={
+                        running ||
+                        cuttingVideo ||
+                        !hasVideo ||
+                        (videoDuration || waveformDuration) - currentTime < 0.2
+                      }
+                      style={{ fontSize: 10, height: 22, paddingInline: 4 }}
+                      onClick={onCutOutro}
+                      title="Cut from current playhead to end of video"
+                    >
+                      Cut Outro
+                    </Button>
+                  </div>
+                  {cutRanges.length > 0 && (
+                    <>
+                      <div className="cut-chip-list">
+                        {cutRanges.map((r, idx) => (
+                          <span key={`${r.start}-${r.end}-${idx}`} className="cut-chip">
+                            {formatTimecode(r.start)}–{formatTimecode(r.end)}
+                            <button
+                              type="button"
+                              aria-label={`Remove cut ${idx + 1}`}
+                              disabled={running || cuttingVideo}
+                              onClick={() => onRemoveCutRange?.(idx)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <Button
+                          size="small"
+                          type="primary"
+                          danger
+                          loading={cuttingVideo}
+                          disabled={running || !hasVideo}
+                          style={{ flex: 1, fontSize: 10.5, height: 24 }}
+                          onClick={onApplyCuts}
+                        >
+                          Apply Cuts ({cutRanges.length})
+                        </Button>
+                        <Button
+                          size="small"
+                          disabled={running || cuttingVideo}
+                          style={{ fontSize: 10.5, height: 24, paddingInline: 6 }}
+                          onClick={onClearCutRanges}
+                        >
+                          Clear
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
               <div
                 className={`tool-card ${subtitleFormat !== "none" || burnSubtitles ? "tool-active" : ""}`}
               >
@@ -1307,19 +1454,23 @@ export function TimelineDock({
                 )}
                 {burnSubtitles && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <div style={{ display: "flex", gap: 4 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                       {(
                         [
-                          { key: "cinema", label: "Cinema", size: 20, margin: 28, pos: "bottom" as const, box: false },
-                          { key: "mask", label: "Mask", size: 20, margin: 28, pos: "bottom" as const, box: true },
-                          { key: "top", label: "Top", size: 20, margin: 16, pos: "top" as const, box: true },
+                          { key: "cinema", label: "Cinema", size: 20, margin: 28, pos: "bottom" as const, box: false, style: "classic" as const },
+                          { key: "mask", label: "Mask", size: 20, margin: 28, pos: "bottom" as const, box: true, style: "classic" as const },
+                          { key: "top", label: "Top", size: 20, margin: 16, pos: "top" as const, box: true, style: "classic" as const },
+                          { key: "capcut", label: "CapCut", size: 24, margin: 36, pos: "bottom" as const, box: false, style: "capcut" as const },
+                          { key: "karaoke", label: "Karaoke", size: 24, margin: 36, pos: "bottom" as const, box: true, style: "karaoke" as const },
                         ] as const
                       ).map((preset) => {
                         const active =
-                          subtitleFontSize === preset.size &&
-                          subtitleMarginV === preset.margin &&
-                          subtitlePosition === preset.pos &&
-                          subtitleBox === preset.box;
+                          subtitleStyle === preset.style &&
+                          (preset.style !== "classic" ||
+                            (subtitleFontSize === preset.size &&
+                              subtitleMarginV === preset.margin &&
+                              subtitlePosition === preset.pos &&
+                              subtitleBox === preset.box));
                         return (
                           <Button
                             key={preset.key}
@@ -1327,12 +1478,13 @@ export function TimelineDock({
                             type={active ? "primary" : "default"}
                             ghost={active}
                             disabled={running}
-                            style={{ flex: 1, fontSize: 10, paddingInline: 4, height: 22 }}
+                            style={{ flex: "1 1 30%", fontSize: 10, paddingInline: 4, height: 22 }}
                             onClick={() => {
                               onSubtitleFontSizeChange(preset.size);
                               onSubtitleMarginVChange(preset.margin);
                               onSubtitlePositionChange?.(preset.pos);
                               onSubtitleBoxChange?.(preset.box);
+                              onSubtitleStyleChange?.(preset.style);
                             }}
                           >
                             {preset.label}
@@ -1391,6 +1543,145 @@ export function TimelineDock({
                   </div>
                 )}
               </div>
+
+              {onBlurRegionChange && (
+                <div
+                  className={`tool-card ${blurRegion.enabled ? "tool-active" : ""}`}
+                  title="Blur or cover original hardcoded subtitles or channel logos before burning Khmer captions"
+                >
+                  <div className="tool-card-top">
+                    <AimOutlined />
+                    <span>Cover Sub/Logo</span>
+                    <Switch
+                      size="small"
+                      checked={blurRegion.enabled}
+                      disabled={running}
+                      style={{ marginLeft: "auto" }}
+                      onChange={(checked) =>
+                        onBlurRegionChange({ ...blurRegion, enabled: checked })
+                      }
+                    />
+                  </div>
+                  {blurRegion.enabled && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ display: "flex", gap: 3 }}>
+                        {BLUR_REGION_PRESETS.map((preset) => (
+                          <Button
+                            key={preset.key}
+                            size="small"
+                            disabled={running}
+                            style={{ flex: 1, fontSize: 9.5, paddingInline: 3, height: 21 }}
+                            onClick={() =>
+                              onBlurRegionChange({
+                                ...blurRegion,
+                                x: preset.x,
+                                y: preset.y,
+                                w: preset.w,
+                                h: preset.h,
+                              })
+                            }
+                          >
+                            {preset.label}
+                          </Button>
+                        ))}
+                      </div>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        {(["blur", "solid"] as const).map((mode) => (
+                          <Button
+                            key={mode}
+                            size="small"
+                            type={blurRegion.mode === mode ? "primary" : "default"}
+                            ghost={blurRegion.mode === mode}
+                            disabled={running}
+                            style={{ flex: 1, fontSize: 10, height: 21 }}
+                            onClick={() => onBlurRegionChange({ ...blurRegion, mode })}
+                          >
+                            {mode === "blur" ? "Blur" : "Solid Bar"}
+                          </Button>
+                        ))}
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                        <div>
+                          <div className="tool-sub" style={{ fontSize: 10 }}>
+                            Y {Math.round(blurRegion.y * 100)}%
+                          </div>
+                          <Slider
+                            min={0}
+                            max={92}
+                            step={1}
+                            value={Math.round(blurRegion.y * 100)}
+                            disabled={running}
+                            onChange={(v) => {
+                              const y = v / 100;
+                              onBlurRegionChange({
+                                ...blurRegion,
+                                y,
+                                h: Math.min(blurRegion.h, Math.max(0.04, 1 - y)),
+                              });
+                            }}
+                            style={{ margin: "2px 4px" }}
+                          />
+                        </div>
+                        <div>
+                          <div className="tool-sub" style={{ fontSize: 10 }}>
+                            H {Math.round(blurRegion.h * 100)}%
+                          </div>
+                          <Slider
+                            min={4}
+                            max={40}
+                            step={1}
+                            value={Math.round(blurRegion.h * 100)}
+                            disabled={running}
+                            onChange={(v) => {
+                              const h = Math.min(v / 100, Math.max(0.04, 1 - blurRegion.y));
+                              onBlurRegionChange({ ...blurRegion, h });
+                            }}
+                            style={{ margin: "2px 4px" }}
+                          />
+                        </div>
+                        <div>
+                          <div className="tool-sub" style={{ fontSize: 10 }}>
+                            X {Math.round(blurRegion.x * 100)}%
+                          </div>
+                          <Slider
+                            min={0}
+                            max={90}
+                            step={1}
+                            value={Math.round(blurRegion.x * 100)}
+                            disabled={running}
+                            onChange={(v) => {
+                              const x = v / 100;
+                              onBlurRegionChange({
+                                ...blurRegion,
+                                x,
+                                w: Math.min(blurRegion.w, Math.max(0.06, 1 - x)),
+                              });
+                            }}
+                            style={{ margin: "2px 4px" }}
+                          />
+                        </div>
+                        <div>
+                          <div className="tool-sub" style={{ fontSize: 10 }}>
+                            W {Math.round(blurRegion.w * 100)}%
+                          </div>
+                          <Slider
+                            min={6}
+                            max={100}
+                            step={1}
+                            value={Math.round(blurRegion.w * 100)}
+                            disabled={running}
+                            onChange={(v) => {
+                              const w = Math.min(v / 100, Math.max(0.06, 1 - blurRegion.x));
+                              onBlurRegionChange({ ...blurRegion, w });
+                            }}
+                            style={{ margin: "2px 4px" }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
           </aside>
@@ -1601,6 +1892,24 @@ export function TimelineDock({
                   onAddAfter={onAddAfter}
                   onRemoveSegment={onRemoveSegment}
                 />
+
+                {cutRanges.map((r, idx) => (
+                  <div
+                    key={`cut-ov-${r.start}-${r.end}-${idx}`}
+                    className="timeline-cut-overlay"
+                    style={{
+                      left: `${r.start * pxPerSec}px`,
+                      width: `${Math.max(4, (r.end - r.start) * pxPerSec)}px`,
+                    }}
+                  />
+                ))}
+
+                {pendingCutStart !== null && (
+                  <div
+                    className="timeline-cut-in-marker"
+                    style={{ left: `${pendingCutStart * pxPerSec}px` }}
+                  />
+                )}
 
                 {snapGuideTime !== null && (
                   <div

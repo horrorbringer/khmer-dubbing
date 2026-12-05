@@ -78,6 +78,10 @@ pub struct DubbingOptions {
     pub subtitle_box: bool,
     #[serde(default = "default_sub_position")]
     pub subtitle_position: String,
+    #[serde(default)]
+    pub subtitle_style: Option<String>,
+    #[serde(default)]
+    pub blur_region: Option<serde_json::Value>,
     #[serde(default = "default_true")]
     pub fit_gaps: bool,
 }
@@ -523,6 +527,25 @@ fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         if options.subtitle_position == "top" {
             args.push("--subtitle-position".to_string());
             args.push("top".to_string());
+        }
+        if let Some(ref style) = options.subtitle_style {
+            let trimmed = style.trim();
+            if trimmed == "capcut" || trimmed == "karaoke" || trimmed == "classic" {
+                args.push("--subtitle-style".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(ref region) = options.blur_region {
+        let enabled = region
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if enabled {
+            if let Ok(serialized) = serde_json::to_string(region) {
+                args.push("--blur-region".to_string());
+                args.push(serialized);
+            }
         }
     }
     args
@@ -1324,6 +1347,8 @@ async fn export_vertical_short(
     dual_subtitles: bool,
     subtitle_font_size: u32,
     subtitle_box: bool,
+    subtitle_style: Option<String>,
+    blur_region: Option<serde_json::Value>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = find_project_root(Some(&app))?;
@@ -1352,6 +1377,25 @@ async fn export_vertical_short(
         }
         if !subtitle_box {
             args.push("--no-subtitle-box".to_string());
+        }
+        if let Some(ref style) = subtitle_style {
+            let trimmed = style.trim();
+            if trimmed == "capcut" || trimmed == "karaoke" || trimmed == "classic" {
+                args.push("--subtitle-style".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref region) = blur_region {
+            let enabled = region
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if enabled {
+                if let Ok(serialized) = serde_json::to_string(region) {
+                    args.push("--blur-region".to_string());
+                    args.push(serialized);
+                }
+            }
         }
 
         let mut cmd = python_command(&python);
@@ -1382,6 +1426,113 @@ async fn export_vertical_short(
     })
     .await
     .map_err(|e| format!("Vertical short export task panicked: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutVideoResult {
+    pub output_video: String,
+    pub output_json: Option<String>,
+    pub segments: Option<Vec<serde_json::Value>>,
+    pub kept_duration: f64,
+    pub removed_duration: f64,
+}
+
+#[tauri::command]
+async fn cut_video_parts(
+    app: AppHandle,
+    video_path: String,
+    output_path: String,
+    cut_ranges: Vec<(f64, f64)>,
+    translated_json: Option<String>,
+) -> Result<CutVideoResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = find_project_root(Some(&app))?;
+        let python = find_python_executable(&root, Some(&app));
+        let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
+        let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+        let cuts_json = serde_json::to_string(&cut_ranges)
+            .map_err(|e| format!("Failed to serialize cut ranges: {e}"))?;
+
+        let mut args = vec![
+            "-u".to_string(),
+            "-m".to_string(),
+            "pipeline.trim".to_string(),
+            video_path,
+            "-o".to_string(),
+            output_path,
+            "--cuts".to_string(),
+            cuts_json,
+            "--json-output".to_string(),
+        ];
+        if let Some(ref tr) = translated_json {
+            if !tr.trim().is_empty() {
+                args.push("--translated-json".to_string());
+                args.push(tr.clone());
+            }
+        }
+
+        let mut cmd = python_command(&python);
+        cmd.args(&args)
+            .current_dir(&root)
+            .env("PATH", &augmented_path)
+            .env("PYTHONUTF8", "1");
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to run video cut/trim command: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(format!("Video cut/trim failed:\n{tail}"));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Failed to parse trim result JSON: {e}"))?;
+
+        let output_video = parsed
+            .get("output_video")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let output_json = parsed
+            .get("output_json")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let segments = parsed
+            .get("segments")
+            .and_then(|v| v.as_array().cloned());
+        let kept_duration = parsed
+            .get("kept_duration")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let removed_duration = parsed
+            .get("removed_duration")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+
+        Ok(CutVideoResult {
+            output_video,
+            output_json,
+            segments,
+            kept_duration,
+            removed_duration,
+        })
+    })
+    .await
+    .map_err(|e| format!("Video cut task panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -2506,6 +2657,7 @@ pub fn run() {
             save_project_json,
             export_audio_track,
             export_vertical_short,
+            cut_video_parts,
             export_subtitles_file,
             preview_segment_tts,
             preview_segments_batch,

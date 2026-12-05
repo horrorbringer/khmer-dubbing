@@ -512,9 +512,11 @@ def _transcribe_gemini(
         else "Detect the spoken language automatically. "
     )
     prompt = (
-        "Transcribe all spoken dialogue in this audio verbatim in its original language "
+        "Transcribe ALL spoken dialogue in this audio verbatim in its original language "
         "(do not translate). "
         f"{lang_hint}"
+        "Do NOT skip quiet dialogue, short exclamations, fast speech, or lines spoken "
+        "over background music — cover the entire audio timeline from start to finish. "
         "Split the transcription into natural sentence/phrase segments with accurate "
         "`start` and `end` timestamps in seconds (numbers). "
         'Return JSON only matching {"language": "<iso-code>", '
@@ -656,13 +658,246 @@ def _create_whisper_model(
     return _load_whisper_model(model_size, device, compute_type, cpu_threads)
 
 
+DEFAULT_VAD_PARAMETERS: dict[str, Any] = {
+    "threshold": 0.30,
+    "min_speech_duration_ms": 150,
+    "min_silence_duration_ms": 500,
+    "speech_pad_ms": 300,
+}
+
+_WHISPER_HALLUCINATION_PHRASES: tuple[str, ...] = (
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "like and subscribe",
+    "subtitles by",
+    "captioned by",
+    "transcribed by",
+    "谢谢观看",
+    "感谢观看",
+    "请订阅",
+    "字幕由",
+    "中文字幕",
+    "优优独播剧场",
+    "amara.org",
+)
+
+
+def _is_hallucinated_gap_text(text: str) -> bool:
+    """Return True if recovered gap text looks like a classic Whisper silence hallucination."""
+    cleaned = re.sub(r"[\s\.,!?;:\-–—…~\"'()\[\]{}。！？，、：「」『』]+", "", text or "").strip()
+    if not cleaned:
+        return True
+    # Single repeated character (e.g. "あああ", "......", "哈哈哈" > 6x same char)
+    if len(cleaned) >= 4 and len(set(cleaned)) == 1:
+        return True
+    lowered = (text or "").strip().lower()
+    return any(phrase in lowered for phrase in _WHISPER_HALLUCINATION_PHRASES)
+
+
+def _peak_window_rms(audio: np.ndarray, sample_rate: int = 16000, window_sec: float = 0.25) -> float:
+    """Compute the peak short-window RMS energy of a mono float32 waveform."""
+    if audio.size == 0:
+        return 0.0
+    win = max(1, int(sample_rate * window_sec))
+    if audio.size <= win:
+        return float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+    step = max(1, win // 2)
+    peak = 0.0
+    for start in range(0, audio.size - win + 1, step):
+        chunk = audio[start : start + win]
+        rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
+        if rms > peak:
+            peak = rms
+    return peak
+
+
+def find_audible_speech_gaps(
+    audio: np.ndarray,
+    segments: list[dict[str, Any]],
+    duration: float,
+    sample_rate: int = 16000,
+    min_gap_sec: float = 2.0,
+    min_peak_rms: float = 0.015,
+    max_gaps: int = 8,
+) -> list[tuple[float, float]]:
+    """Find uncovered timeline gaps that still contain audible audio energy."""
+    if audio.size == 0 or duration <= 0.0:
+        return []
+
+    audio_duration = min(duration, audio.size / float(sample_rate))
+    if audio_duration < min_gap_sec:
+        return []
+
+    ordered = sorted(
+        (
+            (max(0.0, float(seg["start"])), min(audio_duration, float(seg["end"])))
+            for seg in segments
+            if float(seg["end"]) > float(seg["start"])
+        ),
+        key=lambda item: item[0],
+    )
+
+    raw_gaps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for seg_start, seg_end in ordered:
+        if seg_start - cursor >= min_gap_sec:
+            raw_gaps.append((cursor, seg_start))
+        if seg_end > cursor:
+            cursor = seg_end
+    if audio_duration - cursor >= min_gap_sec:
+        raw_gaps.append((cursor, audio_duration))
+
+    scored_gaps: list[tuple[float, float, float]] = []
+    for gap_start, gap_end in raw_gaps:
+        # Split very long gaps into <=25s windows so Whisper stays accurate.
+        win_start = gap_start
+        while win_start < gap_end:
+            win_end = min(gap_end, win_start + 25.0)
+            if win_end - win_start >= min_gap_sec:
+                s_idx = max(0, int(round(win_start * sample_rate)))
+                e_idx = min(audio.size, int(round(win_end * sample_rate)))
+                peak_rms = _peak_window_rms(audio[s_idx:e_idx], sample_rate=sample_rate)
+                if peak_rms >= min_peak_rms:
+                    scored_gaps.append((peak_rms, round(win_start, 3), round(win_end, 3)))
+            win_start = win_end
+
+    if not scored_gaps:
+        return []
+
+    # Prioritize the loudest gaps if there are many, then return in chronological order.
+    scored_gaps.sort(key=lambda item: item[0], reverse=True)
+    selected = [(s, e) for _, s, e in scored_gaps[:max_gaps]]
+    selected.sort(key=lambda item: item[0])
+    return selected
+
+
+def _extract_whisper_segments(
+    raw_segment_list: list[Any],
+    duration: float,
+    speaker_label: str,
+    offset_sec: float = 0.0,
+    max_end_sec: float | None = None,
+    filter_hallucinations: bool = False,
+) -> list[dict[str, Any]]:
+    """Convert raw faster-whisper segment objects into normalized M1 dicts."""
+    segments: list[dict[str, Any]] = []
+    ceiling = duration if max_end_sec is None else min(duration, max_end_sec) if duration > 0 else max_end_sec
+    for seg in raw_segment_list:
+        text = str(getattr(seg, "text", "") or "").strip()
+        if not text:
+            continue
+        if filter_hallucinations and _is_hallucinated_gap_text(text):
+            continue
+        words = getattr(seg, "words", None) or []
+        word_starts = [
+            float(w.start) for w in words if getattr(w, "start", None) is not None
+        ]
+        word_ends = [
+            float(w.end) for w in words if getattr(w, "end", None) is not None
+        ]
+        local_start = max(0.0, min(word_starts) if word_starts else float(seg.start))
+        local_end = max(word_ends) if word_ends else float(seg.end)
+        start = max(0.0, offset_sec + local_start)
+        end = max(start, offset_sec + local_end)
+        if ceiling is not None and ceiling > 0:
+            end = min(end, ceiling)
+            if start >= ceiling:
+                continue
+        segments.append(
+            {
+                "start": round(start, 3),
+                "end": round(max(start, end), 3),
+                "speaker": speaker_label,
+                "text": text,
+            }
+        )
+    return segments
+
+
+def _recover_missing_speech_gaps(
+    model: Any,
+    audio_input: np.ndarray,
+    segments: list[dict[str, Any]],
+    duration: float,
+    language: str | None,
+    speaker_label: str,
+    sample_rate: int = 16000,
+) -> list[dict[str, Any]]:
+    """Re-transcribe audible gaps dropped by VAD using vad_filter=False."""
+    gaps = find_audible_speech_gaps(
+        audio=audio_input,
+        segments=segments,
+        duration=duration,
+        sample_rate=sample_rate,
+    )
+    if not gaps:
+        return segments
+
+    print(
+        f"[asr] Checking {len(gaps)} audible gap(s) for missed speech...",
+        file=sys.stderr,
+        flush=True,
+    )
+    recovered: list[dict[str, Any]] = []
+    try:
+        sig_params = inspect.signature(model.transcribe).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+
+    for gap_start, gap_end in gaps:
+        s_idx = max(0, int(round(gap_start * sample_rate)))
+        e_idx = min(audio_input.size, int(round(gap_end * sample_rate)))
+        if e_idx <= s_idx:
+            continue
+        slice_audio = audio_input[s_idx:e_idx]
+        kwargs: dict[str, Any] = {
+            "language": language,
+            "vad_filter": False,
+        }
+        if "beam_size" in sig_params:
+            kwargs["beam_size"] = 2
+        if "word_timestamps" in sig_params:
+            kwargs["word_timestamps"] = True
+        if "condition_on_previous_text" in sig_params:
+            kwargs["condition_on_previous_text"] = False
+        if "no_speech_threshold" in sig_params:
+            kwargs["no_speech_threshold"] = 0.75
+        try:
+            gap_raw, _gap_info = model.transcribe(slice_audio, **kwargs)
+            gap_list = list(gap_raw)
+        except Exception:
+            continue
+        gap_segs = _extract_whisper_segments(
+            gap_list,
+            duration=duration,
+            speaker_label=speaker_label,
+            offset_sec=gap_start,
+            max_end_sec=gap_end,
+            filter_hallucinations=True,
+        )
+        recovered.extend(gap_segs)
+
+    if not recovered:
+        return segments
+
+    print(
+        f"[asr] Recovered {len(recovered)} missed segment(s) from {len(gaps)} audio gap(s).",
+        file=sys.stderr,
+        flush=True,
+    )
+    merged = list(segments) + recovered
+    merged.sort(key=lambda item: (float(item["start"]), float(item["end"])))
+    return merged
+
+
 def _run_whisper_transcribe(
     model_size: str,
     audio_input: np.ndarray | str,
     language: str | None,
     device: str,
     compute_type: str,
-) -> tuple[list[Any], Any]:
+) -> tuple[list[Any], Any, Any]:
     """Load WhisperModel on the target device and run transcription."""
     print(
         f"[asr] Loading Whisper '{model_size}' on {device} ({compute_type})...",
@@ -689,6 +924,12 @@ def _run_whisper_transcribe(
             transcribe_kwargs["beam_size"] = 2
         if "word_timestamps" in sig_params:
             transcribe_kwargs["word_timestamps"] = True
+        if "vad_parameters" in sig_params:
+            transcribe_kwargs["vad_parameters"] = dict(DEFAULT_VAD_PARAMETERS)
+        if "condition_on_previous_text" in sig_params:
+            transcribe_kwargs["condition_on_previous_text"] = False
+        if "no_speech_threshold" in sig_params:
+            transcribe_kwargs["no_speech_threshold"] = 0.75
     except (TypeError, ValueError):
         pass
 
@@ -711,7 +952,7 @@ def _run_whisper_transcribe(
                 file=sys.stderr,
                 flush=True,
             )
-    return raw_segment_list, info
+    return raw_segment_list, info, model
 
 
 def transcribe_audio(
@@ -768,7 +1009,7 @@ def transcribe_audio(
         device, compute_type
     )
     try:
-        raw_segment_list, info = _run_whisper_transcribe(
+        raw_segment_list, info, whisper_model = _run_whisper_transcribe(
             model_size=resolved_model,
             audio_input=audio_input,
             language=language,
@@ -782,7 +1023,7 @@ def transcribe_audio(
                 file=sys.stderr,
                 flush=True,
             )
-            raw_segment_list, info = _run_whisper_transcribe(
+            raw_segment_list, info, whisper_model = _run_whisper_transcribe(
                 model_size=resolved_model,
                 audio_input=audio_input,
                 language=language,
@@ -793,32 +1034,21 @@ def transcribe_audio(
             raise
 
     duration = float(getattr(info, "duration", 0.0))
-    segments: list[dict[str, Any]] = []
-    for seg in raw_segment_list:
-        text = seg.text.strip()
-        if not text:
-            continue
-        words = getattr(seg, "words", None) or []
-        word_starts = [
-            float(w.start) for w in words if getattr(w, "start", None) is not None
-        ]
-        word_ends = [
-            float(w.end) for w in words if getattr(w, "end", None) is not None
-        ]
-        start = max(0.0, min(word_starts) if word_starts else float(seg.start))
-        end = max(word_ends) if word_ends else float(seg.end)
-        if duration > 0:
-            end = min(end, duration)
-        segments.append(
-            {
-                "start": round(start, 3),
-                "end": round(max(start, end), 3),
-                "speaker": speaker_label,
-                "text": text,
-            }
-        )
-
+    segments = _extract_whisper_segments(
+        raw_segment_list,
+        duration=duration,
+        speaker_label=speaker_label,
+    )
     detected_language = getattr(info, "language", language)
+    if isinstance(audio_input, np.ndarray) and duration > 0.0:
+        segments = _recover_missing_speech_gaps(
+            model=whisper_model,
+            audio_input=audio_input,
+            segments=segments,
+            duration=duration,
+            language=detected_language or language,
+            speaker_label=speaker_label,
+        )
     print(
         f"[asr] Transcription finished: {len(segments)} segment(s) "
         f"(language={detected_language}, duration={duration:.1f}s).",

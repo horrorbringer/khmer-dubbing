@@ -224,3 +224,43 @@ def test_m4_cli_real_ffmpeg_normalize_and_burn_style(tmp_path: Path) -> None:
     )
     assert code == 0
     assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+
+def test_merge_real_ffmpeg_blur_and_solid_cover_region(tmp_path: Path) -> None:
+    video = tmp_path / "clip.mp4"
+    dub_wav = tmp_path / "dub.wav"
+    sub_srt = tmp_path / "khmer.srt"
+    out_blur = tmp_path / "out_blur.mp4"
+    out_solid = tmp_path / "out_solid.mp4"
+
+    _make_sample_video(video, duration_sec=1.2)
+    audio.write_pcm16_mono_wav(
+        np.full(24000, 1200, dtype=np.int16), dub_wav, sample_rate=24000
+    )
+    sub_srt.write_text(
+        "1\n00:00:00,000 --> 00:00:01,200\nសួស្តី\n",
+        encoding="utf-8",
+    )
+
+    # Gaussian blur strip + burned subtitles + background audio mixing together
+    merge.merge_dubbed_audio(
+        video_path=video,
+        dubbed_audio_path=dub_wav,
+        output_video_path=out_blur,
+        bg_volume=0.2,
+        duck=True,
+        subtitle_path=sub_srt,
+        burn_subtitles=True,
+        blur_region={"enabled": True, "x": 0.0, "y": 0.80, "w": 1.0, "h": 0.16, "mode": "blur", "strength": 16},
+    )
+    assert out_blur.is_file() and out_blur.stat().st_size > 0
+
+    # Solid black cover bar (e.g. top-left logo mask) without subtitles
+    merge.merge_dubbed_audio(
+        video_path=video,
+        dubbed_audio_path=dub_wav,
+        output_video_path=out_solid,
+        bg_volume=0.0,
+        blur_region={"enabled": True, "x": 0.02, "y": 0.02, "w": 0.24, "h": 0.10, "mode": "solid"},
+    )
+    assert out_solid.is_file() and out_solid.stat().st_size > 0

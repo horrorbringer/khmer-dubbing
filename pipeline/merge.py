@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from pipeline.audio import run_ffmpeg
 
@@ -153,6 +154,78 @@ def build_audio_mix_cmd(
     return [*base, "-filter_complex", filter_complex, "-map", "[aout]", *pcm_args]
 
 
+def normalize_blur_region(blur_region: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate and normalize a relative blur/solid mask region (0.0-1.0 coords)."""
+    if not isinstance(blur_region, dict):
+        return None
+    if blur_region.get("enabled") is False:
+        return None
+    try:
+        x = max(0.0, min(0.98, float(blur_region.get("x", 0.0))))
+        y = max(0.0, min(0.98, float(blur_region.get("y", 0.80))))
+        w = max(0.02, min(1.0 - x, float(blur_region.get("w", 1.0))))
+        h = max(0.02, min(1.0 - y, float(blur_region.get("h", 0.16))))
+    except (TypeError, ValueError):
+        return None
+    mode = str(blur_region.get("mode") or "blur").strip().lower()
+    if mode not in {"blur", "solid"}:
+        mode = "blur"
+    try:
+        strength = max(4, min(36, int(round(float(blur_region.get("strength", 16))))))
+    except (TypeError, ValueError):
+        strength = 16
+    return {
+        "x": round(x, 4),
+        "y": round(y, 4),
+        "w": round(w, 4),
+        "h": round(h, 4),
+        "mode": mode,
+        "strength": strength,
+    }
+
+
+def build_blur_region_filter_nodes(
+    input_label: str,
+    output_label: str,
+    region: dict[str, Any],
+    prefix: str = "mask",
+) -> list[str]:
+    """Build FFmpeg filter_complex nodes that blur or cover a relative rectangle."""
+    x = float(region["x"])
+    y = float(region["y"])
+    w = float(region["w"])
+    h = float(region["h"])
+    mode = str(region.get("mode") or "blur")
+    strength = int(region.get("strength") or 16)
+
+    if mode == "solid":
+        return [
+            (
+                f"{input_label}drawbox="
+                f"x=iw*{x:.4f}:y=ih*{y:.4f}:w=iw*{w:.4f}:h=ih*{h:.4f}:"
+                f"color=black@0.92:t=fill{output_label}"
+            )
+        ]
+
+    # Gaussian blur (gblur) safely handles any strip height/resolution without boxblur radius errors.
+    sigma = max(2.0, min(24.0, strength * 0.75))
+    main_lbl = f"[{prefix}_main]"
+    src_lbl = f"[{prefix}_src]"
+    blur_lbl = f"[{prefix}_blur]"
+    return [
+        f"{input_label}split=2{main_lbl}{src_lbl}",
+        (
+            f"{src_lbl}crop="
+            f"w=max(2\\,trunc(iw*{w:.4f}/2)*2):"
+            f"h=max(2\\,trunc(ih*{h:.4f}/2)*2):"
+            f"x=trunc(iw*{x:.4f}/2)*2:"
+            f"y=trunc(ih*{y:.4f}/2)*2,"
+            f"gblur=sigma={sigma:.1f}{blur_lbl}"
+        ),
+        f"{main_lbl}{blur_lbl}overlay=x=trunc(W*{x:.4f}/2)*2:y=trunc(H*{y:.4f}/2)*2{output_label}",
+    ]
+
+
 def build_merge_cmd(
     video_path: Path,
     dubbed_audio_path: Path,
@@ -170,6 +243,7 @@ def build_merge_cmd(
     subtitle_outline: int = 2,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
+    blur_region: dict[str, Any] | None = None,
 ) -> list[str]:
     """Build the FFmpeg command to mux or mix dubbed audio into the source video."""
     if not 0.0 <= bg_volume <= 2.0:
@@ -193,13 +267,15 @@ def build_merge_cmd(
     if use_external_bg:
         base.extend(["-i", str(bg_audio_path)])
 
+    sub_filter: str | None = None
     if burn_subtitles and subtitle_path is not None:
         sub_filter = f"subtitles='{escape_subtitles_filter_path(subtitle_path)}'"
         has_bundled_font = (BUNDLED_SUBTITLE_FONTS_DIR / "KantumruyPro.ttf").is_file()
         if has_bundled_font:
             sub_filter += f":fontsdir='{escape_subtitles_filter_path(BUNDLED_SUBTITLE_FONTS_DIR)}'"
         pos = (subtitle_position or "bottom").strip().lower()
-        if (
+        # ASS files carry their own complete styling & CapCut/Karaoke animations.
+        if subtitle_path.suffix.lower() != ".ass" and (
             has_bundled_font
             or subtitle_font_size != 20
             or subtitle_margin_v != 28
@@ -220,18 +296,72 @@ def build_merge_cmd(
                 style_parts.append("Alignment=6")
             style = ",".join(style_parts)
             sub_filter += f":force_style='{style}'"
-        video_args = [
-            "-vf",
-            sub_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
+
+    normalized_blur = normalize_blur_region(blur_region)
+    reencode_video_args = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+
+    if normalized_blur is not None:
+        v_nodes = build_blur_region_filter_nodes("[0:v:0]", "[vmasked]", normalized_blur)
+        if sub_filter is not None:
+            v_nodes.append(f"[vmasked]{sub_filter}[vout]")
+            v_map = "[vout]"
+        else:
+            v_map = "[vmasked]"
+
+        if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
+            audio_filter_args = (
+                ["-af", ",".join(fg_filters)] if fg_filters else []
+            )
+            return [
+                *base,
+                "-filter_complex",
+                ";".join(v_nodes),
+                "-map",
+                v_map,
+                "-map",
+                "1:a:0",
+                *audio_filter_args,
+                *reencode_video_args,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                str(output_video_path),
+            ]
+
+        bg_input = "2:a:0" if use_external_bg else "0:a:0"
+        audio_fc = _build_mix_filter_complex(bg_input, bg_volume, duck, fg_filters)
+        return [
+            *base,
+            "-filter_complex",
+            ";".join(v_nodes) + ";" + audio_fc,
+            "-map",
+            v_map,
+            "-map",
+            "[aout]",
+            *reencode_video_args,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(output_video_path),
         ]
+
+    if sub_filter is not None:
+        video_args = ["-vf", sub_filter, *reencode_video_args]
     else:
         video_args = ["-c:v", "copy"]
 
@@ -294,6 +424,7 @@ def merge_dubbed_audio(
     subtitle_outline: int = 2,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
+    blur_region: dict[str, Any] | None = None,
 ) -> Path:
     """Mux or mix dubbed Khmer audio into a video file and return output path."""
     if not video_path.is_file():
@@ -327,6 +458,7 @@ def merge_dubbed_audio(
         subtitle_outline=subtitle_outline,
         subtitle_box=subtitle_box,
         subtitle_position=subtitle_position,
+        blur_region=blur_region,
     )
     run_ffmpeg(cmd, f"merging '{dubbed_audio_path.name}' into '{video_path.name}'")
 

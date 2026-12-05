@@ -86,6 +86,9 @@ import type {
   AsrBackend,
   AsrCloudConfigs,
   BatchQueueItem,
+  BlurRegion,
+  CutRange,
+  CutVideoResult,
   EmbeddedSubtitleStream,
   EnvStatus,
   FolderVideoItem,
@@ -112,6 +115,7 @@ import {
   ASR_CLOUD_STORAGE_KEY,
   ASR_LOCAL_MODEL_OPTIONS,
   BUILTIN_VOICE_CASTS,
+  DEFAULT_BLUR_REGION,
   DEFAULT_STUDIO_TOOL_SETTINGS,
   EDGE_VOICES,
   LLM_PROVIDER_DEFAULTS,
@@ -138,6 +142,7 @@ import {
   loadStudioToolDefaults,
   loadVoiceProfiles,
   matchesSpeakerFilter,
+  mergeCutRanges,
   mergeSpeakerInSegments,
   parseProjectFilePayload,
   parseRealtimePipelineLog,
@@ -189,6 +194,10 @@ export default function App() {
   const [subtitlePosition, setSubtitlePosition] = useState<"bottom" | "top">(
     initialToolDefaults.subtitlePosition,
   );
+  const [subtitleStyle, setSubtitleStyle] = useState<"classic" | "capcut" | "karaoke">(
+    initialToolDefaults.subtitleStyle || "classic",
+  );
+  const [blurRegion, setBlurRegion] = useState<BlurRegion>(DEFAULT_BLUR_REGION);
 
   const [translatedJsonPath, setTranslatedJsonPath] = useState("");
   const [segments, setSegments] = useState<Segment[]>([]);
@@ -271,7 +280,7 @@ export default function App() {
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
-  const [appVersion, setAppVersion] = useState<string>(appPackageJson.version || "0.1.11");
+  const [appVersion, setAppVersion] = useState<string>(appPackageJson.version || "0.1.12");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -348,6 +357,9 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
+  const [cutRanges, setCutRanges] = useState<CutRange[]>([]);
+  const [pendingCutStart, setPendingCutStart] = useState<number | null>(null);
+  const [cuttingVideo, setCuttingVideo] = useState(false);
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
   const [waveformDuration, setWaveformDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -571,11 +583,108 @@ export default function App() {
         translatedJson: attachSubs ? translatedJsonPath.trim() : null,
         dualSubtitles,
         subtitleFontSize: Math.max(22, subtitleFontSize),
-        subtitleBox: true,
+        subtitleBox: subtitleStyle === "karaoke" || subtitleBox,
+        subtitleStyle: subtitleStyle === "classic" ? "capcut" : subtitleStyle,
+        blurRegion: blurRegion.enabled ? blurRegion : null,
       });
       setStatusLabel(`Exported 9:16 short: ${getBaseName(out)}`);
     } catch (err) {
       setErrorMsg(`9:16 export failed: ${String(err)}`);
+    }
+  }
+
+  function handleMarkCutStart() {
+    if (!videoPath.trim() || running || cuttingVideo) return;
+    setPendingCutStart(Number(currentTime.toFixed(2)));
+    setStatusLabel(`Cut start marked at ${formatTimecode(currentTime)}`);
+  }
+
+  function handleMarkCutEnd() {
+    if (pendingCutStart === null || !videoPath.trim() || running || cuttingVideo) return;
+    const start = Math.min(pendingCutStart, currentTime);
+    const end = Math.max(pendingCutStart, currentTime);
+    if (end - start < 0.1) return;
+    const totalDur = videoDuration || waveformDuration || end;
+    setCutRanges((prev) => mergeCutRanges([...prev, { start, end }], totalDur));
+    setPendingCutStart(null);
+    setStatusLabel(`Marked cut ${formatTimecode(start)} – ${formatTimecode(end)}`);
+  }
+
+  function handleCutIntro() {
+    if (!videoPath.trim() || running || cuttingVideo || currentTime < 0.2) return;
+    const totalDur = videoDuration || waveformDuration || currentTime;
+    setCutRanges((prev) => mergeCutRanges([...prev, { start: 0, end: currentTime }], totalDur));
+    setPendingCutStart(null);
+    setStatusLabel(`Marked intro cut 0:00.0 – ${formatTimecode(currentTime)}`);
+  }
+
+  function handleCutOutro() {
+    const totalDur = videoDuration || waveformDuration;
+    if (!videoPath.trim() || running || cuttingVideo || totalDur - currentTime < 0.2) return;
+    setCutRanges((prev) => mergeCutRanges([...prev, { start: currentTime, end: totalDur }], totalDur));
+    setPendingCutStart(null);
+    setStatusLabel(`Marked outro cut ${formatTimecode(currentTime)} – ${formatTimecode(totalDur)}`);
+  }
+
+  function handleRemoveCutRange(idx: number) {
+    setCutRanges((prev) => prev.filter((_, i) => i !== idx));
+  }
+
+  function handleClearCutRanges() {
+    setCutRanges([]);
+    setPendingCutStart(null);
+  }
+
+  async function handleApplyCuts() {
+    const srcVideo = videoPath.trim();
+    if (!srcVideo || cutRanges.length === 0 || running || cuttingVideo) return;
+    const defaultPath = srcVideo.replace(/\.[^.\\/]+$/, "_trimmed.mp4");
+    const targetPath = await save({
+      title: "Save Trimmed Video",
+      defaultPath,
+      filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+    });
+    if (!targetPath) return;
+
+    setCuttingVideo(true);
+    setErrorMsg("");
+    setStatusLabel(`Cutting ${cutRanges.length} part(s) from video...`);
+    try {
+      const hasSubs = segments.length > 0 && Boolean(translatedJsonPath.trim());
+      if (hasSubs) {
+        await invoke("save_translated_segments", {
+          path: translatedJsonPath.trim(),
+          segments,
+        });
+      }
+      const res = await invoke<CutVideoResult>("cut_video_parts", {
+        videoPath: srcVideo,
+        outputPath: targetPath,
+        cutRanges: cutRanges.map((r) => [r.start, r.end]),
+        translatedJson: hasSubs ? translatedJsonPath.trim() : null,
+      });
+
+      setVideoPath(res.outputVideo);
+      setOutputPath(buildDubOutputPath(res.outputVideo));
+      setFinishedVideo("");
+      setMonitorMode("original");
+      setCutRanges([]);
+      setPendingCutStart(null);
+      setCurrentTime(0);
+      if (res.outputJson) {
+        setTranslatedJsonPath(res.outputJson);
+      }
+      if (Array.isArray(res.segments)) {
+        pushUndoSnapshot(segments);
+        setSegments(res.segments);
+      }
+      setStatusLabel(
+        `Trimmed video saved (-${res.removedDuration.toFixed(1)}s, kept ${res.keptDuration.toFixed(1)}s)`,
+      );
+    } catch (err) {
+      setErrorMsg(`Cut video parts failed: ${String(err)}`);
+    } finally {
+      setCuttingVideo(false);
     }
   }
 
@@ -1553,6 +1662,8 @@ export default function App() {
           subtitleMarginV,
           subtitleBox,
           subtitlePosition,
+          subtitleStyle,
+          blurRegion: blurRegion.enabled ? blurRegion : null,
         },
       });
 
@@ -3392,6 +3503,38 @@ export default function App() {
                     onEnded={() => setIsPlaying(false)}
                     onClick={togglePlayPause}
                   />
+                  {blurRegion.enabled &&
+                    !(monitorMode === "dubbed" && finishedVideo) && (
+                      <div
+                        className="stage-video-frame-box"
+                        style={{
+                          left: `${renderedVideoFrame.left}px`,
+                          top: `${renderedVideoFrame.top}px`,
+                          width:
+                            renderedVideoFrame.width > 0
+                              ? `${renderedVideoFrame.width}px`
+                              : "100%",
+                          height:
+                            renderedVideoFrame.height > 0
+                              ? `${renderedVideoFrame.height}px`
+                              : "100%",
+                        }}
+                      >
+                        <div
+                          className={`stage-blur-mask-overlay stage-blur-mask-overlay--${blurRegion.mode}`}
+                          style={{
+                            left: `${blurRegion.x * 100}%`,
+                            top: `${blurRegion.y * 100}%`,
+                            width: `${blurRegion.w * 100}%`,
+                            height: `${blurRegion.h * 100}%`,
+                          }}
+                        >
+                          <span className="stage-blur-mask-badge">
+                            {blurRegion.mode === "blur" ? "Blur" : "Cover"}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   {showSubtitleOverlay &&
                     !(monitorMode === "dubbed" && burnSubtitles && finishedVideo) &&
                     previewOverlaySegment &&
@@ -3432,7 +3575,16 @@ export default function App() {
                           >
                             {previewOverlaySegment.km_text.trim() && (
                               <div
-                                className={`sub-km ${burnSubtitles && !subtitleBox ? "sub-km-burn" : ""}`}
+                                key={`${previewOverlaySegment.start}-${subtitleStyle}`}
+                                className={`sub-km ${
+                                  subtitleStyle === "capcut"
+                                    ? "sub-km-capcut"
+                                    : subtitleStyle === "karaoke"
+                                      ? "sub-km-karaoke"
+                                      : burnSubtitles && !subtitleBox
+                                        ? "sub-km-burn"
+                                        : ""
+                                }`}
                                 style={{ fontSize: `${scaledFont}px` }}
                               >
                                 {previewOverlaySegment.km_text}
@@ -4683,6 +4835,20 @@ export default function App() {
                 onSubtitleBoxChange={setSubtitleBox}
                 subtitlePosition={subtitlePosition}
                 onSubtitlePositionChange={setSubtitlePosition}
+                subtitleStyle={subtitleStyle}
+                onSubtitleStyleChange={setSubtitleStyle}
+                blurRegion={blurRegion}
+                onBlurRegionChange={setBlurRegion}
+                cutRanges={cutRanges}
+                pendingCutStart={pendingCutStart}
+                cuttingVideo={cuttingVideo}
+                onMarkCutStart={handleMarkCutStart}
+                onMarkCutEnd={handleMarkCutEnd}
+                onCutIntro={handleCutIntro}
+                onCutOutro={handleCutOutro}
+                onRemoveCutRange={handleRemoveCutRange}
+                onClearCutRanges={handleClearCutRanges}
+                onApplyCuts={() => void handleApplyCuts()}
                 onSeek={seekVideo}
                 onSelectSegment={(idx) => selectAndScrollRow(idx)}
                 onUpdateSegmentTiming={updateSegmentTiming}

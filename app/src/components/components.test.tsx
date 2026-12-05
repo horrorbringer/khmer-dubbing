@@ -23,6 +23,7 @@ import {
   loadAsrCloudConfigs,
   loadStudioToolDefaults,
   matchesSpeakerFilter,
+  mergeCutRanges,
   mergeSpeakerInSegments,
   parseProjectFilePayload,
   parseRealtimePipelineLog,
@@ -891,6 +892,20 @@ describe("SettingsModal & StudioLogo", () => {
     expect(shouldPromptUpdateModal(info, "v0.1.10")).toBe(false);
     expect(shouldPromptUpdateModal(info, "0.1.9")).toBe(true);
     expect(shouldPromptUpdateModal({ ...info, updateAvailable: false }, "")).toBe(false);
+
+    expect(
+      mergeCutRanges(
+        [
+          { start: 6, end: 8 },
+          { start: 1, end: 3 },
+          { start: 2.9, end: 4 },
+        ],
+        10,
+      ),
+    ).toEqual([
+      { start: 1, end: 4 },
+      { start: 6, end: 8 },
+    ]);
   });
 });
 

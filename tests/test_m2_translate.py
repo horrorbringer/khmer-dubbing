@@ -791,3 +791,85 @@ def test_llm_batch_cache_reuses_completed_batches_after_failure(
     # Line A was served from cache; only Line B hit the API
     assert batch_calls == ["Line B"]
     assert [s["km_text"] for s in out] == ["KM:Line A", "KM:Line B"]
+
+
+def test_polish_khmer_translation_cleans_punctuation_quotes_and_prefixes() -> None:
+    assert (
+        translate.polish_khmer_translation('SPEAKER_00: "សួស្តី ។  មែន ទេ ？"')
+        == "សួស្តី។ មែន ទេ?"
+    )
+    assert translate.polish_khmer_translation("「អរគុណច្រើន ！！」") == "អរគុណច្រើន!"
+    assert translate.polish_khmer_translation("ខ្ញុំទៅផ្ទះ.") == "ខ្ញុំទៅផ្ទះ។"
+    assert translate.polish_khmer_translation("តម្លៃ 3.5 ដុល្លារ.") == "តម្លៃ 3.5 ដុល្លារ។"
+    # Pure ASCII strings remain untouched
+    assert translate.polish_khmer_translation("KM:Hello.") == "KM:Hello."
+
+
+def test_llm_translation_sends_upcoming_context_gender_and_polishes_khmer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import json as _json
+
+    captured_payloads: list[dict[str, object]] = []
+
+    class FakeResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = body
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    def fake_post(_url: str, *, json: dict[str, object], **_kwargs: object) -> FakeResp:
+        raw_user = json["contents"][0]["parts"][0]["text"]  # type: ignore[index]
+        user_obj = _json.loads(raw_user)
+        captured_payloads.append(user_obj)
+        n = len(user_obj["lines"])
+        return FakeResp(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": _json.dumps(
+                                        {
+                                            "translations": [
+                                                ' "បាទ សួស្តី ។" ' for _ in range(n)
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    transcript = {
+        "language": "zh",
+        "duration": 6.0,
+        "speaker_genders": {"SPEAKER_00": "male", "SPEAKER_01": "female"},
+        "segments": [
+            {"start": 0.0, "end": 2.0, "speaker": "SPEAKER_00", "text": "你好"},
+            {"start": 2.0, "end": 4.0, "speaker": "SPEAKER_01", "text": "你去哪儿"},
+        ],
+    }
+    cfg = {
+        "provider": "gemini",
+        "api_key": "test-key",
+        "model": "gemini-2.5-flash",
+        "batch_size": 1,
+    }
+    result = translate.translate_transcript_data(
+        transcript, backend="llm", llm_config=cfg
+    )
+    assert captured_payloads[0]["lines"][0]["speaker_gender"] == "male"  # type: ignore[index]
+    assert captured_payloads[0]["upcoming_context"][0]["source_text"] == "你去哪儿"  # type: ignore[index]
+    assert captured_payloads[1]["lines"][0]["speaker_gender"] == "female"  # type: ignore[index]
+    assert result["segments"][0]["km_text"] == "បាទ សួស្តី។"

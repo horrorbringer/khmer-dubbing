@@ -208,6 +208,8 @@ def _run_render(
     fit_gaps: bool = True,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
+    subtitle_style: str = "classic",
+    blur_region: dict[str, Any] | None = None,
 ) -> Path:
     dubbed_wav = staging_dir / "dubbed_audio.wav"
     segments_dir = staging_dir / "tts_segments"
@@ -237,22 +239,43 @@ def _run_render(
         raise RuntimeError(f"TTS stage failed: {reports}")
 
     exported_sub_path: Path | None = None
-    if export_subtitles_fmt in {"srt", "vtt"}:
+    normalized_sub_style = (subtitle_style or "classic").strip().lower()
+    if export_subtitles_fmt in {"srt", "vtt", "ass"}:
         exported_sub_path = export_subtitles(
             translated_json_path=translated_json,
             output_path=resolved_output.with_suffix(f".{export_subtitles_fmt}"),
             fmt=export_subtitles_fmt,
             dual=dual_subtitles,
+            style=normalized_sub_style,
+            font_size=subtitle_font_size,
+            margin_v=subtitle_margin_v,
+            position=subtitle_position,
+            box=subtitle_box,
         )
 
     burn_sub_path = exported_sub_path
-    if burn_subtitles and burn_sub_path is None:
-        burn_sub_path = export_subtitles(
-            translated_json_path=translated_json,
-            output_path=staging_dir / "burn.srt",
-            fmt="srt",
-            dual=dual_subtitles,
-        )
+    if burn_subtitles:
+        if normalized_sub_style in {"capcut", "karaoke"} and (
+            burn_sub_path is None or burn_sub_path.suffix.lower() != ".ass"
+        ):
+            burn_sub_path = export_subtitles(
+                translated_json_path=translated_json,
+                output_path=staging_dir / "burn.ass",
+                fmt="ass",
+                dual=dual_subtitles,
+                style=normalized_sub_style,
+                font_size=subtitle_font_size,
+                margin_v=subtitle_margin_v,
+                position=subtitle_position,
+                box=subtitle_box,
+            )
+        elif burn_sub_path is None:
+            burn_sub_path = export_subtitles(
+                translated_json_path=translated_json,
+                output_path=staging_dir / "burn.srt",
+                fmt="srt",
+                dual=dual_subtitles,
+            )
 
     bg_audio_path: Path | None = None
     if remove_vocals and bg_volume > 0.0 and has_audio_stream(resolved_video):
@@ -298,6 +321,7 @@ def _run_render(
         subtitle_outline=subtitle_outline,
         subtitle_box=subtitle_box,
         subtitle_position=subtitle_position,
+        blur_region=blur_region,
     )
     _emit_event(
         progress_json,
@@ -380,6 +404,8 @@ def run_pipeline(
     subtitle_outline: int = 2,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
+    subtitle_style: str = "classic",
+    blur_region: dict[str, Any] | None = None,
     progress_json: bool = False,
 ) -> Path:
     """Run M1-M4 (full), M1-M2 (prepare), or M3-M4 (render)."""
@@ -481,6 +507,8 @@ def run_pipeline(
                 fit_gaps=fit_gaps,
                 subtitle_box=subtitle_box,
                 subtitle_position=subtitle_position,
+                subtitle_style=subtitle_style,
+                blur_region=blur_region,
             )
 
         if mode != "full":
@@ -547,6 +575,8 @@ def run_pipeline(
             fit_gaps=fit_gaps,
             subtitle_box=subtitle_box,
             subtitle_position=subtitle_position,
+            subtitle_style=subtitle_style,
+            blur_region=blur_region,
         )
 
     if work_dir is not None:
@@ -684,7 +714,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--export-subtitles",
         default="none",
-        choices=["none", "srt", "vtt"],
+        choices=["none", "srt", "vtt", "ass"],
         help="Optional subtitle format to export next to the output video.",
     )
     parser.add_argument(
@@ -707,6 +737,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="bottom",
         choices=["bottom", "top"],
         help="Placement for burned subtitles (bottom or top). Default: bottom.",
+    )
+    parser.add_argument(
+        "--subtitle-style",
+        default="classic",
+        choices=["classic", "capcut", "karaoke"],
+        help="Subtitle style (classic, capcut animated pop-in, or karaoke pill). Default: classic.",
+    )
+    parser.add_argument(
+        "--blur-region",
+        default=None,
+        help='Optional JSON blur/cover region over hardcoded subtitles or logos.',
     )
     parser.add_argument(
         "--subtitle-input",
@@ -738,6 +779,9 @@ def main(argv: list[str] | None = None) -> int:
         llm_config = json.loads(args.llm_config) if args.llm_config else None
         if llm_config is not None and not isinstance(llm_config, dict):
             raise ValueError("--llm-config must be a JSON object.")
+        blur_region = json.loads(args.blur_region) if args.blur_region else None
+        if blur_region is not None and not isinstance(blur_region, dict):
+            raise ValueError("--blur-region must be a JSON object.")
         run_pipeline(
             video_path=args.video,
             output_path=args.output,
@@ -773,6 +817,8 @@ def main(argv: list[str] | None = None) -> int:
             subtitle_outline=args.subtitle_outline,
             subtitle_box=args.subtitle_box,
             subtitle_position=args.subtitle_position,
+            subtitle_style=args.subtitle_style,
+            blur_region=blur_region,
             progress_json=args.progress_json,
         )
     except Exception as exc:

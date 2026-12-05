@@ -325,20 +325,223 @@ def build_subtitle_text(
     return f"{joined}\n" if joined else ""
 
 
+ASS_SUBTITLE_STYLES: tuple[str, ...] = ("classic", "capcut", "karaoke")
+
+
+def format_ass_timestamp(seconds: float) -> str:
+    """Format seconds as ASS ('H:MM:SS.cc' centiseconds)."""
+    total_cs = max(0, int(round(float(seconds) * 100)))
+    hours, rem = divmod(total_cs, 360_000)
+    minutes, rem = divmod(rem, 6_000)
+    secs, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
+def _escape_ass_text(text: str) -> str:
+    return (
+        str(text or "")
+        .replace("\\", r"\\")
+        .replace("{", r"\{")
+        .replace("}", r"\}")
+        .replace("\r\n", " ")
+        .replace("\n", " ")
+    )
+
+
+def _split_khmer_graphemes(token: str) -> list[str]:
+    """Split a Khmer/Unicode token into base+combining clusters without breaking coengs."""
+    clusters: list[str] = []
+    i = 0
+    n = len(token)
+    while i < n:
+        start = i
+        i += 1
+        while i < n:
+            ch = token[i]
+            cp = ord(ch)
+            # Khmer coeng (\u17D2) attaches the following subscript consonant to the cluster.
+            if cp == 0x17D2 and i + 1 < n:
+                i += 2
+                continue
+            # Khmer dependent vowels / diacritics (\u17B4-\u17D3, \u17DD) stay attached.
+            if (0x17B4 <= cp <= 0x17D3) or cp == 0x17DD or ch == "\u200b":
+                i += 1
+                continue
+            break
+        clusters.append(token[start:i])
+    return clusters
+
+
+def _split_karaoke_chunks(text: str) -> list[str]:
+    """Split a subtitle line into highlightable word/phrase chunks for ASS \\kf karaoke."""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return []
+    raw_words = cleaned.split(" ")
+    chunks: list[str] = []
+    for idx, word in enumerate(raw_words):
+        suffix = " " if idx < len(raw_words) - 1 else ""
+        if contains_khmer(word) and len(word) > 10:
+            # Break long space-free Khmer phrases into ~4-cluster visual chunks.
+            clusters = _split_khmer_graphemes(word)
+            step = 4
+            for pos in range(0, len(clusters), step):
+                part = "".join(clusters[pos : pos + step])
+                if pos + step >= len(clusters):
+                    part += suffix
+                chunks.append(part)
+        else:
+            chunks.append(word + suffix)
+    return [c for c in chunks if c]
+
+
+def _format_karaoke_line(text: str, duration_sec: float) -> str:
+    """Wrap line chunks in proportional ASS {\\kf<cs>} highlight tags."""
+    chunks = _split_karaoke_chunks(text)
+    if not chunks:
+        return ""
+    total_cs = max(10, int(round(max(0.1, duration_sec) * 100)))
+    weights = [max(1, len(c.strip()) or 1) for c in chunks]
+    total_weight = sum(weights)
+    out_parts: list[str] = []
+    used_cs = 0
+    for idx, (chunk, weight) in enumerate(zip(chunks, weights)):
+        if idx == len(chunks) - 1:
+            cs = max(5, total_cs - used_cs)
+        else:
+            cs = max(5, int(round(total_cs * (weight / total_weight))))
+            used_cs += cs
+        out_parts.append(f"{{\\kf{cs}}}{_escape_ass_text(chunk)}")
+    return "".join(out_parts)
+
+
+def build_ass_subtitle_text(
+    segments: list[dict[str, Any]],
+    *,
+    style: str = "capcut",
+    dual: bool = False,
+    font_name: str = "Kantumruy Pro",
+    font_size: int = 24,
+    margin_v: int = 36,
+    position: str = "bottom",
+    box: bool = False,
+    play_res_x: int = 1920,
+    play_res_y: int = 1080,
+) -> str:
+    """Render segments into an animated CapCut / Karaoke / Classic ASS subtitle script."""
+    normalized_style = (style or "capcut").strip().lower()
+    if normalized_style not in ASS_SUBTITLE_STYLES:
+        raise ValueError(
+            f"Unsupported ASS subtitle style '{style}'. Use one of: {', '.join(ASS_SUBTITLE_STYLES)}."
+        )
+
+    pos = (position or "bottom").strip().lower()
+    alignment = 8 if pos == "top" else 2
+    # Scale logical UI font size (12..36) cleanly to PlayResY canvas.
+    scaled_font = max(24, int(round(max(12, int(font_size)) * (play_res_y / 420.0))))
+    scaled_margin_v = max(20, int(round(max(8, int(margin_v)) * (play_res_y / 720.0))))
+    source_font = max(18, int(round(scaled_font * 0.68)))
+
+    if normalized_style == "capcut":
+        # Bold gold/peach highlight (&H004CE0FF) sweeping over crisp white (&H00FFFFFF), thick outline + shadow.
+        primary_col = "&H004CE0FF"
+        secondary_col = "&H00FFFFFF"
+        outline_col = "&H00000000"
+        back_col = "&H66000000"
+        border_style = 3 if box else 1
+        outline_w = 5 if play_res_y >= 1000 else 3
+        shadow_w = 2
+        bold = -1
+    elif normalized_style == "karaoke":
+        # High-contrast neon yellow (&H0047E3FF) over white inside a dark pill box.
+        primary_col = "&H0047E3FF"
+        secondary_col = "&H00FFFFFF"
+        outline_col = "&H00000000"
+        back_col = "&H99000000"
+        border_style = 3
+        outline_w = 3
+        shadow_w = 0
+        bold = -1
+    else:
+        primary_col = "&H00FFFFFF"
+        secondary_col = "&H00FFFFFF"
+        outline_col = "&H00000000"
+        back_col = "&H55000000"
+        border_style = 3 if box else 1
+        outline_w = 3
+        shadow_w = 1
+        bold = 0
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {int(play_res_x)}\n"
+        f"PlayResY: {int(play_res_y)}\n"
+        "WrapStyle: 1\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},{scaled_font},{primary_col},{secondary_col},{outline_col},{back_col},"
+        f"{bold},0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_w},{alignment},48,48,{scaled_margin_v},1\n"
+        f"Style: SubSource,{font_name},{source_font},&H00E4E4E7,&H00E4E4E7,&H00000000,&H66000000,"
+        f"0,0,0,0,100,100,0,0,{border_style},{max(2, outline_w - 1)},1,{alignment},48,48,{scaled_margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    events: list[str] = []
+    pop_in_tag = r"{\fscx88\fscy88\t(0,110,\fscx106\fscy106)\t(110,190,\fscx100\fscy100)}"
+
+    for seg in segments:
+        km_text = str(seg.get("km_text") or seg.get("text") or "").strip()
+        source_text = str(seg.get("source_text") or "").strip()
+        if not km_text and not (dual and source_text):
+            continue
+
+        start_sec = max(0.0, float(seg.get("start", 0.0)))
+        end_sec = max(start_sec + 0.1, float(seg.get("end", start_sec + 0.1)))
+        dur_sec = end_sec - start_sec
+        speaker = _escape_ass_text(str(seg.get("speaker") or "SPEAKER_00"))
+
+        if normalized_style in {"capcut", "karaoke"} and km_text:
+            body = f"{pop_in_tag}{_format_karaoke_line(km_text, dur_sec)}"
+        else:
+            body = _escape_ass_text(km_text)
+
+        if dual and source_text and source_text != km_text:
+            body = f"{body}\\N{{\\rSubSource}}{_escape_ass_text(source_text)}"
+
+        events.append(
+            f"Dialogue: 0,{format_ass_timestamp(start_sec)},{format_ass_timestamp(end_sec)},"
+            f"Default,{speaker},0,0,0,,{body}"
+        )
+
+    return header + ("\n".join(events) + "\n" if events else "")
+
+
 def export_subtitles(
     translated_json_path: Path,
     output_path: Path | None = None,
     fmt: str = "srt",
     dual: bool = False,
+    style: str = "classic",
+    font_size: int = 24,
+    margin_v: int = 36,
+    position: str = "bottom",
+    box: bool = False,
+    play_res_x: int = 1920,
+    play_res_y: int = 1080,
 ) -> Path:
-    """Export segments from translated_km.json (or transcript.json) to .srt/.vtt."""
+    """Export segments from translated_km.json (or transcript.json) to .srt/.vtt/.ass."""
     resolved_input = translated_json_path.resolve()
     if not resolved_input.is_file():
         raise FileNotFoundError(f"JSON file not found: {resolved_input}")
 
     normalized_fmt = fmt.lower().strip()
-    if normalized_fmt not in {"srt", "vtt"}:
-        raise ValueError(f"Unsupported subtitle format '{fmt}'. Use 'srt' or 'vtt'.")
+    if normalized_fmt not in {"srt", "vtt", "ass"}:
+        raise ValueError(f"Unsupported subtitle format '{fmt}'. Use 'srt', 'vtt', or 'ass'.")
 
     payload = json.loads(resolved_input.read_text(encoding="utf-8"))
     segments = payload.get("segments")
@@ -350,7 +553,20 @@ def export_subtitles(
         if output_path is not None
         else resolved_input.with_suffix(f".{normalized_fmt}")
     )
-    content = build_subtitle_text(segments, fmt=normalized_fmt, dual=dual)
+    if normalized_fmt == "ass":
+        content = build_ass_subtitle_text(
+            segments,
+            style=style,
+            dual=dual,
+            font_size=font_size,
+            margin_v=margin_v,
+            position=position,
+            box=box,
+            play_res_x=play_res_x,
+            play_res_y=play_res_y,
+        )
+    else:
+        content = build_subtitle_text(segments, fmt=normalized_fmt, dual=dual)
     resolved_output.parent.mkdir(parents=True, exist_ok=True)
     resolved_output.write_text(content, encoding="utf-8")
     return resolved_output
@@ -360,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser for subtitle export CLI."""
     parser = argparse.ArgumentParser(
         prog="python -m pipeline.subtitles",
-        description="Export Khmer (or dual-language) .srt / .vtt subtitles from translated_km.json.",
+        description="Export Khmer (or dual-language) .srt / .vtt / .ass subtitles from translated_km.json.",
     )
     parser.add_argument("input_json", type=Path, help="Path to translated_km.json.")
     parser.add_argument(
@@ -368,13 +584,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Output subtitle path (default: <input>.srt or <input>.vtt).",
+        help="Output subtitle path (default: <input>.srt, <input>.vtt, or <input>.ass).",
     )
     parser.add_argument(
         "--format",
         default="srt",
-        choices=["srt", "vtt"],
+        choices=["srt", "vtt", "ass"],
         help="Subtitle format. Default: srt.",
+    )
+    parser.add_argument(
+        "--style",
+        default="classic",
+        choices=list(ASS_SUBTITLE_STYLES),
+        help="ASS animation style when --format ass is used (classic, capcut, karaoke).",
     )
     parser.add_argument(
         "--dual",
@@ -394,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             fmt=args.format,
             dual=args.dual,
+            style=args.style,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

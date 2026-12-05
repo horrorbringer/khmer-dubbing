@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 from pipeline.merge import merge_dubbed_audio
 
@@ -25,6 +26,7 @@ def run_m4(
     subtitle_outline: int = 2,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
+    blur_region: dict[str, Any] | None = None,
 ) -> Path:
     """Merge dubbed audio into a video and write the output MP4."""
     resolved_video = video_path.resolve()
@@ -56,6 +58,7 @@ def run_m4(
         subtitle_outline=subtitle_outline,
         subtitle_box=subtitle_box,
         subtitle_position=subtitle_position,
+        blur_region=blur_region,
     )
 
 

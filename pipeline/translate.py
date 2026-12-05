@@ -221,17 +221,35 @@ def _translate_indices_nllb(
             if out_tokens and out_tokens[0] == tgt:
                 out_tokens = out_tokens[1:]
             raw_km = str(sp.decode(out_tokens)).strip()
-            results[idx] = (
+            restored = (
                 _restore_glossary(raw_km, replacements) if replacements else raw_km
+            )
+            results[idx] = (
+                polish_khmer_translation(restored)
+                if _is_khmer_target(target_lang)
+                else restored
             )
     return results
 
 
 LLM_TONE_INSTRUCTIONS: dict[str, str] = {
-    "conversational": "Natural, warm spoken Khmer conversation with appropriate Khmer pronouns and particles.",
-    "casual": "Relaxed everyday spoken Khmer slang/informal style suitable for vlogs or casual dialogue.",
-    "formal": "Polite, clear, well-structured Khmer suitable for narration, documentaries, and tutorials.",
-    "concise": "Short, punchy natural spoken Khmer phrasing that reads quickly to fit tight dubbing time slots.",
+    "conversational": (
+        "Natural, warm spoken Cambodian Khmer like a real movie/drama dub — idiomatic, "
+        "expressive, and fluent with natural pronouns (ខ្ញុំ/បង/អូន/គាត់/នាង) and spoken particles (ណា, ហ្នឹង, មែនទេ, បាទ/ចាស). "
+        "Never translate word-for-word."
+    ),
+    "casual": (
+        "Relaxed, lively everyday spoken Khmer suitable for vlogs, reels, and casual conversation — "
+        "short, punchy, and natural like friends talking."
+    ),
+    "formal": (
+        "Polite, clear, well-structured Khmer suitable for narration, documentaries, news, and tutorials — "
+        "smooth, authoritative, and easy to read on screen."
+    ),
+    "concise": (
+        "Short, punchy natural spoken Khmer phrasing that captures the exact meaning in fewer syllables "
+        "so it fits tight dubbing time slots without rushing."
+    ),
 }
 
 
@@ -480,7 +498,63 @@ def _parse_llm_translations(raw_text: str, expected_len: int) -> list[str]:
 
 
 _THAI_SCRIPT_RE = re.compile(r"[\u0E00-\u0E7F]")
-LLM_CACHE_VERSION = "v2_khmer_guard"
+_KHMER_SCRIPT_RE = re.compile(r"[\u1780-\u17FF]")
+_SPEAKER_PREFIX_RE = re.compile(r"^(?:\[?\s*SPEAKER_\d+\s*\]?\s*[:：\-]\s*)", re.IGNORECASE)
+LLM_CACHE_VERSION = "v3_khmer_dub_polish"
+
+
+def polish_khmer_translation(text: str) -> str:
+    """Clean and polish Khmer translation typography so subtitles & scripts look crisp."""
+    out = str(text or "").replace("\ufeff", "").replace("\r\n", "\n").strip()
+    if not out:
+        return ""
+
+    # Collapse multi-line MT/LLM outputs into a single clean subtitle/dubbing line.
+    out = re.sub(r"\s*\n+\s*", " ", out).strip()
+    # Strip accidental echoed speaker prefix like "SPEAKER_00: ..."
+    out = _SPEAKER_PREFIX_RE.sub("", out).strip()
+    # Strip balanced outer quotes added by MT/LLM (e.g. "...", “...”, 「...」)
+    for open_q, close_q in (('"', '"'), ("“", "”"), ("「", "」"), ("『", "』")):
+        if len(out) >= 2 and out.startswith(open_q) and out.endswith(close_q):
+            inner = out[1:-1].strip()
+            if inner and open_q not in inner:
+                out = inner
+
+    # Only apply Khmer-specific punctuation & spacing rules when Khmer script is present.
+    if not _KHMER_SCRIPT_RE.search(out):
+        return out
+
+    # Replace leaked CJK / fullwidth punctuation with crisp Khmer-compatible punctuation.
+    out = (
+        out.replace("。", "។")
+        .replace("？", "?")
+        .replace("！", "!")
+        .replace("，", ", ")
+        .replace("、", ", ")
+        .replace("：", ": ")
+        .replace("（", "(")
+        .replace("）", ")")
+        .replace("…", "...")
+    )
+    # Remove stray zero-width joiners/non-joiners that break subtitle font shaping.
+    out = out.replace("\u200c", "").replace("\u200d", "")
+    out = re.sub(r"\u200b+", "\u200b", out)
+
+    # Convert standalone sentence-ending ASCII period after Khmer text into Khmer khan (។).
+    # Preserves decimals (3.5) and ellipses (...).
+    out = re.sub(r"(?<=[\u1780-\u17FF])\.(?!\.)(?=\s|$)", "។", out)
+
+    # Remove awkward spaces before Khmer/sentence punctuation and normalize spaces after.
+    out = re.sub(r"\s+([។៕!?៖,;:])", r"\1", out)
+    out = re.sub(r"([។!?])(?=[\u1780-\u17FF])", r"\1 ", out)
+
+    # Collapse duplicate terminal punctuation (e.g. ។។ -> ។, ??? -> ?, !!! -> !).
+    out = re.sub(r"។{2,}", "។", out)
+    out = re.sub(r"\?{2,}", "?", out)
+    out = re.sub(r"!{2,}", "!", out)
+
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    return out
 
 
 def _has_thai_script(texts: list[str]) -> bool:
@@ -499,6 +573,7 @@ def _translate_batch_with_llm(
     target_lang: str,
     cfg: dict[str, Any],
     strict_khmer_retry: bool = False,
+    next_context: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     tone_desc = LLM_TONE_INSTRUCTIONS[cfg["tone"]]
     src_label = "auto-detected source language" if source_lang == "auto" else source_lang
@@ -510,6 +585,10 @@ def _translate_batch_with_llm(
     )
     khmer_rule = (
         "\n5. CRITICAL: Write strictly in Cambodian Khmer (ភាសាខ្មែរ). NEVER use Thai script (ภาษาไทย), Lao, Burmese, or Chinese characters."
+        "\n6. DUBBING & SUBTITLE CRAFT: Make every line sound like authentic spoken Cambodian dialogue (never robotic word-for-word MT). "
+        "Use `previous_context` and `upcoming_context` to keep pronouns, relationships, and split sentences flowing smoothly across lines. "
+        "Respect `speaker_gender` when provided (e.g. male 'បាទ', female 'ចាស'). "
+        "Keep length balanced for `slot_seconds` (~12–16 Khmer chars/sec) and use clean Khmer punctuation (។, ?, !) with no markdown, quotes, or speaker prefixes."
         if khmer_target
         else ""
     )
@@ -519,24 +598,27 @@ def _translate_batch_with_llm(
         else ""
     )
     system_prompt = (
-        f"You are an expert video dubbing translator translating {src_label} into {target_desc}.\n"
+        f"You are an expert video dubbing scriptwriter and translator translating {src_label} into {target_desc}.\n"
         f"Style requirement: {tone_desc}\n"
         "Rules:\n"
-        "1. Translate ONLY the requested target lines in exact order.\n"
+        "1. Translate ONLY the requested `lines` in exact order (never include context lines in the output).\n"
         "2. Keep any placeholder tokens like GLOSS0TERM, GLOSS1TERM completely unchanged inside the translated sentence.\n"
         "3. Keep spoken length practical for voice-over dubbing slots.\n"
         '4. Reply ONLY with valid JSON: {"translations": ["line 1", "line 2", ...]} matching the exact number of input lines.'
         f"{khmer_rule}{retry_note}"
     )
 
-    lines_payload = [
-        {
+    lines_payload = []
+    for entry in batch_entries:
+        row: dict[str, Any] = {
             "speaker": entry["speaker"],
             "slot_seconds": entry["slot_seconds"],
             "text": entry["prepared_text"],
         }
-        for entry in batch_entries
-    ]
+        if entry.get("gender"):
+            row["speaker_gender"] = entry["gender"]
+        lines_payload.append(row)
+
     user_payload: dict[str, Any] = {"lines": lines_payload}
     if prev_context:
         user_payload["previous_context"] = [
@@ -546,6 +628,15 @@ def _translate_batch_with_llm(
                 "km_text": str(ctx.get("km_text") or "").strip(),
             }
             for ctx in prev_context
+        ]
+    if next_context:
+        user_payload["upcoming_context"] = [
+            {
+                "speaker": ctx.get("speaker", "SPEAKER_00"),
+                "source_text": str(ctx.get("source_text") or ctx.get("text") or "").strip(),
+            }
+            for ctx in next_context
+            if str(ctx.get("source_text") or ctx.get("text") or "").strip()
         ]
 
     try:
@@ -710,11 +801,13 @@ def _translate_indices_llm(
     glossary: dict[str, str] | None,
     llm_config: dict[str, Any] | None,
     cache_dir: Path | None = None,
+    speaker_genders: dict[str, str] | None = None,
 ) -> dict[int, str]:
     """Translate requested segment indices in context-aware batches via LLM."""
     cfg = _resolve_llm_config(llm_config)
     prepared_rows: list[dict[str, Any]] = []
     results: dict[int, str] = {}
+    genders_map = speaker_genders or {}
 
     for idx in target_indices:
         seg = segments[idx]
@@ -730,10 +823,12 @@ def _translate_indices_llm(
             max(0.0, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0))),
             2,
         )
+        speaker = str(seg.get("speaker") or "SPEAKER_00")
         prepared_rows.append(
             {
                 "idx": idx,
-                "speaker": str(seg.get("speaker") or "SPEAKER_00"),
+                "speaker": speaker,
+                "gender": genders_map.get(speaker) or seg.get("gender") or "",
                 "slot_seconds": slot_seconds,
                 "prepared_text": prepared,
                 "replacements": replacements,
@@ -755,12 +850,17 @@ def _translate_indices_llm(
         chunk = prepared_rows[start_pos : start_pos + batch_size]
         batch_num = (start_pos // batch_size) + 1
         first_idx = chunk[0]["idx"]
+        last_idx = chunk[-1]["idx"]
         prev_context = [
             {
                 **segments[c_idx],
                 "km_text": results.get(c_idx, segments[c_idx].get("km_text", "")),
             }
-            for c_idx in range(max(0, first_idx - 2), first_idx)
+            for c_idx in range(max(0, first_idx - 3), first_idx)
+        ]
+        next_context = [
+            segments[c_idx]
+            for c_idx in range(last_idx + 1, min(len(segments), last_idx + 3))
         ]
 
         cache_file = (
@@ -803,6 +903,7 @@ def _translate_indices_llm(
                 source_lang=source_lang,
                 target_lang=target_lang,
                 cfg=cfg,
+                next_context=next_context,
             )
             if cache_file is not None:
                 try:
@@ -819,6 +920,8 @@ def _translate_indices_llm(
                 if entry["replacements"]
                 else raw_km
             )
+            if khmer_target:
+                km_text = polish_khmer_translation(km_text)
             results[entry["idx"]] = km_text
 
         first_line_num = start_pos + 1
@@ -925,6 +1028,7 @@ def _translate_line(
     source_text: str,
     translate_fn: Callable[[str], str],
     glossary: dict[str, str] | None = None,
+    target_lang: str = "km",
 ) -> str:
     """Translate a single line while honoring optional glossary terms."""
     if not source_text:
@@ -932,8 +1036,10 @@ def _translate_line(
     if glossary:
         prepared, replacements = _prepare_with_glossary(source_text, glossary)
         raw_km = translate_fn(prepared)
-        return _restore_glossary(raw_km, replacements)
-    return translate_fn(source_text)
+        restored = _restore_glossary(raw_km, replacements)
+    else:
+        restored = translate_fn(source_text)
+    return polish_khmer_translation(restored) if _is_khmer_target(target_lang) else restored
 
 
 def translate_segments(
@@ -945,6 +1051,7 @@ def translate_segments(
     glossary: dict[str, str] | None = None,
     llm_config: dict[str, Any] | None = None,
     cache_dir: Path | None = None,
+    speaker_genders: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Translate transcript segments while preserving start, end, and speaker."""
     if backend == "llm" and translator_fn is None:
@@ -957,6 +1064,7 @@ def translate_segments(
             glossary=glossary,
             llm_config=llm_config,
             cache_dir=cache_dir,
+            speaker_genders=speaker_genders,
         )
         return [
             {
@@ -1003,7 +1111,9 @@ def translate_segments(
     translated: list[dict[str, Any]] = []
     for idx, seg in enumerate(segments):
         source_text = str(seg.get("text", "")).strip()
-        km_text = _translate_line(source_text, translate, glossary=glossary)
+        km_text = _translate_line(
+            source_text, translate, glossary=glossary, target_lang=target_lang
+        )
         translated.append(
             {
                 "start": seg["start"],
@@ -1103,7 +1213,7 @@ def retranslate_segments(
         source_text = str(seg.get("source_text") or seg.get("text") or "").strip()
         try:
             km_by_index[idx] = _translate_line(
-                source_text, translate, glossary=glossary
+                source_text, translate, glossary=glossary, target_lang=target_lang
             )
         except Exception as exc:  # keep other lines moving on a transient failure
             failures.append((idx, exc))
@@ -1150,6 +1260,12 @@ def translate_transcript_data(
         raise ValueError("Transcript JSON must contain a 'segments' list.")
 
     resolved_source = source_lang or transcript_data.get("language") or "auto"
+    raw_genders = transcript_data.get("speaker_genders")
+    speaker_genders_map = (
+        {str(k): str(v) for k, v in raw_genders.items()}
+        if isinstance(raw_genders, dict)
+        else None
+    )
     segments = translate_segments(
         transcript_data["segments"],
         source_lang=resolved_source,
@@ -1159,6 +1275,7 @@ def translate_transcript_data(
         glossary=glossary,
         llm_config=llm_config,
         cache_dir=cache_dir,
+        speaker_genders=speaker_genders_map,
     )
 
     payload: dict[str, Any] = {

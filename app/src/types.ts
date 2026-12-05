@@ -292,6 +292,8 @@ export interface UpdateInfo {
   notes: string;
 }
 
+export type SubtitleStyle = "classic" | "capcut" | "karaoke";
+
 export interface StudioSession {
   id: string;
   name: string;
@@ -322,6 +324,7 @@ export interface StudioSession {
   subtitleMarginV: number;
   subtitleBox?: boolean;
   subtitlePosition?: "bottom" | "top";
+  subtitleStyle?: SubtitleStyle;
 }
 
 export const LLM_TONE_OPTIONS = [
@@ -1130,6 +1133,7 @@ export interface StudioToolDefaults {
   subtitleMarginV: number;
   subtitleBox: boolean;
   subtitlePosition: "bottom" | "top";
+  subtitleStyle?: SubtitleStyle;
   showSubtitleOverlay: boolean;
   dockCollapsed: boolean;
 }
@@ -1158,6 +1162,7 @@ export const DEFAULT_STUDIO_TOOL_SETTINGS: StudioToolDefaults = {
   subtitleMarginV: 28,
   subtitleBox: false,
   subtitlePosition: "bottom",
+  subtitleStyle: "classic",
   showSubtitleOverlay: true,
   dockCollapsed: false,
 };
@@ -1256,6 +1261,10 @@ export function loadStudioToolDefaults(): StudioToolDefaults {
           : DEFAULT_STUDIO_TOOL_SETTINGS.subtitleBox,
       subtitlePosition:
         parsed.subtitlePosition === "top" ? "top" : "bottom",
+      subtitleStyle:
+        parsed.subtitleStyle === "capcut" || parsed.subtitleStyle === "karaoke"
+          ? parsed.subtitleStyle
+          : "classic",
       showSubtitleOverlay:
         typeof parsed.showSubtitleOverlay === "boolean"
           ? parsed.showSubtitleOverlay
@@ -1379,6 +1388,72 @@ export function formatUpdateBytes(bytes: number): string {
     return `${Math.round(bytes / 1024)} KB`;
   }
   return `${Math.round(bytes)} B`;
+}
+
+export interface CutRange {
+  start: number;
+  end: number;
+}
+
+export interface BlurRegion {
+  enabled: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  mode: "blur" | "solid";
+  strength: number;
+}
+
+export const DEFAULT_BLUR_REGION: BlurRegion = {
+  enabled: false,
+  x: 0.0,
+  y: 0.8,
+  w: 1.0,
+  h: 0.16,
+  mode: "blur",
+  strength: 16,
+};
+
+export const BLUR_REGION_PRESETS = [
+  { key: "bottom-sub", label: "Bottom Sub", x: 0.0, y: 0.8, w: 1.0, h: 0.16 },
+  { key: "top-left", label: "Top Logo", x: 0.02, y: 0.02, w: 0.24, h: 0.1 },
+  { key: "top-right", label: "Top Right", x: 0.74, y: 0.02, w: 0.24, h: 0.1 },
+] as const;
+
+export interface CutVideoResult {
+  outputVideo: string;
+  outputJson?: string | null;
+  segments?: Segment[] | null;
+  keptDuration: number;
+  removedDuration: number;
+}
+
+export function mergeCutRanges(ranges: CutRange[], duration: number): CutRange[] {
+  const maxDur = Number.isFinite(duration) && duration > 0 ? duration : Number.POSITIVE_INFINITY;
+  const cleaned = ranges
+    .map((r) => ({
+      start: Math.max(0, Math.min(maxDur, Number(r.start) || 0)),
+      end: Math.max(0, Math.min(maxDur, Number(r.end) || 0)),
+    }))
+    .filter((r) => r.end - r.start >= 0.05)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  if (cleaned.length === 0) return [];
+  const merged: CutRange[] = [{ ...cleaned[0] }];
+  for (let i = 1; i < cleaned.length; i += 1) {
+    const cur = cleaned[i];
+    const prev = merged[merged.length - 1];
+    if (cur.start <= prev.end + 0.02) {
+      prev.end = Math.max(prev.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged.map((r) => ({
+    start: Number(r.start.toFixed(2)),
+    end: Number(r.end.toFixed(2)),
+  }));
 }
 
 export function shouldPromptUpdateModal(
