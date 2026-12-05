@@ -259,6 +259,8 @@ jobs:
           with open("latest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
 
-          subprocess.check_call(["gh", "release", "upload", tag, "latest.json", "--clobber"])
+          subprocess.check_call(
+              ["gh", "release", "upload", tag, "latest.json", "--repo", repo, "--clobber"]
+          )
           print("Uploaded latest.json with platforms:", sorted(platforms.keys()))
           PY
