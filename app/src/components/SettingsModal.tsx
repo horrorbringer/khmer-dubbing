@@ -234,7 +234,7 @@ export function SettingsModal({
   llmConfig,
   onLlmConfigChange,
   envStatus,
-  appVersion = "0.1.10",
+  appVersion = "0.1.11",
   setupChecking,
   onRecheckEnv,
   onOpenSetupWizard,

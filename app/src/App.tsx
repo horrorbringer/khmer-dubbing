@@ -271,7 +271,7 @@ export default function App() {
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
-  const [appVersion, setAppVersion] = useState<string>(appPackageJson.version || "0.1.10");
+  const [appVersion, setAppVersion] = useState<string>(appPackageJson.version || "0.1.11");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
