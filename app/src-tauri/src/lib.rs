@@ -536,7 +536,7 @@ fn execute_pipeline(app: AppHandle, options: DubbingOptions) -> Result<PipelineR
     let mode = options.mode.clone().unwrap_or_else(|| "full".to_string());
     let args = build_pipeline_args(&options);
 
-    let mut cmd = Command::new(&python);
+    let mut cmd = python_command(&python);
     cmd.args(&args)
         .current_dir(&root)
         .env("PYTHONIOENCODING", "utf-8")
@@ -723,7 +723,7 @@ fn inspect_environment(app: Option<&AppHandle>) -> EnvStatus {
     let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
     let gpu_name = detect_nvidia_gpu_name(&augmented_path);
 
-    let mut py_cmd = Command::new(&python_path);
+    let mut py_cmd = python_command(&python_path);
     py_cmd
         .arg("-c")
         .arg(ENV_PACKAGE_CHECK_CODE)
@@ -844,7 +844,9 @@ fn run_logged_command(
     augmented_path: Option<&std::ffi::OsStr>,
 ) -> Result<(), String> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
+    cmd.env_remove("PYTHONHOME")
+        .env_remove("PYTHONPATH")
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
@@ -911,8 +913,8 @@ fn run_logged_command(
 }
 
 fn find_system_python_cmd() -> Option<(String, Vec<&'static str>)> {
-    for (prog, prefix) in [("python", vec![]), ("py", vec!["-3"])] {
-        let mut cmd = Command::new(prog);
+    for (prog, prefix) in [("python3", vec![]), ("python", vec![]), ("py", vec!["-3"])] {
+        let mut cmd = python_command(prog);
         cmd.args(&prefix).arg("--version");
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -921,6 +923,28 @@ fn find_system_python_cmd() -> Option<(String, Vec<&'static str>)> {
         }
     }
     None
+}
+
+fn python_command(python: &str) -> Command {
+    let mut cmd = Command::new(python);
+    // Linux AppImage's AppRun exports PYTHONHOME/PYTHONPATH pointing inside
+    // its temporary mount/extract directory, which breaks host & venv Python
+    // with "ModuleNotFoundError: No module named 'encodings'".
+    cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
+    cmd
+}
+
+fn is_ephemeral_appimage_dir(dir: &Path) -> bool {
+    let s = dir.to_string_lossy();
+    if s.contains("appimage_extracted_") || s.contains("/.mount_") {
+        return true;
+    }
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        if !appdir.is_empty() && dir.starts_with(Path::new(&appdir)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -1032,7 +1056,9 @@ async fn install_python_dependencies(app: AppHandle) -> Result<EnvStatus, String
             && Path::new(&current_env.python_path).is_file()
         {
             PathBuf::from(&current_env.python_path)
-        } else if project_root.join(".venv").is_dir() || dir_is_writable(&project_root) {
+        } else if !is_ephemeral_appimage_dir(&project_root)
+            && (project_root.join(".venv").is_dir() || dir_is_writable(&project_root))
+        {
             let venv_dir = project_root.join(".venv");
             let py = venv_python_path(&venv_dir);
             if !py.is_file() {
@@ -1328,7 +1354,7 @@ async fn export_vertical_short(
             args.push("--no-subtitle-box".to_string());
         }
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args(&args)
             .current_dir(&root)
             .env("PATH", &augmented_path)
@@ -1382,7 +1408,7 @@ fn export_subtitles_file(
         args.push("--dual".to_string());
     }
 
-    let mut cmd = Command::new(&python);
+    let mut cmd = python_command(&python);
     cmd.args(&args)
         .current_dir(&root)
         .env("PYTHONIOENCODING", "utf-8")
@@ -1463,7 +1489,7 @@ async fn preview_segment_tts(
             args.push(p.to_string());
         }
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args(&args)
             .current_dir(&root)
             .env("PYTHONIOENCODING", "utf-8")
@@ -1545,7 +1571,7 @@ async fn preview_segments_batch(
             "--json".to_string(),
         ];
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args(&args)
             .current_dir(&root)
             .env("PYTHONIOENCODING", "utf-8")
@@ -1646,7 +1672,7 @@ async fn retranslate_segments(
             args.push(joined);
         }
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args(&args)
             .current_dir(&root)
             .env("PYTHONIOENCODING", "utf-8")
@@ -1787,7 +1813,7 @@ fn run_import_sub_command(
         args.push(serialized);
     }
 
-    let mut cmd = Command::new(&python);
+    let mut cmd = python_command(&python);
     cmd.args(&args)
         .current_dir(&root)
         .env("PYTHONIOENCODING", "utf-8")
@@ -1862,7 +1888,7 @@ async fn probe_video_subtitles(
         let ffmpeg_dir = find_ffmpeg_dir(&root, Some(&app));
         let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args([
             "-u",
             "-m",
@@ -2009,7 +2035,7 @@ async fn extract_waveform(
             "--json".to_string(),
         ];
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args(&args)
             .current_dir(&root)
             .env("PYTHONIOENCODING", "utf-8")
@@ -2149,7 +2175,7 @@ async fn preview_dub_mix(
             args.push("--no-fit-gaps".to_string());
         }
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args(&args)
             .current_dir(&root)
             .env("PYTHONIOENCODING", "utf-8")
@@ -2266,7 +2292,7 @@ async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
         let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
         let current_ver = env!("CARGO_PKG_VERSION").to_string();
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args([
             "-u",
             "-m",
@@ -2376,7 +2402,7 @@ async fn download_and_launch_update(
             args.push(fname);
         }
 
-        let mut cmd = Command::new(&python);
+        let mut cmd = python_command(&python);
         cmd.args(&args)
             .current_dir(&root)
             .env("PYTHONIOENCODING", "utf-8")
