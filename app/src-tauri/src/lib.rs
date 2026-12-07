@@ -935,17 +935,116 @@ fn run_logged_command(
     Ok(())
 }
 
+fn probe_python_minor(prog: &str, prefix: &[&str]) -> Option<(u32, u32)> {
+    let mut cmd = python_command(prog);
+    cmd.args(prefix)
+        .arg("-c")
+        .arg("import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
 fn find_system_python_cmd() -> Option<(String, Vec<&'static str>)> {
-    for (prog, prefix) in [("python3", vec![]), ("python", vec![]), ("py", vec!["-3"])] {
-        let mut cmd = python_command(prog);
-        cmd.args(&prefix).arg("--version");
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-            return Some((prog.to_string(), prefix));
+    // Prefer Python 3.11-3.13 where all ML wheels (torch, scipy, ctranslate2) are prebuilt.
+    let candidates: [(&str, Vec<&'static str>); 9] = [
+        ("python3.12", vec![]),
+        ("python3.11", vec![]),
+        ("python3.13", vec![]),
+        ("py", vec!["-3.12"]),
+        ("py", vec!["-3.11"]),
+        ("py", vec!["-3.13"]),
+        ("python3", vec![]),
+        ("python", vec![]),
+        ("py", vec!["-3"]),
+    ];
+    let mut fallback: Option<(String, Vec<&'static str>)> = None;
+    for (prog, prefix) in candidates {
+        if let Some((major, minor)) = probe_python_minor(prog, &prefix) {
+            if major == 3 && (11..=13).contains(&minor) {
+                return Some((prog.to_string(), prefix));
+            }
+            if fallback.is_none() && major == 3 && minor >= 10 {
+                fallback = Some((prog.to_string(), prefix));
+            }
         }
     }
-    None
+    fallback
+}
+
+fn create_python_venv(app: &AppHandle, venv_dir: &Path, cwd: &Path) -> Result<(), String> {
+    let venv_str = venv_dir.to_string_lossy().into_owned();
+    // 1. Prefer an installed Python 3.11-3.13.
+    if let Some((sys_py, prefix)) = find_system_python_cmd() {
+        let is_compatible = probe_python_minor(&sys_py, &prefix)
+            .map(|(maj, min)| maj == 3 && (11..=13).contains(&min))
+            .unwrap_or(false);
+        if is_compatible {
+            emit_setup_progress(
+                app,
+                "venv",
+                format!("Creating Python virtual environment at {}...", venv_dir.display()),
+                false,
+                true,
+            );
+            let mut args: Vec<&str> = prefix;
+            args.push("-m");
+            args.push("venv");
+            args.push(&venv_str);
+            return run_logged_command(app, "venv", &sys_py, &args, Some(cwd), None);
+        }
+    }
+
+    // 2. If only Python 3.14+/3.15+ is on PATH (e.g. Arch/mise latest), use uv to provision Python 3.12.
+    let mut uv_check = Command::new("uv");
+    uv_check.arg("--version");
+    #[cfg(target_os = "windows")]
+    uv_check.creation_flags(CREATE_NO_WINDOW);
+    if uv_check.output().map(|o| o.status.success()).unwrap_or(false) {
+        emit_setup_progress(
+            app,
+            "venv",
+            format!(
+                "Creating Python 3.12 virtual environment via uv at {}...",
+                venv_dir.display()
+            ),
+            false,
+            true,
+        );
+        return run_logged_command(
+            app,
+            "venv",
+            "uv",
+            &["venv", "--python", "3.12", "--seed", &venv_str],
+            Some(cwd),
+            None,
+        );
+    }
+
+    // 3. Final fallback to whatever Python 3.10+ is available on PATH.
+    let (sys_py, prefix) = find_system_python_cmd().ok_or_else(|| {
+        "Python 3.11-3.13 was not found on PATH. Install Python 3.12 or uv first.".to_string()
+    })?;
+    emit_setup_progress(
+        app,
+        "venv",
+        format!("Creating Python virtual environment at {}...", venv_dir.display()),
+        false,
+        true,
+    );
+    let mut args: Vec<&str> = prefix;
+    args.push("-m");
+    args.push("venv");
+    args.push(&venv_str);
+    run_logged_command(app, "venv", &sys_py, &args, Some(cwd), None)
 }
 
 fn python_command(python: &str) -> Command {
@@ -1084,24 +1183,15 @@ async fn install_python_dependencies(app: AppHandle) -> Result<EnvStatus, String
         {
             let venv_dir = project_root.join(".venv");
             let py = venv_python_path(&venv_dir);
+            let bad_version = py.is_file()
+                && probe_python_minor(&py.to_string_lossy(), &[])
+                    .map(|(maj, min)| maj == 3 && min >= 14)
+                    .unwrap_or(false);
+            if bad_version {
+                let _ = std::fs::remove_dir_all(&venv_dir);
+            }
             if !py.is_file() {
-                let (sys_py, prefix) = find_system_python_cmd().ok_or_else(|| {
-                    "Python 3.11+ was not found on PATH. Install Python from python.org first."
-                        .to_string()
-                })?;
-                emit_setup_progress(
-                    &app,
-                    "venv",
-                    format!("Creating Python virtual environment at {}...", venv_dir.display()),
-                    false,
-                    true,
-                );
-                let mut args: Vec<&str> = prefix;
-                args.push("-m");
-                args.push("venv");
-                let venv_str = venv_dir.to_string_lossy().into_owned();
-                args.push(&venv_str);
-                run_logged_command(&app, "venv", &sys_py, &args, Some(&project_root), None)?;
+                create_python_venv(&app, &venv_dir, &project_root)?;
             }
             py
         } else {
@@ -1110,24 +1200,15 @@ async fn install_python_dependencies(app: AppHandle) -> Result<EnvStatus, String
             let _ = std::fs::create_dir_all(&rt_dir);
             let venv_dir = rt_dir.join(".venv");
             let py = venv_python_path(&venv_dir);
+            let bad_version = py.is_file()
+                && probe_python_minor(&py.to_string_lossy(), &[])
+                    .map(|(maj, min)| maj == 3 && min >= 14)
+                    .unwrap_or(false);
+            if bad_version {
+                let _ = std::fs::remove_dir_all(&venv_dir);
+            }
             if !py.is_file() {
-                let (sys_py, prefix) = find_system_python_cmd().ok_or_else(|| {
-                    "Python 3.11+ was not found on PATH. Install Python from python.org first."
-                        .to_string()
-                })?;
-                emit_setup_progress(
-                    &app,
-                    "venv",
-                    format!("Creating user Python environment at {}...", venv_dir.display()),
-                    false,
-                    true,
-                );
-                let mut args: Vec<&str> = prefix;
-                args.push("-m");
-                args.push("venv");
-                let venv_str = venv_dir.to_string_lossy().into_owned();
-                args.push(&venv_str);
-                run_logged_command(&app, "venv", &sys_py, &args, Some(&rt_dir), None)?;
+                create_python_venv(&app, &venv_dir, &rt_dir)?;
             }
             py
         };
