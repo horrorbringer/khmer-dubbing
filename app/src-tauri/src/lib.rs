@@ -2717,11 +2717,10 @@ pub fn run() {
                 .map(|v| v.eq_ignore_ascii_case("wayland"))
                 .unwrap_or(false);
         if is_wayland {
+            // Only disable DMABUF (fixes the NVIDIA SIGABRT). Do NOT disable
+            // compositing mode: that forces software rendering and makes the UI laggy.
             if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
                 std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-            }
-            if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
-                std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
             }
         }
     }
